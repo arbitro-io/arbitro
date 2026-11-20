@@ -328,6 +328,11 @@ fn v2_publish(
         // F10: announce allocation so the worker's select! predicate
         // stops paying the lock to test Option::is_some.
         server.mark_idempotency_allocated(seq_stream);
+        if let Some(code) = dedup_refusal(&t, seq_stream, hash, msg_id) {
+            drop(t);
+            send_error_v2(registry, conn_id, req_seq, code);
+            return;
+        }
         // M2: pass the full msg_id so a hash collision between two
         // distinct ids doesn't silently dedup the second publish.
         if !t.record(seq_stream, hash, msg_id, window_ms) {
@@ -426,12 +431,36 @@ fn v2_publish(
 /// client can retry with a different id). foldhash is the same hasher
 /// we use for all the broker's HashMaps; using it here keeps the
 /// codebase consistent.
+///
+/// Seeded once per process: ids are client-chosen, and a fixed seed would let
+/// a client precompute ids that share one slot. Never persisted — replay
+/// recomputes every hash in the new process.
 #[inline]
 pub(crate) fn idempotency_hash(msg_id: &[u8]) -> u64 {
     use std::hash::{BuildHasher, Hasher};
-    let mut h = arbitro_common::foldhash::fast::FixedState::default().build_hasher();
+    static SEED: std::sync::OnceLock<arbitro_common::foldhash::fast::RandomState> =
+        std::sync::OnceLock::new();
+    let mut h = SEED.get_or_init(Default::default).build_hasher();
     h.write(msg_id);
     h.finish()
+}
+
+/// Why the tracker must not take this id: too long to hold for a window, or
+/// a new id past the stream's budget. A duplicate is never refused here.
+#[inline]
+fn dedup_refusal(
+    t: &crate::shard::idempotency::IdempotencyTracker,
+    stream: StreamId,
+    hash: u64,
+    msg_id: &[u8],
+) -> Option<ErrorCode> {
+    if msg_id.len() > arbitro_proto::validate::MAX_MSG_ID_LEN {
+        return Some(ErrorCode::InvalidLength);
+    }
+    if !t.has_room_for(msg_id) && !t.contains(stream, hash, msg_id) {
+        return Some(ErrorCode::StreamFull);
+    }
+    None
 }
 
 fn v2_publish_with_reply(
@@ -471,6 +500,11 @@ fn v2_publish_with_reply(
         let tracker_arc = crate::shard::idempotency::idempotency_for_stream(shared, seq_stream);
         let mut t = tracker_arc.lock();
         server.mark_idempotency_allocated(seq_stream);
+        if let Some(code) = dedup_refusal(&t, seq_stream, hash, msg_id) {
+            drop(t);
+            send_error_v2(registry, conn_id, req_seq, code);
+            return;
+        }
         if !t.record(seq_stream, hash, msg_id, window_ms) {
             drop(t);
             send_error_v2(registry, conn_id, req_seq, ErrorCode::IdempotencyDuplicate);
@@ -638,25 +672,30 @@ fn v2_publish_batch(
         // doesn't need owned copies — except `forget` expects a slice,
         // which we still have.
         let mut inserted: smallvec::SmallVec<[(u64, &[u8]); 16]> = smallvec::SmallVec::new();
-        let mut duplicate = false;
+        let mut refusal = None;
         for v in f.iter() {
             let id = msg_id_of_view(&v, batch_has_headers);
             if id.is_empty() {
                 continue;
             }
             let hash = idempotency_hash(id);
+            refusal = dedup_refusal(&tracker, seq_stream, hash, id);
+            if refusal.is_some() {
+                break;
+            }
             if !tracker.record(seq_stream, hash, id, window_ms) {
-                duplicate = true;
+                refusal = Some(ErrorCode::IdempotencyDuplicate);
                 break;
             }
             inserted.push((hash, id));
         }
-        if duplicate {
+        // The batch is atomic: a refused entry rolls back the ones recorded.
+        if let Some(code) = refusal {
             for (hash, id) in &inserted {
                 tracker.forget(seq_stream, *hash, id);
             }
             drop(tracker);
-            send_error_v2(registry, conn_id, req_seq, ErrorCode::IdempotencyDuplicate);
+            send_error_v2(registry, conn_id, req_seq, code);
             return;
         }
         drop(tracker);
@@ -782,6 +821,11 @@ fn v2_publish_delayed(
         let tracker_arc = crate::shard::idempotency::idempotency_for_stream(shared, seq_stream);
         let mut t = tracker_arc.lock();
         server.mark_idempotency_allocated(seq_stream);
+        if let Some(code) = dedup_refusal(&t, seq_stream, hash, msg_id) {
+            drop(t);
+            send_error_v2(registry, conn_id, req_seq, code);
+            return;
+        }
         if !t.record(seq_stream, hash, msg_id, window_ms) {
             drop(t);
             send_error_v2(registry, conn_id, req_seq, ErrorCode::IdempotencyDuplicate);

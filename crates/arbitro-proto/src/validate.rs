@@ -11,6 +11,10 @@ pub const MAX_NAME_LEN: usize = 255;
 /// Maximum length for a subject.
 pub const MAX_SUBJECT_LEN: usize = 255;
 
+/// Maximum length of a dedup `msg_id`: the broker keeps it in memory for the
+/// stream's whole idempotency window.
+pub const MAX_MSG_ID_LEN: usize = 256;
+
 /// Validation error — cheap to return, no heap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidateError {

@@ -300,6 +300,64 @@ async fn dropping_one_subscription_leaves_its_siblings_on_the_connection() {
     server.shutdown().await;
 }
 
+/// A stream with a five-minute dedup window.
+async fn idempotent_stream(client: &Client, name: &[u8]) -> u32 {
+    let mut filter = name.to_vec();
+    filter.extend_from_slice(b".>");
+    let resp = client
+        .create_stream(name, &filter, 0, 0, 0, 1, 0, 0, 0, 300_000)
+        .await
+        .expect("create stream");
+    TestServer::parse_id(&resp)
+}
+
+/// AUDIT P1-5. Every distinct msg_id was kept for the window with no length
+/// cap (ids up to 64 KiB).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dedup_msg_id_has_a_length_cap() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let sid = idempotent_stream(&client, b"il").await;
+    let long_id = vec![b'i'; 1000];
+    let sent = client
+        .publish_wait_with_id(sid, b"il.a", &long_id, bytes::Bytes::from_static(b"p"))
+        .await;
+    assert!(sent.is_err(), "a 1000-byte msg_id was tracked for the dedup window");
+    let ok = client
+        .publish_wait_with_id(sid, b"il.a", b"short-id", bytes::Bytes::from_static(b"p"))
+        .await;
+    assert!(ok.is_ok(), "control: a short id is accepted");
+    server.shutdown().await;
+}
+
+/// AUDIT P1-5. The dedup tracker had no byte cap: distinct ids inside the
+/// window grew it without bound. Past its budget a publish must be refused
+/// explicitly, never let through undeduplicated.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dedup_tracker_has_a_memory_budget() {
+    use arbitro_client_tokio::BatchEntry;
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let sid = idempotent_stream(&client, b"ib").await;
+    let payload = bytes::Bytes::from_static(b"p");
+    let mut refused = false;
+    for batch in 0..1200u32 {
+        let ids: Vec<Vec<u8>> = (0..256u32)
+            .map(|i| format!("{batch:08}-{i:04}-{}", "x".repeat(230)).into_bytes())
+            .collect();
+        let entries: Vec<BatchEntry<'_>> = ids
+            .iter()
+            .map(|id| BatchEntry { subject: b"ib.a", msg_id: id, payload: payload.clone() })
+            .collect();
+        if client.publish_batch_wait(sid, &entries).await.is_err() {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "307 200 distinct 245-byte ids (~75 MB) were all kept for the window");
+    server.shutdown().await;
+}
+
 /// AUDIT N-4. DeleteMessage tombstoned a bare shard-global seq: the stream it
 /// named only picked the shard, so it deleted another stream's message.
 #[tokio::test(flavor = "multi_thread")]

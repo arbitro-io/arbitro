@@ -42,7 +42,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arbitro_common::{foldhash::fast::FixedState, TimingWheel};
+use arbitro_common::foldhash::fast::{FixedState, RandomState};
+use arbitro_common::TimingWheel;
 use arbitro_engine_v2::types::StreamId;
 
 /// Shared handle to a shard's idempotency state.
@@ -114,6 +115,19 @@ pub const MAX_WINDOW_MS: u32 = 5 * 60 * 1000; // 300_000
 /// supported window fits in the wheel.
 pub const WHEEL_BUCKETS: usize = (MAX_WINDOW_MS as usize) / (TICK_MS as usize);
 
+/// Memory one stream's tracker may hold. Past it a new id is refused with
+/// an explicit error: letting it through undeduplicated would be a silent
+/// break of the stream's contract.
+pub const MAX_TRACKED_BYTES: usize = 64 << 20;
+
+/// Map slot, wheel entry and Vec header an id costs beyond its own bytes.
+const ENTRY_OVERHEAD_BYTES: usize = 64;
+
+#[inline]
+fn entry_cost(msg_id: &[u8]) -> usize {
+    msg_id.len() + ENTRY_OVERHEAD_BYTES
+}
+
 /// Compact entry that lives in the timing wheel. The wheel returns
 /// these on `advance()` and we look them up in `seen` to remove the
 /// mapping. 16 B, `Copy`, fits the wheel's `T: Copy` bound.
@@ -142,22 +156,32 @@ const _: () = assert!(core::mem::size_of::<IdempotencyEntry>() == 16);
 /// `Vec<Vec<u8>>` to handle the rare case where multiple ids genuinely
 /// collide — typically length 1.
 pub struct IdempotencyTracker {
-    seen: HashMap<(StreamId, u64), Vec<Vec<u8>>, FixedState>,
+    /// Random seed: the keys come from msg_ids the client chooses.
+    seen: HashMap<(StreamId, u64), Vec<Vec<u8>>, RandomState>,
     wheel: TimingWheel<IdempotencyEntry>,
     /// Scratch buffer reused on every `tick()` to avoid allocation.
     drain_buf: Vec<IdempotencyEntry>,
     /// Wall time since the last whole tick was consumed, in ms.
     pending_ms: u64,
+    /// `entry_cost` summed over every id held, against `MAX_TRACKED_BYTES`.
+    held_bytes: usize,
 }
 
 impl IdempotencyTracker {
     pub fn new() -> Self {
         Self {
-            seen: HashMap::with_hasher(FixedState::default()),
+            seen: HashMap::with_hasher(RandomState::default()),
             wheel: TimingWheel::new(WHEEL_BUCKETS),
             drain_buf: Vec::with_capacity(256),
             pending_ms: 0,
+            held_bytes: 0,
         }
+    }
+
+    /// Whether a new id of this size still fits the tracker's budget.
+    #[inline]
+    pub fn has_room_for(&self, msg_id: &[u8]) -> bool {
+        self.held_bytes + entry_cost(msg_id) <= MAX_TRACKED_BYTES
     }
 
     /// True if `(stream, msg_id_hash, msg_id_bytes)` was recorded
@@ -210,6 +234,7 @@ impl IdempotencyTracker {
             }
         };
         if is_new {
+            self.held_bytes += entry_cost(msg_id);
             // Schedule removal. Round window up to whole seconds
             // (wheel resolution is 1s). NameRegistry already clamped
             // the window at create time (F39); apply `.min()` here
@@ -242,7 +267,9 @@ impl IdempotencyTracker {
     #[inline]
     pub fn forget(&mut self, stream: StreamId, msg_id_hash: u64, msg_id: &[u8]) {
         if let Some(ids) = self.seen.get_mut(&(stream, msg_id_hash)) {
+            let before = ids.len();
             ids.retain(|id| id.as_slice() != msg_id);
+            self.held_bytes -= (before - ids.len()) * entry_cost(msg_id);
             if ids.is_empty() {
                 self.seen.remove(&(stream, msg_id_hash));
             }
@@ -286,7 +313,8 @@ impl IdempotencyTracker {
             let key = (StreamId(e.stream_id), e.msg_id_hash);
             if let Some(ids) = self.seen.get_mut(&key) {
                 if !ids.is_empty() {
-                    ids.remove(0); // FIFO retire — see doc note
+                    let retired = ids.remove(0); // FIFO retire — see doc note
+                    self.held_bytes -= entry_cost(&retired);
                 }
                 if ids.is_empty() {
                     self.seen.remove(&key);
@@ -333,6 +361,20 @@ mod tests {
 
     fn s(n: u32) -> StreamId {
         StreamId(n)
+    }
+
+    /// AUDIT P2-2. msg_ids are attacker-chosen; hashing them with the fixed
+    /// default seed lets a client precompute ids that share one slot.
+    #[test]
+    fn msg_id_hashing_is_not_the_fixed_default_seed() {
+        use std::hash::{BuildHasher, Hasher};
+        let mut fixed = FixedState::default().build_hasher();
+        fixed.write(b"order-42");
+        assert_ne!(
+            crate::transport::dispatch_v2::idempotency_hash(b"order-42"),
+            fixed.finish(),
+            "msg_id hashes are predictable from the source"
+        );
     }
 
     #[test]

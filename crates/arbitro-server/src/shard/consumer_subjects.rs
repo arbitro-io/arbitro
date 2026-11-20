@@ -5,14 +5,15 @@
 //! drain-event ring (`drain_events.rs`), so neither atomics nor locks are
 //! needed on the hot path.
 //!
-//! Subject hashes are already `foldhash::wire_hash_32` outputs, so the map
-//! uses `nohash_hasher::BuildNoHashHasher<u32>` to skip a second hash.
+//! Subject hashes are `wire_hash_32` outputs — fixed-seed, of subjects a
+//! publisher chooses — so the map rehashes them with a per-process seed:
+//! used as-is, crafted subjects could all land in one bucket.
 //!
 //! Encapsulated API (`can` / `inc` / `dec` / `total`…) is the only entry
 //! point from drain/worker — internal representation can change later
 //! (e.g. ahash, slot table, intrusive list) without touching callers.
 
-use nohash_hasher::BuildNoHashHasher;
+use arbitro_common::foldhash::fast::RandomState;
 use std::collections::{BTreeSet, HashMap};
 
 /// Cap on the delivered-or-acked suppression set. Bounds worst-case
@@ -36,7 +37,7 @@ const SUPPRESS_CAP: usize = 4096;
 ///    every inc/dec/dec_by/clear for O(1) reads).
 #[derive(Default)]
 pub struct ConsumerSubjects {
-    inflight: HashMap<u32, u32, BuildNoHashHasher<u32>>,
+    inflight: HashMap<u32, u32, RandomState>,
     total: u32,
     /// Contiguous-acked floor mirrored from the command thread's
     /// `AckFloors` (see `shard/ack_floor.rs`) via `DrainEvent::Ack`.
