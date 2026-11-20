@@ -407,6 +407,22 @@ async fn a_delay_that_overflows_the_clock_is_refused() {
     server.shutdown().await;
 }
 
+/// AUDIT N-11. With a certificate configured, a broker built without the
+/// `tls` feature (the default build) listened in plaintext; only a banner
+/// line said so. An operator who asked for TLS must not get cleartext.
+#[cfg(not(feature = "tls"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_config_on_a_build_without_tls_refuses_to_start() {
+    let mut config = arbitro_server::Config::default().listen_addr("127.0.0.1:0");
+    config.tls_cert = Some("cert.pem".into());
+    config.tls_key = Some("key.pem".into());
+    let started = tokio::time::timeout(Duration::from_secs(2), arbitro_server::ArbitroServer::new(config).run()).await;
+    assert!(
+        matches!(started, Ok(Err(_))),
+        "the broker was asked for TLS and served plaintext instead of refusing"
+    );
+}
+
 /// AUDIT N-4. DeleteMessage tombstoned a bare shard-global seq: the stream it
 /// named only picked the shard, so it deleted another stream's message.
 #[tokio::test(flavor = "multi_thread")]

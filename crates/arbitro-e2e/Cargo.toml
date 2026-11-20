@@ -33,6 +33,7 @@ serde_json     = { workspace = true }
 [features]
 lifecycle_trace = ["arbitro-server/lifecycle_trace"]
 cluster = ["arbitro-server/cluster"]
+tls = ["arbitro-server/tls"]
 
 
 [dev-dependencies]

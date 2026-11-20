@@ -135,6 +135,16 @@ impl ArbitroServer {
         mut self,
         mut _stop_rx: watch::Receiver<bool>,
     ) -> std::io::Result<()> {
+        // Asked for TLS on a build that cannot do it: refuse, never serve cleartext.
+        #[cfg(not(feature = "tls"))]
+        if self.config.tls_cert.is_some() || self.config.tls_key.is_some() {
+            tracing::error!("ARBITRO_TLS_CERT/KEY set, but this broker was built without the 'tls' feature");
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "TLS is configured but this build has no 'tls' feature",
+            ));
+        }
+
         // ── LifeCycle: on_init ──────────────────────────────────────────
         for service in &mut self.services {
             service.on_init();
