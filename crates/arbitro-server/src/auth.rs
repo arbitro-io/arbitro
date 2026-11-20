@@ -215,6 +215,11 @@ fn parse_users(raw: &str) -> Vec<AuthUser> {
             let mut parts = entry.splitn(3, ':');
             let username = parts.next()?.to_string();
             let token = parts.next()?.to_string();
+            // An empty token would match an Auth frame with an empty body.
+            if token.is_empty() {
+                tracing::error!(user = %username, "ARBITRO_AUTH_USERS: empty token, user ignored");
+                return None;
+            }
             let permissions = parts
                 .next()
                 .unwrap_or("")
@@ -259,6 +264,22 @@ mod tests {
                 permissions: vec![Permission::Admin],
             },
         ]
+    }
+
+    /// AUDIT N-18. `root::admin` parsed as a user whose token is empty, and an
+    /// Auth frame with an empty body then authenticated as that admin.
+    #[test]
+    fn an_empty_user_token_never_authenticates() {
+        let users = parse_users("root::admin;alice:alice-tok:publish");
+        let a = Authenticator::Token { shared: None, users };
+        assert!(
+            matches!(a.authenticate(&Credentials { token: Some(b"") }), AuthOutcome::Deny(_)),
+            "an empty Auth body authenticated as the user with an empty token"
+        );
+        assert!(matches!(
+            a.authenticate(&Credentials { token: Some(b"alice-tok") }),
+            AuthOutcome::Allow(_)
+        ));
     }
 
     #[test]

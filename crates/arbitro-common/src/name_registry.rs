@@ -66,7 +66,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
+// parking_lot: no poisoning — one panic under the lock must not leave every
+// later registry call panicking.
+use parking_lot::Mutex;
 
 use arbitro_engine_v2::types::{ConsumerId, QueueId, StreamId, SubscriptionId};
 
@@ -335,14 +337,14 @@ impl NameRegistry {
     /// Accounts for recycled slots in `stream_pool` (ROB-29), not just
     /// the high-water mark.
     pub fn stream_slots_available(&self) -> bool {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.stream_pool.has_free() || g.stream_pool.slot_count() < Self::MAX_SLOT_COUNT as usize
     }
 
     /// `true` iff a fresh `get_or_create_consumer` would succeed today.
     /// Accounts for recycled slots in `consumer_pool` (ROB-29).
     pub fn consumer_slots_available(&self) -> bool {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.consumer_pool.has_free() || g.consumer_pool.slot_count() < Self::MAX_SLOT_COUNT as usize
     }
 
@@ -354,7 +356,7 @@ impl NameRegistry {
     where
         F: FnOnce(&mut Inner) -> R,
     {
-        let mut g = self.inner.lock().expect("name registry poisoned");
+        let mut g = self.inner.lock();
         let out = f(&mut g);
         let snap = HotSnapshot::rebuild_from(&g);
         self.hot.store(Arc::new(snap));
@@ -551,7 +553,7 @@ impl NameRegistry {
 
     /// The subject slice this consumer holds. Empty = none recorded.
     pub fn consumer_filter(&self, id: ConsumerId) -> Vec<u8> {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.consumer_filters
             .get(id.0 as usize)
             .cloned()
@@ -560,7 +562,7 @@ impl NameRegistry {
 
     /// Filters held by every consumer on `stream` other than `except`.
     pub fn sibling_consumer_filters(&self, stream: StreamId, except: ConsumerId) -> Vec<Vec<u8>> {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.consumers_by_name
             .values()
             .filter(|c| c.0 != except.0)
@@ -572,7 +574,7 @@ impl NameRegistry {
 
     /// The subject slice this stream owns. Empty = none declared.
     pub fn stream_filter(&self, seq: StreamId) -> Vec<u8> {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.stream_filters
             .get(seq.0 as usize)
             .cloned()
@@ -613,7 +615,7 @@ impl NameRegistry {
     /// then resolve the pair to their own local ids.
     pub fn stream_name(&self, seq: StreamId) -> Option<Vec<u8>> {
         let wire = self.stream_wire(seq)?;
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.streams_name_by_wire.get(&wire).cloned()
     }
 
@@ -624,7 +626,7 @@ impl NameRegistry {
     ///
     /// Peer to [`stream_name`], used by the cluster dispatch path.
     pub fn consumer_name(&self, id: ConsumerId) -> Option<Vec<u8>> {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.consumers_by_name
             .iter()
             .find_map(|((_, name), &v)| if v == id { Some(name.clone()) } else { None })
@@ -663,14 +665,14 @@ impl NameRegistry {
     /// for callers that persist `(StreamId, generation)` pairs
     /// (ROB-29). `generation` is obtained from `stream_generation`.
     pub fn is_stream_current(&self, id: StreamId, generation: u32) -> bool {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.stream_pool.is_current(id.0, generation)
     }
 
     /// Current generation for `id`'s slot, or `None` if the slot was
     /// never allocated.
     pub fn stream_generation(&self, id: StreamId) -> Option<u32> {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.stream_pool.generation(id.0)
     }
 
@@ -796,7 +798,6 @@ impl NameRegistry {
         let key = (stream, name.to_vec());
         self.inner
             .lock()
-            .expect("name registry poisoned")
             .consumers_by_name
             .get(&key)
             .copied()
@@ -830,14 +831,14 @@ impl NameRegistry {
     /// for callers that persist `(ConsumerId, generation)` pairs
     /// (ROB-29). `generation` is obtained from `consumer_generation`.
     pub fn is_consumer_current(&self, id: ConsumerId, generation: u32) -> bool {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.consumer_pool.is_current(id.0, generation)
     }
 
     /// Current generation for `id`'s slot, or `None` if the slot was
     /// never allocated.
     pub fn consumer_generation(&self, id: ConsumerId) -> Option<u32> {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.consumer_pool.generation(id.0)
     }
 
@@ -848,7 +849,7 @@ impl NameRegistry {
     /// → id mapping. O(N) scan of `consumer_stream`; DeleteStream is
     /// a cold admin path.
     pub fn consumers_for_stream(&self, stream_id: StreamId) -> Vec<ConsumerId> {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         let target = stream_id.0;
         g.consumer_stream
             .iter()
@@ -902,7 +903,7 @@ impl NameRegistry {
     /// create — same contract as the stream and consumer pools (B1).
     pub fn get_or_create_queue(&self, stream: StreamId, group: &[u8]) -> Option<QueueId> {
         // Queues only live in `Inner`; no snapshot rebuild needed for them.
-        let mut g = self.inner.lock().expect("name registry poisoned");
+        let mut g = self.inner.lock();
         let key = (stream, group.to_vec());
         let id = match g.queues_by_key.get(&key) {
             Some(&id) => id,
@@ -925,7 +926,7 @@ impl NameRegistry {
 
     /// Give back one hold taken by [`Self::get_or_create_queue`].
     pub fn release_queue(&self, queue: QueueId) {
-        let mut g = self.inner.lock().expect("name registry poisoned");
+        let mut g = self.inner.lock();
         Self::release_queue_locked(&mut g, queue);
     }
 
@@ -964,7 +965,7 @@ impl NameRegistry {
         client_id: u32,
         consumer: ConsumerId,
     ) -> Option<(SubscriptionId, bool)> {
-        let mut g = self.inner.lock().expect("name registry poisoned");
+        let mut g = self.inner.lock();
         let key = (connection_id, client_id);
         if let Some(entry) = g.subscriptions_by_conn.get_mut(&key) {
             entry.1 = consumer;
@@ -983,18 +984,18 @@ impl NameRegistry {
 
     /// The broker id of a subscription the connection opened, if it did.
     pub fn subscription_for(&self, connection_id: u64, client_id: u32) -> Option<SubscriptionId> {
-        let g = self.inner.lock().expect("name registry poisoned");
+        let g = self.inner.lock();
         g.subscriptions_by_conn.get(&(connection_id, client_id)).map(|e| e.0)
     }
 
     /// Cap on live subscriptions per connection (0 = unlimited).
     pub fn set_max_subscriptions_per_conn(&self, max: u32) {
-        self.inner.lock().expect("name registry poisoned").max_subscriptions_per_conn = max;
+        self.inner.lock().max_subscriptions_per_conn = max;
     }
 
     /// Drop one translation — a subscribe that failed after resolving.
     pub fn forget_subscription(&self, connection_id: u64, client_id: u32) {
-        let mut g = self.inner.lock().expect("name registry poisoned");
+        let mut g = self.inner.lock();
         if g.subscriptions_by_conn.remove(&(connection_id, client_id)).is_some() {
             Self::uncount_subscriptions(&mut g, connection_id, 1);
         }
@@ -1003,7 +1004,7 @@ impl NameRegistry {
     /// Drop the translations of `consumer` on a connection — an Unsubscribe
     /// that names only the consumer retires all of them.
     pub fn drop_consumer_subscriptions(&self, connection_id: u64, consumer: ConsumerId) {
-        let mut g = self.inner.lock().expect("name registry poisoned");
+        let mut g = self.inner.lock();
         let before = g.subscriptions_by_conn.len();
         g.subscriptions_by_conn
             .retain(|&(conn, _), &mut (_, c)| conn != connection_id || c != consumer);
@@ -1015,7 +1016,7 @@ impl NameRegistry {
     /// the bindings are already retired by the engine, and leaving the
     /// translations behind would pin ids for a connection that is gone.
     pub fn drop_connection_subscriptions(&self, connection_id: u64) {
-        let mut g = self.inner.lock().expect("name registry poisoned");
+        let mut g = self.inner.lock();
         g.subscriptions_by_conn.retain(|&(conn, _), _| conn != connection_id);
         g.subscription_counts.remove(&connection_id);
     }
@@ -1034,7 +1035,6 @@ impl NameRegistry {
     pub fn set_consumer_queue(&self, consumer: ConsumerId, queue: QueueId) {
         self.inner
             .lock()
-            .expect("name registry poisoned")
             .consumer_queue
             .insert(consumer, queue);
     }
@@ -1056,7 +1056,6 @@ impl NameRegistry {
     pub fn consumer_queue(&self, consumer: ConsumerId) -> Option<QueueId> {
         self.inner
             .lock()
-            .expect("name registry poisoned")
             .consumer_queue
             .get(&consumer)
             .copied()
@@ -1086,7 +1085,6 @@ impl NameRegistry {
     ) {
         self.inner
             .lock()
-            .expect("name registry poisoned")
             .consumer_deliver
             .insert(consumer, (deliver_policy, start_seq));
     }
@@ -1095,7 +1093,6 @@ impl NameRegistry {
     pub fn consumer_deliver_policy(&self, consumer: ConsumerId) -> Option<(u8, u64)> {
         self.inner
             .lock()
-            .expect("name registry poisoned")
             .consumer_deliver
             .get(&consumer)
             .copied()
@@ -1109,7 +1106,6 @@ impl NameRegistry {
     pub fn set_consumer_cursor(&self, consumer: ConsumerId, last_acked_seq: u64) {
         self.inner
             .lock()
-            .expect("name registry poisoned")
             .consumer_cursors
             .insert(consumer, last_acked_seq);
     }
@@ -1119,7 +1115,6 @@ impl NameRegistry {
     pub fn consumer_cursor(&self, consumer: ConsumerId) -> Option<u64> {
         self.inner
             .lock()
-            .expect("name registry poisoned")
             .consumer_cursors
             .get(&consumer)
             .copied()
@@ -1133,7 +1128,6 @@ impl NameRegistry {
     pub fn consumer_cursors_snapshot(&self) -> Vec<(ConsumerId, u64)> {
         self.inner
             .lock()
-            .expect("name registry poisoned")
             .consumer_cursors
             .iter()
             .map(|(&id, &seq)| (id, seq))
@@ -1144,6 +1138,21 @@ impl NameRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUDIT N-18. One panic while the registry lock was held poisoned the
+    /// std Mutex, and every later call — every create, subscribe and ack
+    /// path that touches the registry — panicked on `expect("poisoned")`.
+    #[test]
+    fn a_panic_under_the_lock_does_not_take_the_registry_down() {
+        let r = NameRegistry::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.with_inner_swap(|_| panic!("a bug while holding the lock"));
+        }));
+        let survived = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.get_or_create_stream(7).0
+        }));
+        assert!(survived.is_ok(), "the registry stayed unusable after one panic under its lock");
+    }
 
     #[test]
     fn m7_named_variant_detects_collision() {

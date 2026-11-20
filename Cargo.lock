@@ -72,6 +72,7 @@ dependencies = [
  "arbitro-kit",
  "arc-swap",
  "foldhash",
+ "parking_lot",
  "tokio",
 ]
 
