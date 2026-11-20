@@ -1883,6 +1883,9 @@ mod tests {
         fn info(&self) -> arbitro_store::StoreInfo {
             self.inner.info()
         }
+        fn stream_usage(&self, stream_id: u32) -> arbitro_store::StreamUsage {
+            self.inner.stream_usage(stream_id)
+        }
     }
 
     /// AUDIT P1-1 (maintainability). A store read that fails part-way must

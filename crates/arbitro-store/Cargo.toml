@@ -8,6 +8,7 @@ license.workspace = true
 arbitro-engine-v2 = { workspace = true }
 memmap2 = "0.9"
 crc32fast = "1.4"
+foldhash = "0.1"
 tracing   = { workspace = true }
 
 [dev-dependencies]

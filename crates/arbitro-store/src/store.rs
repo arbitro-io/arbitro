@@ -238,6 +238,10 @@ pub trait Store: Send + Sync {
 
     /// Current stats.
     fn info(&self) -> StoreInfo;
+
+    /// One stream's live (non-tombstoned) messages and bytes. O(1): what a
+    /// per-stream quota is checked against on every publish.
+    fn stream_usage(&self, stream_id: u32) -> crate::StreamUsage;
 }
 
 /// Helper: check if an entry's subject matches a pattern.

@@ -47,6 +47,7 @@ pub struct TolerantStore {
     /// have not yet been persisted to the sidecar file, plus the full
     /// tombstoned set for quick membership checks across all segments.
     tombstoned: HashSet<u64>,
+    usage: crate::stream_usage::StreamUsageTable,
 }
 
 const MAGIC: u8 = 0xAF;
@@ -88,7 +89,24 @@ impl TolerantStore {
             writes_since_flush: 0,
             limits: RetentionLimits::UNLIMITED,
             tombstoned: HashSet::new(),
+            usage: Default::default(),
         }
+    }
+
+    /// A tombstone lives in the index flags (active segment) or in the
+    /// `.tombstones` sidecar set (sealed segments, after recovery).
+    #[inline]
+    fn is_live(&self, m: &LogMetadata) -> bool {
+        m.flags & crate::store::flags::TOMBSTONE == 0 && !self.tombstoned.contains(&m.seq)
+    }
+
+    /// Recount every stream from the index — after recovery, cold path.
+    fn rebuild_usage(&mut self) {
+        let mut usage = crate::stream_usage::StreamUsageTable::default();
+        for m in self.index.iter().filter(|m| self.is_live(m)) {
+            usage.added(m.stream_id, (m.subj_len as u64) + (m.payload_len as u64));
+        }
+        self.usage = usage;
     }
 
     /// FEAT-2: configure the fsync/msync policy applied after appends.
@@ -480,6 +498,9 @@ impl TolerantStore {
 
         self.next_seq += 1;
         self.total_bytes += entry_total;
+        if entry.flags & crate::store::flags::TOMBSTONE == 0 {
+            self.usage.added(entry.stream_id, entry_total);
+        }
         self.current_segment_offset += total_needed as u32;
 
         // FEAT-2: apply the configured fsync policy after the write.
@@ -746,6 +767,7 @@ impl Store for TolerantStore {
         if let Some(f) = self.index.first() {
             self.first_seq = f.seq;
         }
+        self.rebuild_usage();
         Ok(())
     }
 
@@ -856,8 +878,13 @@ impl Store for TolerantStore {
             .map(|m| (m.subj_len as u64) + (m.payload_len as u64))
             .sum();
 
-        // Drop tombstone bookkeeping for evicted sequences.
-        for m in &self.index[..idx] {
+        // Drop tombstone bookkeeping for evicted sequences; live ones leave
+        // their stream's usage.
+        for i in 0..idx {
+            let m = self.index[i];
+            if self.is_live(&m) {
+                self.usage.removed(m.stream_id, (m.subj_len as u64) + (m.payload_len as u64));
+            }
             self.tombstoned.remove(&m.seq);
         }
 
@@ -911,6 +938,7 @@ impl Store for TolerantStore {
         self.total_bytes = 0;
         self.current_segment_offset = 0;
         self.tombstoned.clear();
+        self.usage.clear();
         self.writes_since_flush = 0;
         let _ = fs::remove_dir_all(&self.base_path);
         let _ = fs::create_dir_all(&self.base_path);
@@ -932,6 +960,11 @@ impl Store for TolerantStore {
             first_seq: self.first_seq,
             last_seq: self.next_seq.saturating_sub(1),
         }
+    }
+
+    #[inline]
+    fn stream_usage(&self, stream_id: u32) -> crate::StreamUsage {
+        self.usage.get(stream_id)
     }
 
     fn append_batch(&mut self, entries: &[EntryRef<'_>], ts: u64) -> Result<u64, StoreError> {
@@ -1118,11 +1151,16 @@ impl Store for TolerantStore {
         let Some(idx) = self.seq_to_idx(seq) else {
             return false;
         };
+        if self.tombstoned.contains(&seq) {
+            return false; // already tombstoned (sealed segment, sidecar)
+        }
         let m = &mut self.index[idx];
         if m.flags & crate::store::flags::TOMBSTONE != 0 {
             return false; // already tombstoned
         }
         m.flags |= crate::store::flags::TOMBSTONE;
+        self.usage
+            .removed(m.stream_id, (m.subj_len as u64) + (m.payload_len as u64));
 
         // Persist the flag byte + recompute CRC to the mmap.
         // LogMetadata.offset = data_off = header_start + HEADER_SIZE (28).
@@ -1837,6 +1875,36 @@ mod tests {
             .get(1, &mut |_| panic!("should not be called"))
             .unwrap();
         assert!(!ok);
+    }
+
+    #[test]
+    fn stream_usage_is_per_stream_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage");
+        let entry = |stream_id| EntryRef {
+            subject: b"s",
+            payload: b"pp",
+            stream_id,
+            flags: 0,
+            deliver_at_ms: 0,
+        };
+        {
+            let mut store = TolerantStore::new(path.clone());
+            store.init().unwrap();
+            for stream in [1, 1, 1, 2, 2] {
+                store.append(entry(stream), 0).unwrap();
+            }
+            assert!(store.tombstone_at(1));
+            assert_eq!(store.stream_usage(1), crate::StreamUsage { messages: 2, bytes: 6 });
+            assert_eq!(store.stream_usage(2), crate::StreamUsage { messages: 2, bytes: 6 });
+            store.shutdown().unwrap();
+        }
+        let mut store = TolerantStore::new(path);
+        store.init().unwrap();
+        assert_eq!(store.stream_usage(1).messages, 2, "a tombstone came back live after restart");
+        assert_eq!(store.stream_usage(2).messages, 2);
+        assert_eq!(store.tombstone_stream(2), 2);
+        assert_eq!(store.stream_usage(2), crate::StreamUsage::default());
     }
 
     #[test]

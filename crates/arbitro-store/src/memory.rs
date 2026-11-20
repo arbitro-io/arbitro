@@ -42,6 +42,7 @@ pub struct MemoryStore {
     total_bytes: u64,
     /// Fixed size of each mmap segment. Configured at construction.
     segment_size: usize,
+    usage: crate::stream_usage::StreamUsageTable,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,6 +100,7 @@ impl MemoryStore {
             first_seq: 1,
             total_bytes: 0,
             segment_size,
+            usage: Default::default(),
         }
     }
 
@@ -203,6 +205,10 @@ impl MemoryStore {
         });
 
         self.total_bytes += entry_bytes as u64;
+        // `drain` re-pushes surviving entries, tombstones included.
+        if entry.flags & crate::store::flags::TOMBSTONE == 0 {
+            self.usage.added(entry.stream_id, entry_bytes as u64);
+        }
         Ok(seq)
     }
 
@@ -460,10 +466,14 @@ impl Store for MemoryStore {
         // F24: compute dropped bytes from the cut prefix in O(cut)
         // instead of O(remaining). On 1M-entry stores this turns a
         // multi-ms stall under the publish lock into a sub-ms hit.
-        let dropped_bytes: u64 = self.index[..cut]
-            .iter()
-            .map(|m| (m.subj_len as u64) + (m.payload_len as u64))
-            .sum();
+        let mut dropped_bytes = 0u64;
+        for m in &self.index[..cut] {
+            let bytes = (m.subj_len as u64) + (m.payload_len as u64);
+            dropped_bytes += bytes;
+            if m.flags & crate::store::flags::TOMBSTONE == 0 {
+                self.usage.removed(m.stream_id, bytes);
+            }
+        }
 
         // Determine how many whole sealed segments are fully dropped
         // (all their entries have seq < first_seq).
@@ -506,6 +516,7 @@ impl Store for MemoryStore {
         self.index.clear();
         self.first_seq = self.next_seq;
         self.total_bytes = 0;
+        self.usage.clear();
         count
     }
 
@@ -560,11 +571,13 @@ impl Store for MemoryStore {
     fn tombstone_at(&mut self, seq: u64) -> bool {
         match self.seq_to_idx(seq) {
             Some(idx) => {
-                let flags = &mut self.index[idx].flags;
-                if *flags & crate::store::flags::TOMBSTONE != 0 {
+                let meta = &mut self.index[idx];
+                if meta.flags & crate::store::flags::TOMBSTONE != 0 {
                     return false; // already tombstoned
                 }
-                *flags |= crate::store::flags::TOMBSTONE;
+                meta.flags |= crate::store::flags::TOMBSTONE;
+                let bytes = (meta.subj_len as u64) + (meta.payload_len as u64);
+                self.usage.removed(meta.stream_id, bytes);
                 true
             }
             None => false,
@@ -579,6 +592,7 @@ impl Store for MemoryStore {
                 count += 1;
             }
         }
+        self.usage.clear_stream(stream_id);
         count
     }
 
@@ -589,6 +603,11 @@ impl Store for MemoryStore {
             first_seq: self.first_seq,
             last_seq: self.next_seq.saturating_sub(1),
         }
+    }
+
+    #[inline]
+    fn stream_usage(&self, stream_id: u32) -> crate::StreamUsage {
+        self.usage.get(stream_id)
     }
 }
 

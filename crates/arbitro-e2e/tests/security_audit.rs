@@ -358,6 +358,39 @@ async fn the_dedup_tracker_has_a_memory_budget() {
     server.shutdown().await;
 }
 
+/// AUDIT N-10. A `discard = New` quota was checked against the whole shard's
+/// totals: a neighbour stream filled a victim's quota, and a purged stream
+/// stayed "full" because tombstones still counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_quota_counts_only_that_streams_live_messages() {
+    const DISCARD_NEW: u8 = 1;
+    let mut server = TestServerBuilder::new().shard_count(1).spawn().await;
+    let client = server.connect().await;
+    let capped = TestServer::parse_id(
+        &client
+            .create_stream(b"qa", b"qa.>", 10, 0, 0, 1, 0, 0, DISCARD_NEW, 0)
+            .await
+            .expect("create capped stream"),
+    );
+    let neighbour = stream(&client, b"qb").await;
+    let one = || bytes::Bytes::from_static(b"m");
+
+    for _ in 0..20 {
+        client.publish_wait(neighbour, b"qb.a", one()).await.expect("neighbour publish");
+    }
+    for i in 0..10 {
+        let sent = client.publish_wait(capped, b"qa.a", one()).await;
+        assert!(sent.is_ok(), "publish #{i} to an empty capped stream was refused: the neighbour's messages counted");
+    }
+    let eleventh = client.publish_wait(capped, b"qa.a", one()).await;
+    assert!(eleventh.is_err(), "control: the 11th message past max_msgs=10 is refused");
+
+    client.purge_stream(b"qa").await.expect("purge");
+    let after_purge = client.publish_wait(capped, b"qa.a", one()).await;
+    assert!(after_purge.is_ok(), "a purged stream stayed full: purged entries still counted");
+    server.shutdown().await;
+}
+
 /// AUDIT N-4. DeleteMessage tombstoned a bare shard-global seq: the stream it
 /// named only picked the shard, so it deleted another stream's message.
 #[tokio::test(flavor = "multi_thread")]
