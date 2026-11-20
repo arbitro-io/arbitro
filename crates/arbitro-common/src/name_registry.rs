@@ -981,6 +981,12 @@ impl NameRegistry {
         Some((id, true))
     }
 
+    /// The broker id of a subscription the connection opened, if it did.
+    pub fn subscription_for(&self, connection_id: u64, client_id: u32) -> Option<SubscriptionId> {
+        let g = self.inner.lock().expect("name registry poisoned");
+        g.subscriptions_by_conn.get(&(connection_id, client_id)).map(|e| e.0)
+    }
+
     /// Cap on live subscriptions per connection (0 = unlimited).
     pub fn set_max_subscriptions_per_conn(&self, max: u32) {
         self.inner.lock().expect("name registry poisoned").max_subscriptions_per_conn = max;

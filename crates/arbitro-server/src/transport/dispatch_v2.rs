@@ -1424,13 +1424,21 @@ async fn v2_unsubscribe(
         }
     };
     let shard = server.shard_for(seq_stream);
+    // A named subscription this connection never opened retires nothing.
+    let only = match body.subscription_id {
+        None => None,
+        Some(client_id) => match server.names().subscription_for(conn_id, client_id) {
+            Some(sid) => Some(sid),
+            None => return send_rep_ok_v2(registry, conn_id, req_seq, req_seq),
+        },
+    };
 
-    match shard
-        .unsubscribe(ConnectionId(conn_id), SubscriptionId(consumer_id.0))
-        .await
-    {
+    match shard.unsubscribe(ConnectionId(conn_id), consumer_id, only).await {
         Ok(_) => {
-            server.names().drop_consumer_subscriptions(conn_id, consumer_id);
+            match body.subscription_id {
+                Some(client_id) => server.names().forget_subscription(conn_id, client_id),
+                None => server.names().drop_consumer_subscriptions(conn_id, consumer_id),
+            }
             send_rep_ok_v2(registry, conn_id, req_seq, req_seq)
         }
         Err(_) => send_error_v2(registry, conn_id, req_seq, ErrorCode::InternalError),

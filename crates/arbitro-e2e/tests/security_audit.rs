@@ -276,6 +276,30 @@ async fn subscriptions_per_connection_are_capped() {
     server.shutdown().await;
 }
 
+/// AUDIT P1-1b. Unsubscribe carried only the consumer id, so dropping one
+/// filtered subscription retired its siblings on the same connection too.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_one_subscription_leaves_its_siblings_on_the_connection() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let sid = stream(&client, b"ub").await;
+    let cid = try_consumer(&client, sid, b"c", b"c", b"", MODE_FANOUT).await.expect("consumer");
+    let handle_a = client.subscribe(sid, cid, b"ub.a").await.expect("subscribe a");
+    let mut handle_b = client.subscribe(sid, cid, b"ub.b").await.expect("subscribe b");
+
+    drop(handle_a);
+    // Frames on one connection are handled in order: this lands after the Unsubscribe.
+    client.get_stream(b"ub").await.expect("round trip");
+
+    client
+        .publish_wait(sid, b"ub.b", bytes::Bytes::from_static(b"still here"))
+        .await
+        .expect("publish");
+    let got = tokio::time::timeout(Duration::from_secs(3), handle_b.recv()).await;
+    assert!(matches!(got, Ok(Some(_))), "dropping subscription ub.a retired sibling ub.b");
+    server.shutdown().await;
+}
+
 /// AUDIT N-4. DeleteMessage tombstoned a bare shard-global seq: the stream it
 /// named only picked the shard, so it deleted another stream's message.
 #[tokio::test(flavor = "multi_thread")]

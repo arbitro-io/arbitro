@@ -67,7 +67,7 @@ impl Drop for SubscriptionHandle {
         // Fire-and-forget Unsubscribe to the broker.
         // Silently dropped if the pool is exhausted, full, or torn down.
         let seq = self.inner.seq_alloc.next();
-        let frame = encode_unsub_v2(seq, self.consumer_id);
+        let frame = encode_unsub_v2(seq, self.consumer_id, self.sub_id);
         let _ = crate::publish::enqueue(&self.inner.pool, WriteFrame::Mono(frame));
     }
 }

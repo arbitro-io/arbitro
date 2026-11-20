@@ -442,11 +442,11 @@ pub(crate) fn encode_batch_nack_v2(
     Bytes::from(buf)
 }
 
-/// Unsubscribe frame — same body shape as SubFrame, action = Unsubscribe,
-/// filter is empty. Server routes by `consumer_id` only. Total: 28B (≤ INLINE_CAP).
+/// Unsubscribe frame naming the one subscription to retire; the broker
+/// routes by `consumer_id` and leaves its siblings bound.
 #[inline]
-pub(crate) fn encode_unsub_v2(seq: u64, consumer_id: u32) -> Bytes {
-    Unsubscribe { consumer_id }.encode(seq)
+pub(crate) fn encode_unsub_v2(seq: u64, consumer_id: u32, subscription_id: u32) -> Bytes {
+    Unsubscribe { consumer_id, subscription_id: Some(subscription_id) }.encode(seq)
 }
 
 #[inline]

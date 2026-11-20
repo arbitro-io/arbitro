@@ -523,11 +523,12 @@ impl CommandWorker {
     }
 
     pub(in crate::shard) fn handle_unsubscribe(&mut self, cmd: UnsubscribeCmd) {
-        let consumer_id = ConsumerId(cmd.subscription_id.0);
+        let consumer_id = cmd.consumer_id;
         let binding_ids: Vec<_> = self
             .bindings
             .iter()
             .filter(|b| b.consumer_id == consumer_id && b.connection_id == cmd.connection_id)
+            .filter(|b| cmd.only.is_none_or(|sid| b.subscription_id == sid))
             .map(|b| (b.binding_id, b.stream_id))
             .collect();
 

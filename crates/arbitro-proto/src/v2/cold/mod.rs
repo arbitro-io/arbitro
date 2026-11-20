@@ -130,7 +130,12 @@ cold_body! {
     Action::PauseConsumer  => pub struct PauseConsumer  { pub consumer_id: u32 },
     Action::ResumeConsumer => pub struct ResumeConsumer { pub consumer_id: u32 },
     Action::DeleteConsumer => pub struct DeleteConsumer { pub consumer_id: u32 },
-    Action::Unsubscribe    => pub struct Unsubscribe    { pub consumer_id: u32 },
+    // `subscription_id` names the one subscription to retire. Absent (older
+    // clients) retires every subscription of the consumer on the connection.
+    Action::Unsubscribe    => pub struct Unsubscribe    {
+        pub consumer_id:     u32,
+        pub subscription_id: Option<u32>,
+    },
 
     // ── Stream lookup / lifecycle (by name) ──────────────────────────
     //
@@ -330,6 +335,15 @@ pub struct SubjectLimit {
 mod tests {
     use super::*;
     use zerocopy::FromBytes;
+
+    /// TS, Go and C send Unsubscribe without `subscription_id`; it must still
+    /// decode, as "every subscription of the consumer".
+    #[test]
+    fn an_unsubscribe_without_a_subscription_id_still_decodes() {
+        let body = Unsubscribe::decode_body(br#"{"consumer_id":7}"#).expect("legacy body");
+        assert_eq!(body.consumer_id, 7);
+        assert_eq!(body.subscription_id, None);
+    }
 
     /// Generic header invariant: every cold body roundtrips through
     /// `encode(seq) → Header parse → decode_body`. Done for one

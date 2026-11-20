@@ -138,7 +138,9 @@ pub struct UnsubscribeCmd {
     /// Only this connection's bindings are retired; other connections on
     /// the same consumer keep theirs.
     pub connection_id: ConnectionId,
-    pub subscription_id: SubscriptionId,
+    pub consumer_id: ConsumerId,
+    /// The one subscription to retire; `None` retires all of the consumer's.
+    pub only: Option<SubscriptionId>,
     pub reply: oneshot::Sender<bool>,
 }
 
