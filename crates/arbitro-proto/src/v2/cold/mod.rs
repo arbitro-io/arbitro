@@ -304,6 +304,18 @@ pub struct SubscribeReject {
 /// unbounded binding set in a single dispatch.
 pub const MAX_SUBSCRIBE_BATCH: usize = 1024;
 
+/// Largest JSON body a management frame may carry. Every list one frame can
+/// hold (filters, subject limits, batch entries) fits well inside it; the
+/// 64 MiB frame limit exists for publish payloads, not for JSON to decode.
+pub const MAX_COLD_BODY_BYTES: usize = 1 << 20;
+
+/// Filters one subscription may declare.
+pub const MAX_FILTERS_PER_SUBSCRIPTION: usize = 256;
+
+/// Subject limits one consumer may declare. Also keeps the metadata
+/// record's u16 count and pattern lengths exact.
+pub const MAX_SUBJECT_LIMITS: usize = 1024;
+
 /// Per-subject inflight cap. Carried inside `CreateConsumer.subject_limits`.
 ///
 /// Empty `pattern` is rejected at dispatch time; wildcards (`*`, `>`)

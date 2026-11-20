@@ -95,6 +95,15 @@ pub async fn dispatch_frame_v2(
     };
     let req_seq = header.seq.get();
 
+    // Length first: a small hot frame pays one compare. Only publish bodies
+    // may use the full frame limit; everything else is a bounded JSON body.
+    if frame.len() - HEADER_SIZE > arbitro_proto::v2::cold::MAX_COLD_BODY_BYTES
+        && !action.is_publish()
+    {
+        send_error_v2(registry, conn_id, req_seq, ErrorCode::InvalidLength);
+        return Ok(());
+    }
+
     // H16: per-dispatch tracing event. Compiles to a near no-op when
     // the subscriber filter excludes TRACE (an atomic load + branch).
     // We use an event instead of a span guard so that nothing has to
@@ -528,6 +537,10 @@ fn v2_publish_batch(
     // panic) — we just check it ran to completion.
     {
         let expected = f.body.count.get();
+        if expected > arbitro_proto::v2::ingress::batch_pub_frame::MAX_BATCH_ENTRIES {
+            send_error_v2(registry, conn_id, req_seq, ErrorCode::InvalidEntryCount);
+            return;
+        }
         let actual: u32 = f.iter().count() as u32;
         if actual != expected {
             send_error_v2(registry, conn_id, req_seq, ErrorCode::InvalidEntryCount);
@@ -1171,6 +1184,9 @@ async fn subscribe_one(
     // H1: every filter validated. Empty `filters` = catch-all (legacy
     // single-empty-filter behaviour); each non-empty entry must parse
     // as a valid subject pattern.
+    if body.filters.len() > arbitro_proto::v2::cold::MAX_FILTERS_PER_SUBSCRIPTION {
+        return Err(ErrorCode::InvalidEntryCount);
+    }
     for f in &body.filters {
         if !f.is_empty() && arbitro_proto::validate::validate_subject(f).is_err() {
             return Err(ErrorCode::InvalidLength);
@@ -1211,10 +1227,12 @@ async fn subscribe_one(
     };
 
     // The client counts its subscriptions from 1 inside its own connection;
-    // the registry folds the connection in so two clients never collide.
-    let subscription_id = server
+    // the registry folds the connection in so two clients never collide, and
+    // refuses a new one past the connection's cap.
+    let (subscription_id, fresh) = server
         .names()
-        .resolve_subscription(conn_id, body.subscription_id);
+        .resolve_subscription(conn_id, body.subscription_id, consumer_id)
+        .ok_or(ErrorCode::InvalidEntryCount)?;
 
     // deliver_policy from consumer config (stored at CreateConsumer time).
     // Default: 0 = All (replay from beginning). The NameRegistry can hold
@@ -1285,11 +1303,15 @@ async fn subscribe_one(
     // EXISTING consumer would otherwise believe the `deliver_mode` it sent
     // rather than the one in force, and silently skip the local fan-out.
     let ref_seq = (consumer_id.0 as u64) | ((queue_id == QueueId(0)) as u64) << 63;
-    match reply {
+    let result = match reply {
         Ok(true) => Ok(ref_seq),
         Ok(false) => Err(ErrorCode::ConsumerNotFound),
         Err(_) => Err(ErrorCode::InternalError),
+    };
+    if result.is_err() && fresh {
+        server.names().forget_subscription(conn_id, body.subscription_id);
     }
+    result
 }
 
 /// N subscriptions, one round-trip. Each entry runs the identical
@@ -1407,7 +1429,10 @@ async fn v2_unsubscribe(
         .unsubscribe(ConnectionId(conn_id), SubscriptionId(consumer_id.0))
         .await
     {
-        Ok(_) => send_rep_ok_v2(registry, conn_id, req_seq, req_seq),
+        Ok(_) => {
+            server.names().drop_consumer_subscriptions(conn_id, consumer_id);
+            send_rep_ok_v2(registry, conn_id, req_seq, req_seq)
+        }
         Err(_) => send_error_v2(registry, conn_id, req_seq, ErrorCode::InternalError),
     }
 }
@@ -1891,6 +1916,17 @@ async fn v2_create_consumer(
     let subject_filter = body.subject.as_slice();
     if !subject_filter.is_empty()
         && arbitro_proto::validate::validate_subject(subject_filter).is_err()
+    {
+        send_error_v2(registry, conn_id, req_seq, ErrorCode::InvalidLength);
+        return;
+    }
+    // Limits land on the stream's shared match table and in the metadata
+    // record (u16 count, u16 pattern length): bounded and well-formed.
+    if body.subject_limits.len() > arbitro_proto::v2::cold::MAX_SUBJECT_LIMITS
+        || body
+            .subject_limits
+            .iter()
+            .any(|s| arbitro_proto::validate::validate_subject(&s.pattern).is_err())
     {
         send_error_v2(registry, conn_id, req_seq, ErrorCode::InvalidLength);
         return;
@@ -2509,14 +2545,23 @@ fn v2_create_cron(
         send_error_v2(registry, conn_id, req_seq, ErrorCode::InternalError);
         return;
     }
+    let refuse = |code: ErrorCode| {
+        registry.release_quota(conn_id, crate::transport::registry::QuotaKind::Cron);
+        send_error_v2(registry, conn_id, req_seq, code);
+    };
     let body_bytes = &frame[HEADER_SIZE..];
     let body = match arbitro_proto::wire::cron::decode_create_cron(body_bytes) {
         Ok(b) => b,
-        Err(_) => {
-            send_error_v2(registry, conn_id, req_seq, ErrorCode::InternalError);
-            return;
-        }
+        Err(_) => return refuse(ErrorCode::InternalError),
     };
+    // Names and schedules are encoded with u16 lengths downstream.
+    let max = arbitro_proto::validate::MAX_NAME_LEN;
+    if arbitro_proto::validate::validate_name(body.name.as_bytes()).is_err()
+        || body.every.len() > max
+        || body.tz.as_ref().is_some_and(|tz| tz.len() > max)
+    {
+        return refuse(ErrorCode::InvalidLength);
+    }
     match cron_registry.create(
         Bytes::copy_from_slice(body.name.as_bytes()),
         &body.every,
@@ -2528,7 +2573,7 @@ fn v2_create_cron(
         Ok(()) => send_rep_ok_v2(registry, conn_id, req_seq, 0),
         Err(msg) => {
             tracing::warn!(conn_id, name = %body.name, error = %msg, "create_cron failed");
-            send_error_v2(registry, conn_id, req_seq, ErrorCode::InternalError);
+            refuse(ErrorCode::InternalError);
         }
     }
 }

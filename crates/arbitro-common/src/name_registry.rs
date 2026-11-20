@@ -234,8 +234,14 @@ struct Inner {
     /// the second would retire the first's binding. Folding the connection
     /// in here is what makes the id unique broker-wide, and keeps the
     /// client free to count from 1 without coordinating with anyone.
-    subscriptions_by_conn: HashMap<(u64, u32), SubscriptionId, foldhash::fast::FixedState>,
+    /// The consumer rides along so an Unsubscribe naming only the consumer
+    /// can release its translations.
+    subscriptions_by_conn: HashMap<(u64, u32), (SubscriptionId, ConsumerId), foldhash::fast::FixedState>,
     next_subscription: u32,
+    /// Live translations per connection, checked against
+    /// `max_subscriptions_per_conn` (0 = unlimited).
+    subscription_counts: HashMap<u64, u32, foldhash::fast::FixedState>,
+    max_subscriptions_per_conn: u32,
 }
 
 const CONSUMER_STREAM_UNSET: u32 = u32::MAX;
@@ -300,6 +306,8 @@ impl Inner {
                 foldhash::fast::FixedState::default(),
             ),
             next_subscription: 1,
+            subscription_counts: HashMap::with_hasher(foldhash::fast::FixedState::default()),
+            max_subscriptions_per_conn: 0,
         }
     }
 }
@@ -945,27 +953,74 @@ impl NameRegistry {
     /// same number arrives from every connection. Folding the connection in
     /// makes it unique; repeating the same pair returns the same id, which is
     /// what makes a re-subscribe idempotent instead of leaking a slot.
-    pub fn resolve_subscription(&self, connection_id: u64, client_id: u32) -> SubscriptionId {
+    ///
+    /// `None` when the pair is new and the connection already holds
+    /// `max_subscriptions_per_conn` subscriptions. `Some((id, true))` for a
+    /// new translation, which the caller rolls back with
+    /// [`Self::forget_subscription`] if the subscribe then fails.
+    pub fn resolve_subscription(
+        &self,
+        connection_id: u64,
+        client_id: u32,
+        consumer: ConsumerId,
+    ) -> Option<(SubscriptionId, bool)> {
         let mut g = self.inner.lock().expect("name registry poisoned");
         let key = (connection_id, client_id);
-        if let Some(&id) = g.subscriptions_by_conn.get(&key) {
-            return id;
+        if let Some(entry) = g.subscriptions_by_conn.get_mut(&key) {
+            entry.1 = consumer;
+            return Some((entry.0, false));
+        }
+        let held = g.subscription_counts.get(&connection_id).copied().unwrap_or(0);
+        if g.max_subscriptions_per_conn > 0 && held >= g.max_subscriptions_per_conn {
+            return None;
         }
         let id = SubscriptionId(g.next_subscription);
         g.next_subscription += 1;
-        g.subscriptions_by_conn.insert(key, id);
-        id
+        g.subscriptions_by_conn.insert(key, (id, consumer));
+        *g.subscription_counts.entry(connection_id).or_insert(0) += 1;
+        Some((id, true))
+    }
+
+    /// Cap on live subscriptions per connection (0 = unlimited).
+    pub fn set_max_subscriptions_per_conn(&self, max: u32) {
+        self.inner.lock().expect("name registry poisoned").max_subscriptions_per_conn = max;
+    }
+
+    /// Drop one translation — a subscribe that failed after resolving.
+    pub fn forget_subscription(&self, connection_id: u64, client_id: u32) {
+        let mut g = self.inner.lock().expect("name registry poisoned");
+        if g.subscriptions_by_conn.remove(&(connection_id, client_id)).is_some() {
+            Self::uncount_subscriptions(&mut g, connection_id, 1);
+        }
+    }
+
+    /// Drop the translations of `consumer` on a connection — an Unsubscribe
+    /// that names only the consumer retires all of them.
+    pub fn drop_consumer_subscriptions(&self, connection_id: u64, consumer: ConsumerId) {
+        let mut g = self.inner.lock().expect("name registry poisoned");
+        let before = g.subscriptions_by_conn.len();
+        g.subscriptions_by_conn
+            .retain(|&(conn, _), &mut (_, c)| conn != connection_id || c != consumer);
+        let dropped = (before - g.subscriptions_by_conn.len()) as u32;
+        Self::uncount_subscriptions(&mut g, connection_id, dropped);
     }
 
     /// Forget every subscription a connection owned. Called on disconnect —
     /// the bindings are already retired by the engine, and leaving the
     /// translations behind would pin ids for a connection that is gone.
     pub fn drop_connection_subscriptions(&self, connection_id: u64) {
-        self.inner
-            .lock()
-            .expect("name registry poisoned")
-            .subscriptions_by_conn
-            .retain(|&(conn, _), _| conn != connection_id);
+        let mut g = self.inner.lock().expect("name registry poisoned");
+        g.subscriptions_by_conn.retain(|&(conn, _), _| conn != connection_id);
+        g.subscription_counts.remove(&connection_id);
+    }
+
+    fn uncount_subscriptions(g: &mut Inner, connection_id: u64, n: u32) {
+        if let Some(held) = g.subscription_counts.get_mut(&connection_id) {
+            *held = held.saturating_sub(n);
+            if *held == 0 {
+                g.subscription_counts.remove(&connection_id);
+            }
+        }
     }
 
     /// Record a consumer's resolved queue id so subsequent `Subscribe`

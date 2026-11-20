@@ -18,6 +18,8 @@ pub struct TestServerBuilder {
     max_feed_per_cycle: Option<usize>,
     max_connections: Option<u32>,
     auth_token: Option<String>,
+    max_consumers_per_conn: Option<u32>,
+    max_subscriptions_per_conn: Option<u32>,
 }
 
 impl Default for TestServerBuilder {
@@ -41,7 +43,19 @@ impl TestServerBuilder {
             max_feed_per_cycle: None,
             max_connections: None,
             auth_token: None,
+            max_consumers_per_conn: None,
+            max_subscriptions_per_conn: None,
         }
+    }
+
+    pub fn max_consumers_per_conn(mut self, max: u32) -> Self {
+        self.max_consumers_per_conn = Some(max);
+        self
+    }
+
+    pub fn max_subscriptions_per_conn(mut self, max: u32) -> Self {
+        self.max_subscriptions_per_conn = Some(max);
+        self
     }
 
     /// Require this shared bearer token from every connection.
@@ -153,6 +167,12 @@ impl TestServerBuilder {
         }
         if let Some(max) = self.max_connections {
             config = config.max_connections(max);
+        }
+        if let Some(max) = self.max_consumers_per_conn {
+            config = config.max_consumers_per_conn(max);
+        }
+        if let Some(max) = self.max_subscriptions_per_conn {
+            config = config.max_subscriptions_per_conn(max);
         }
 
         if let Some(ref dir) = self.data_dir {

@@ -59,6 +59,11 @@ pub struct BatchPubEntryHeader {
 pub const BATCH_PUB_ENTRY_HEADER_SIZE: usize = core::mem::size_of::<BatchPubEntryHeader>();
 const _: () = assert!(BATCH_PUB_ENTRY_HEADER_SIZE == 8);
 
+/// Entries one PublishBatch frame may carry. Each entry costs the broker a
+/// full in-memory entry, so the frame size alone (64 MiB of 9-byte entries)
+/// would let one frame buy hundreds of megabytes.
+pub const MAX_BATCH_ENTRIES: u32 = 65_536;
+
 // ── DST view ───────────────────────────────────────────────────────────
 
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]

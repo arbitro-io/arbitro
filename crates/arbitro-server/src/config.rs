@@ -89,6 +89,9 @@ pub struct Config {
     pub max_consumers_per_conn: u32,
     /// Max crons a single connection may create (0 = unlimited, default: 1000).
     pub max_crons_per_conn: u32,
+    /// Max subscriptions a single connection may hold open (0 = unlimited,
+    /// default: 10000). Each one rebuilds its shard's delivery snapshot.
+    pub max_subscriptions_per_conn: u32,
 }
 
 /// Fsync/durability policy for the persistent stores.
@@ -145,6 +148,7 @@ impl Config {
             max_streams_per_conn: env_parse("ARBITRO_MAX_STREAMS_PER_CONN", 1000),
             max_consumers_per_conn: env_parse("ARBITRO_MAX_CONSUMERS_PER_CONN", 1000),
             max_crons_per_conn: env_parse("ARBITRO_MAX_CRONS_PER_CONN", 1000),
+            max_subscriptions_per_conn: env_parse("ARBITRO_MAX_SUBSCRIPTIONS_PER_CONN", 10_000),
         }
     }
 
@@ -275,6 +279,11 @@ impl Config {
         self.max_crons_per_conn = max;
         self
     }
+
+    pub fn max_subscriptions_per_conn(mut self, max: u32) -> Self {
+        self.max_subscriptions_per_conn = max;
+        self
+    }
 }
 
 impl Default for Config {
@@ -307,6 +316,7 @@ impl Default for Config {
             max_streams_per_conn: 1000,
             max_consumers_per_conn: 1000,
             max_crons_per_conn: 1000,
+            max_subscriptions_per_conn: 10_000,
         }
     }
 }

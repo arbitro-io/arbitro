@@ -131,6 +131,151 @@ async fn a_dropped_connection_leaves_no_cron_worker_behind() {
     server.shutdown().await;
 }
 
+/// The action of the next frame the broker sends on a raw connection.
+async fn reply_action(sock: &mut tokio::net::TcpStream) -> u16 {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0u8; arbitro_proto::v2::header::HEADER_SIZE];
+    tokio::time::timeout(Duration::from_secs(5), sock.read_exact(&mut header))
+        .await
+        .expect("reply within 5 s")
+        .expect("read reply");
+    let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    let mut body = vec![0u8; len];
+    sock.read_exact(&mut body).await.expect("reply body");
+    u16::from_le_bytes([header[0], header[1]])
+}
+
+/// Sends one Subscribe with `filters` on a raw connection; returns the reply action.
+async fn raw_subscribe(server: &TestServer, consumer_id: u32, filters: Vec<Vec<u8>>) -> u16 {
+    use arbitro_proto::v2::cold::{ColdBody, Subscribe};
+    use tokio::io::AsyncWriteExt;
+    let mut raw = raw_connection(&server.addr).await;
+    let frame = Subscribe { consumer_id, subscription_id: 1, filters }.encode(1);
+    raw.write_all(&frame).await.expect("write subscribe");
+    reply_action(&mut raw).await
+}
+
+/// AUDIT P1-7 / P2-3. `subject_limits` had no count, length or syntax check;
+/// past u16::MAX the metadata encoder silently truncated the count, so the
+/// consumer came back after a restart with different limits.
+#[tokio::test(flavor = "multi_thread")]
+async fn subject_limits_are_bounded_and_validated() {
+    use arbitro_proto::v2::manager::SubjectLimit;
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let sid = stream(&client, b"sl").await;
+    let patterns: Vec<Vec<u8>> = (0..2000).map(|i| format!("sl.k{i}").into_bytes()).collect();
+    let many: Vec<SubjectLimit<'_>> = patterns.iter().map(|p| SubjectLimit { pattern: p, limit: 1 }).collect();
+    let create = |name: &'static [u8], limits: Vec<SubjectLimit<'static>>| {
+        let client = client.clone();
+        async move {
+            client
+                .create_consumer_with_limits(sid, name, name, b"", 0, ACK_EXPLICIT, DELIVER_ALL, MODE_FANOUT, 30_000, 0, &limits)
+                .await
+        }
+    };
+    let too_many = client
+        .create_consumer_with_limits(sid, b"many", b"many", b"", 0, ACK_EXPLICIT, DELIVER_ALL, MODE_FANOUT, 30_000, 0, &many)
+        .await;
+    assert!(too_many.is_err(), "2000 subject limits were accepted");
+    let malformed = create(b"bad", vec![SubjectLimit { pattern: b"sl..x", limit: 1 }]).await;
+    assert!(malformed.is_err(), "a malformed subject-limit pattern was accepted");
+    let fine = create(b"ok", vec![SubjectLimit { pattern: b"sl.>", limit: 1 }]).await;
+    assert!(fine.is_ok(), "control: one valid limit must be accepted");
+    server.shutdown().await;
+}
+
+/// AUDIT N-14. A subscription's filter list had no length cap, and a
+/// management frame's JSON body was bounded only by the 64 MiB frame limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_cannot_carry_unbounded_filters() {
+    use arbitro_proto::action::Action;
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let sid = stream(&client, b"fl").await;
+    let cid = try_consumer(&client, sid, b"c", b"c", b"", MODE_FANOUT).await.expect("consumer");
+
+    let many = raw_subscribe(&server, cid, vec![b"fl.a".to_vec(); 1000]).await;
+    assert_eq!(many, Action::RepError.as_u16(), "1000 filters on one subscription were accepted");
+    let huge = raw_subscribe(&server, cid, vec![Vec::new(); 1_000_000]).await;
+    assert_eq!(huge, Action::RepError.as_u16(), "a multi-megabyte management body was decoded");
+    let one = raw_subscribe(&server, cid, vec![b"fl.a".to_vec()]).await;
+    assert_eq!(one, Action::RepOk.as_u16(), "control: one filter must be accepted");
+    server.shutdown().await;
+}
+
+/// AUDIT N-14. A cron name past u16::MAX bytes was encoded with a truncated
+/// length; nothing bounded it at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cron_name_is_bounded() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let name = vec![b'c'; 300];
+    let created = client.cron(&name).every(b"* * * * * *").run(|_ctx| async {}).await;
+    assert!(created.is_err(), "a 300-byte cron name was accepted");
+    server.shutdown().await;
+}
+
+/// AUDIT N-14. A PublishBatch frame's entry count was bounded only by the
+/// frame size: millions of one-byte entries each allocated a full entry.
+/// Raw, because the client library splits large batches itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publish_batch_has_an_entry_cap() {
+    use arbitro_proto::action::Action;
+    use arbitro_proto::v2::ingress::batch_pub_frame::BatchPubFrame;
+    use arbitro_proto::v2::ingress::BATCH_PUB_ENTRY_HEADER_SIZE;
+    use tokio::io::AsyncWriteExt;
+    const ENTRIES: usize = 70_000;
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let sid = stream(&client, b"pb").await;
+    let entries: Vec<(&[u8], &[u8], &[u8])> = (0..ENTRIES).map(|_| (&b"pb.a"[..], &b""[..], &b"x"[..])).collect();
+    let tail = ENTRIES * (BATCH_PUB_ENTRY_HEADER_SIZE + 4 + 1);
+    let mut frame = vec![0u8; BatchPubFrame::wire_size(tail)];
+    BatchPubFrame::encode_into(&mut frame, 1, sid, 0, 0, &entries);
+
+    let mut raw = raw_connection(&server.addr).await;
+    raw.write_all(&frame).await.expect("write batch");
+    assert_eq!(
+        reply_action(&mut raw).await,
+        Action::RepError.as_u16(),
+        "a {ENTRIES}-entry batch frame was accepted"
+    );
+    server.shutdown().await;
+}
+
+/// Found testing N-15: `Config::max_*_per_conn` never reached the connection
+/// registry, which kept its built-in 1000 whatever the operator configured.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_configured_consumer_quota_is_honoured() {
+    let mut server = TestServerBuilder::new().max_consumers_per_conn(2).spawn().await;
+    let client = server.connect().await;
+    let sid = stream(&client, b"cq").await;
+    assert!(try_consumer(&client, sid, b"a", b"a", b"", MODE_FANOUT).await.is_some());
+    assert!(try_consumer(&client, sid, b"b", b"b", b"", MODE_FANOUT).await.is_some());
+    let third = try_consumer(&client, sid, b"c", b"c", b"", MODE_FANOUT).await;
+    assert_eq!(third, None, "a quota of 2 consumers per connection let a third through");
+    server.shutdown().await;
+}
+
+/// AUDIT N-15. Nothing bounded how many subscriptions one connection could
+/// open, and each one rebuilds the shard's snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn subscriptions_per_connection_are_capped() {
+    let mut server = TestServerBuilder::new().max_subscriptions_per_conn(100).spawn().await;
+    let client = server.connect().await;
+    let sid = stream(&client, b"sc").await;
+    let cid = try_consumer(&client, sid, b"c", b"c", b"", MODE_FANOUT).await.expect("consumer");
+    let opened = client
+        .subscribe_batch(sid, cid, vec![b"sc.a".to_vec(); 100])
+        .await
+        .expect("100 subscriptions within the cap");
+    assert!(opened.rejected.is_empty(), "control: the first 100 are accepted");
+    let past = client.subscribe(sid, cid, b"sc.b").await;
+    assert!(past.is_err(), "subscription #101 was accepted past a cap of 100");
+    server.shutdown().await;
+}
+
 /// AUDIT N-4. DeleteMessage tombstoned a bare shard-global seq: the stream it
 /// named only picked the shard, so it deleted another stream's message.
 #[tokio::test(flavor = "multi_thread")]

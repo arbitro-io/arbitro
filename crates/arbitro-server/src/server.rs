@@ -63,6 +63,13 @@ impl ArbitroServer {
         // F8: hook the registry up to the shared millisecond clock so
         // `touch()` / sweeps don't need per-call `SystemTime::now()`.
         registry.set_clock(server.clock());
+        // The configured quotas; the registry otherwise keeps its built-in 1000s.
+        registry.set_quota_limits(crate::transport::registry::QuotaLimits {
+            max_streams_per_conn: config.max_streams_per_conn,
+            max_consumers_per_conn: config.max_consumers_per_conn,
+            max_crons_per_conn: config.max_crons_per_conn,
+        });
+        server.names().set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
         // H10: wire the shared SilentDrops so `enqueue()` can bump the
         // conn-write counter and the metrics loop can read deltas.
         registry.set_silent_drops(server.silent_drops());
