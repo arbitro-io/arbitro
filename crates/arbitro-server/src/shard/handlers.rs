@@ -167,13 +167,24 @@ impl CommandWorker {
         crate::lifecycle_trace!("a14_acker_reply_sent", 0, 0, "shard");
     }
 
-    pub(in crate::shard) fn handle_nack(&mut self, cmd: NackCmd) {
+    pub(in crate::shard) fn handle_nack(&mut self, mut cmd: NackCmd) {
         let conn = ConnectionId(cmd.conn_id);
         if !self.connection_owns(conn, cmd.consumer_id, &cmd.entries) {
             let _ = cmd.reply.send(NackReply {
                 requeued: 0,
                 not_found: cmd.entries.len() as u32,
             });
+            return;
+        }
+
+        // Only a message in flight to this connection can be nacked: anything
+        // else would cost a wheel timer, a DLQ counter or a shard-wide rewind.
+        self.drain_notifications();
+        let named = cmd.entries.len() as u32;
+        cmd.entries.retain(|e| self.pending_on_connection(conn, cmd.consumer_id, e));
+        let not_found = named - cmd.entries.len() as u32;
+        if cmd.entries.is_empty() {
+            let _ = cmd.reply.send(NackReply { requeued: 0, not_found });
             return;
         }
 
@@ -226,7 +237,7 @@ impl CommandWorker {
             if keep.is_empty() {
                 let _ = cmd.reply.send(NackReply {
                     requeued: dlq_seqs.len() as u32,
-                    not_found: 0,
+                    not_found,
                 });
                 return;
             }
@@ -242,9 +253,6 @@ impl CommandWorker {
         } else {
             cmd
         };
-
-        // Process pending drain notifications first.
-        self.drain_notifications();
 
         if cmd.delay_ms > 0 {
             // ── Delayed nack: insert into timing wheel, don't rewind yet ──
@@ -301,7 +309,7 @@ impl CommandWorker {
 
             let _ = cmd.reply.send(NackReply {
                 requeued,
-                not_found: 0,
+                not_found,
             });
         } else {
             // ── Immediate nack: existing behavior ─────────────────────────
@@ -348,7 +356,7 @@ impl CommandWorker {
 
             let _ = cmd.reply.send(NackReply {
                 requeued,
-                not_found: 0,
+                not_found,
             });
         }
     }

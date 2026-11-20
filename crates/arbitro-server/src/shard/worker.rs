@@ -1595,13 +1595,12 @@ mod tests {
         );
     }
 
-    /// Control for the test above: the connection that holds the message in
-    /// flight still terminates it.
-    #[test]
-    fn ack_term_from_the_holder_deletes_the_message() {
+    /// A worker whose consumer 1 has one binding (connection 7, client sub
+    /// id 1) holding the store's only entry in flight. Returns that seq.
+    fn worker_with_one_in_flight() -> (CommandWorker, crate::shard::drain_events::DrainEventConsumer, u64) {
         use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
-        use arbitro_engine_v2::command::{AckEntry, Command, DeliveredEntry};
-        let (mut w, _drain_evt_rx) = test_worker();
+        use arbitro_engine_v2::command::{Command, DeliveredEntry};
+        let (mut w, drain_evt_rx) = test_worker();
         let entry = arbitro_store::EntryRef {
             stream_id: 1,
             subject: b"s.a",
@@ -1636,7 +1635,15 @@ mod tests {
         let binding_id = e.subscribe(ConnectionId(7), SubscriptionId(1)).0.unwrap();
         let delivered = [DeliveredEntry { seq, subject_hash: 0, _pad: 0 }];
         let _ = e.execute(&Command::Delivered { stream_id: StreamId(1), binding_id, entries: &delivered });
+        (w, drain_evt_rx, seq)
+    }
 
+    /// Control for the test above: the connection that holds the message in
+    /// flight still terminates it.
+    #[test]
+    fn ack_term_from_the_holder_deletes_the_message() {
+        use arbitro_engine_v2::command::AckEntry;
+        let (mut w, _drain_evt_rx, seq) = worker_with_one_in_flight();
         let (reply, _rx) = tokio::sync::oneshot::channel();
         w.handle_ack_term(crate::shard::command::AckCmd {
             consumer_id: ConsumerId(1),
@@ -1645,6 +1652,43 @@ mod tests {
             reply,
         });
         assert!(!w.store.lock().tombstone_at(seq), "the holder's AckTerm must tombstone the entry");
+    }
+
+    fn nack(w: &mut CommandWorker, seqs: impl Iterator<Item = u64>, delay_ms: u32) {
+        use arbitro_engine_v2::command::AckEntry;
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        w.handle_nack(crate::shard::command::NackCmd {
+            consumer_id: ConsumerId(1),
+            conn_id: 7,
+            entries: seqs.map(|seq| AckEntry { stream_id: StreamId(1), seq, sub_id: 1 }).collect(),
+            delay_ms,
+            reply,
+        });
+    }
+
+    /// AUDIT N-5. A delayed nack scheduled one wheel timer per named seq
+    /// without checking the seq was in flight: an owner of one binding could
+    /// park unbounded timers for up to ~49 days.
+    #[test]
+    fn a_delayed_nack_schedules_only_messages_in_flight() {
+        let (mut w, _drain_evt_rx, seq) = worker_with_one_in_flight();
+        nack(&mut w, seq + 1..seq + 1001, 60_000);
+        let timers = w.wheel.as_ref().map_or(0, |wheel| wheel.len());
+        assert_eq!(timers, 0, "1000 never-delivered seqs scheduled {timers} timers");
+        nack(&mut w, std::iter::once(seq), 60_000);
+        assert_eq!(w.wheel.as_ref().map_or(0, |wheel| wheel.len()), 1, "the in-flight seq is scheduled");
+    }
+
+    /// AUDIT N-16. An immediate nack of a seq never delivered to the caller
+    /// rewound the shard-wide drain cursor to it, forcing a re-walk of the
+    /// journal for every consumer on the shard.
+    #[test]
+    fn a_nack_of_a_message_not_in_flight_does_not_rewind_the_shard() {
+        let (mut w, _drain_evt_rx, seq) = worker_with_one_in_flight();
+        w.counters.set_cursor(seq + 500);
+        nack(&mut w, std::iter::once(seq + 100), 0);
+        assert_eq!(w.counters.cursor(), seq + 500, "a never-delivered seq moved the shard cursor");
+        assert_eq!(w.counters.take_rewind(), None);
     }
 
     /// Chaos regression — a `Delivered` notification whose binding was
