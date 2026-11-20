@@ -868,21 +868,44 @@ impl CommandWorker {
     }
 
     pub(in crate::shard) fn handle_delete_message(&mut self, cmd: DeleteMessageCmd) {
-        let found = self.store.lock().tombstone_at(cmd.seq);
+        let mut store = self.store.lock();
+        let mut in_stream = false;
+        let _ = store.get(cmd.seq, &mut |e| in_stream = e.stream_id == cmd.stream_id.0);
+        let found = in_stream && store.tombstone_at(cmd.seq);
         let _ = cmd.reply.send(found);
     }
 
     /// AckTerm = normal ack + tombstone the entry (prevents redelivery to ALL consumers).
     pub(in crate::shard) fn handle_ack_term(&mut self, cmd: AckCmd) {
-        // Tombstone each entry in the store.
+        // Pending is registered from drain notifications; read it current.
+        self.drain_notifications();
+        let conn = ConnectionId(cmd.conn_id);
         {
             let mut store = self.store.lock();
             for entry in &cmd.entries {
-                store.tombstone_at(entry.seq);
+                // Only a message this connection holds for this consumer may be terminated.
+                if self.pending_on_connection(conn, cmd.consumer_id, entry) {
+                    store.tombstone_at(entry.seq);
+                }
             }
         }
         // Proceed with normal ack logic (release pending + inflight).
         self.handle_ack(cmd);
+    }
+
+    /// `entry.seq` is in flight on a binding of `consumer` held by `conn`.
+    fn pending_on_connection(&self, conn: ConnectionId, consumer: ConsumerId, entry: &AckEntry) -> bool {
+        let catalog = &self.engine.ctx().catalog;
+        if entry.sub_id != 0 {
+            return catalog
+                .binding_for_subscription(conn, entry.sub_id)
+                .is_some_and(|b| b.consumer_id == consumer && b.is_pending(entry.seq));
+        }
+        catalog
+            .bindings_for_consumer(consumer)
+            .iter()
+            .filter_map(|id| catalog.binding(*id))
+            .any(|b| b.connection_id == conn && b.is_pending(entry.seq))
     }
 
     // ── Background eviction — max_age ───────────────────────────────────

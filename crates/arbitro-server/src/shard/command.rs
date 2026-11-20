@@ -273,6 +273,8 @@ pub struct DrainSubjectCmd {
 
 /// Tombstone a single message by sequence. Returns true if found.
 pub struct DeleteMessageCmd {
+    /// The seq is shard-global: only an entry of this stream may be deleted.
+    pub stream_id: StreamId,
     pub seq: u64,
     pub reply: oneshot::Sender<bool>,
 }

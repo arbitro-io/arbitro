@@ -42,6 +42,34 @@ async fn try_consumer(
         .map(|resp| TestServer::parse_id(&resp))
 }
 
+/// AUDIT N-4. DeleteMessage tombstoned a bare shard-global seq: the stream it
+/// named only picked the shard, so it deleted another stream's message.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_message_only_deletes_inside_the_named_stream() {
+    let mut server = TestServerBuilder::new().shard_count(1).spawn().await;
+    let client = server.connect().await;
+    let _x = stream(&client, b"dx").await;
+    let y = stream(&client, b"dy").await;
+    let reply = client
+        .publish_wait(y, b"dy.a", bytes::Bytes::from_static(b"keep"))
+        .await
+        .expect("publish");
+    let seq = u64::from_le_bytes(reply[..8].try_into().unwrap());
+
+    let _ = client.delete_message(b"dx", seq).await;
+
+    let cid = try_consumer(&client, y, b"reader", b"reader", b"", MODE_FANOUT)
+        .await
+        .expect("consumer");
+    let mut sub = client.subscribe(y, cid, b"").await.expect("subscribe");
+    let got = tokio::time::timeout(Duration::from_secs(3), sub.recv()).await;
+    assert!(
+        matches!(got, Ok(Some(_))),
+        "a DeleteMessage naming stream dx deleted seq {seq} of stream dy"
+    );
+    server.shutdown().await;
+}
+
 /// AUDIT N-1. Once the consumer slots run out, the registry hands back a
 /// `u32::MAX` sentinel; the filter write used it as an index before the
 /// sentinel check, growing a Vec to 2^32 entries and aborting the process.

@@ -1749,7 +1749,7 @@ async fn v2_delete_message(
         }
     };
     let shard = server.shard_for(seq_stream);
-    match shard.delete_message(body.seq).await {
+    match shard.delete_message(seq_stream, body.seq).await {
         Ok(found) => send_rep_ok_v2(registry, conn_id, req_seq, u64::from(found)),
         Err(_) => send_error_v2(registry, conn_id, req_seq, ErrorCode::InternalError),
     }

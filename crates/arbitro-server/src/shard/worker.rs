@@ -1563,6 +1563,90 @@ mod tests {
         (worker, drain_evt_rx)
     }
 
+    /// AUDIT N-3. AckTerm tombstoned each named seq in the shard-wide store
+    /// before the ownership check ran, so a connection holding no binding
+    /// could delete any stream's message on the shard.
+    #[test]
+    fn ack_term_from_a_connection_without_the_message_deletes_nothing() {
+        use arbitro_engine_v2::command::AckEntry;
+        let (mut w, _drain_evt_rx) = test_worker();
+        let entry = arbitro_store::EntryRef {
+            stream_id: 1,
+            subject: b"s.a",
+            payload: b"p",
+            flags: 0,
+            deliver_at_ms: 0,
+        };
+        let seq = w.store.lock().append(entry, 0).expect("append");
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        w.handle_ack_term(crate::shard::command::AckCmd {
+            consumer_id: ConsumerId(1),
+            conn_id: 99,
+            entries: vec![AckEntry {
+                stream_id: StreamId(1),
+                seq,
+                sub_id: 0,
+            }],
+            reply,
+        });
+        assert!(
+            w.store.lock().tombstone_at(seq),
+            "an AckTerm from a connection that was never sent the message deleted it"
+        );
+    }
+
+    /// Control for the test above: the connection that holds the message in
+    /// flight still terminates it.
+    #[test]
+    fn ack_term_from_the_holder_deletes_the_message() {
+        use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
+        use arbitro_engine_v2::command::{AckEntry, Command, DeliveredEntry};
+        let (mut w, _drain_evt_rx) = test_worker();
+        let entry = arbitro_store::EntryRef {
+            stream_id: 1,
+            subject: b"s.a",
+            payload: b"p",
+            flags: 0,
+            deliver_at_ms: 0,
+        };
+        let seq = w.store.lock().append(entry, 0).expect("append");
+        let e = &mut w.engine;
+        e.create_stream(StreamConfig { id: StreamId(1), name: b"s".to_vec() }).unwrap();
+        e.create_consumer(ConsumerConfig {
+            id: ConsumerId(1),
+            queue_id: QueueId(0),
+            stream_id: StreamId(1),
+            durable: true,
+            ack_policy: arbitro_engine_v2::types::AckPolicy::Explicit,
+            max_inflight: 10,
+            ack_wait_ms: 0,
+            max_nack: 0,
+            filter: Box::default(),
+        })
+        .unwrap();
+        e.create_subscription(SubscriptionConfig {
+            id: SubscriptionId(1),
+            external_id: 1,
+            stream_id: StreamId(1),
+            consumer_id: ConsumerId(1),
+            filters: vec![],
+        })
+        .unwrap();
+        e.open_connection(ConnectionId(7), NodeId(1));
+        let binding_id = e.subscribe(ConnectionId(7), SubscriptionId(1)).0.unwrap();
+        let delivered = [DeliveredEntry { seq, subject_hash: 0, _pad: 0 }];
+        let _ = e.execute(&Command::Delivered { stream_id: StreamId(1), binding_id, entries: &delivered });
+
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        w.handle_ack_term(crate::shard::command::AckCmd {
+            consumer_id: ConsumerId(1),
+            conn_id: 7,
+            entries: vec![AckEntry { stream_id: StreamId(1), seq, sub_id: 1 }],
+            reply,
+        });
+        assert!(!w.store.lock().tombstone_at(seq), "the holder's AckTerm must tombstone the entry");
+    }
+
     /// Chaos regression — a `Delivered` notification whose binding was
     /// retired before it applied (consumer force-disconnect while the
     /// delivery was in flight on the notify ring) must REVERSE the

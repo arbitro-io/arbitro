@@ -239,9 +239,10 @@ impl ShardHandle {
     }
 
     /// Tombstone a single message by sequence. Returns true if found.
-    pub async fn delete_message(&self, seq: u64) -> Result<bool, SendError> {
+    pub async fn delete_message(&self, stream_id: StreamId, seq: u64) -> Result<bool, SendError> {
         let (tx, rx) = oneshot::channel();
         self.send(ShardCommand::DeleteMessage(DeleteMessageCmd {
+            stream_id,
             seq,
             reply: tx,
         }))
