@@ -60,6 +60,11 @@ pub struct Header {
 
 pub const HEADER_SIZE: usize = 16;
 
+/// Ceiling on any frame body either side may send: a broker's configured
+/// `max_frame_size` cannot exceed it, and a peer announcing more is refused
+/// before anything is reserved.
+pub const MAX_FRAME_BODY_BYTES: usize = 256 << 20;
+
 /// Protocol version negotiated in the `HelloFrame` handshake.
 /// Not stored per-frame.
 pub const CURRENT_VERSION: u8 = 2;

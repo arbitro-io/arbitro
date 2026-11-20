@@ -85,6 +85,9 @@ pub(crate) async fn reader_task<R: AsyncRead + Unpin>(
                         };
                         h.msg_len.get() as usize
                     };
+                    if msg_len > arbitro_proto::v2::header::MAX_FRAME_BODY_BYTES {
+                        return Err(ClientError::Proto(arbitro_proto::error::ProtoError::InvalidLength));
+                    }
                     let total = HEADER_SIZE + msg_len;
                     if buf.len() < total {
                         buf.reserve(total - buf.len());
@@ -398,6 +401,30 @@ mod tests {
         buf[8..16].copy_from_slice(&seq.to_le_bytes());
         buf[HEADER_SIZE..].copy_from_slice(body);
         buf
+    }
+
+    /// AUDIT N-13. The reader reserved whatever `msg_len` a peer announced
+    /// (a wire u32, up to 4 GiB) and waited for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_length_past_the_protocol_ceiling_is_refused() {
+        use arbitro_proto::action::Action;
+        let cancel = CancellationToken::new();
+        let inner = make_inner(cancel.clone());
+        let (mut peer, ours) = tokio::io::duplex(64);
+        let mut header = make_frame(Action::RepOk.as_u16(), 1, &[]);
+        header[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        peer.write_all(&header).await.unwrap();
+
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader_task(ours, inner, cancel),
+        )
+        .await;
+        assert!(
+            matches!(ended, Ok(Err(_))),
+            "a 4 GiB frame length was reserved and waited on instead of refused"
+        );
+        drop(peer);
     }
 
     /// Feed a frame split across two writes; the reader must reassemble it

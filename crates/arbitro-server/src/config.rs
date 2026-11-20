@@ -174,7 +174,7 @@ impl Config {
             "ARBITRO_MAX_FRAME_SIZE must be > 0"
         );
         assert!(
-            self.max_frame_size <= 256 * 1024 * 1024,
+            self.max_frame_size <= arbitro_proto::v2::header::MAX_FRAME_BODY_BYTES,
             "ARBITRO_MAX_FRAME_SIZE must be <= 256 MiB"
         );
         assert!(
