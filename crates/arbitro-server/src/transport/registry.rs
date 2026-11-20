@@ -332,9 +332,15 @@ impl ConnectionRegistry {
             // credentials are accepted; a connection that never authenticates
             // is closed before it can dispatch anything.
             identity: Arc::new(crate::auth::Identity::default()),
+            closed: Arc::new(crate::common::session::SessionClosed::default()),
         };
         self.inner.sessions.lock().insert(conn_id, session);
         conn_id
+    }
+
+    /// The signal fired when this connection's session is removed.
+    pub fn close_signal(&self, conn_id: u64) -> Option<Arc<crate::common::session::SessionClosed>> {
+        self.inner.sessions.lock().get(&conn_id).map(|s| Arc::clone(&s.closed))
     }
 
     /// Bind the authenticated identity to a connection. Called once, from the
@@ -354,9 +360,12 @@ impl ConnectionRegistry {
         sessions.get(&conn_id).map(|s| Arc::clone(&s.identity))
     }
 
-    /// Remove a session — drops the Sender, which closes the writer task.
+    /// Remove a session — drops the Sender, which closes the writer task, and
+    /// stops the connection's read loop.
     pub fn remove(&self, conn_id: u64) {
-        self.inner.sessions.lock().remove(&conn_id);
+        if let Some(session) = self.inner.sessions.lock().remove(&conn_id) {
+            session.closed.close();
+        }
         // SEC-6: drop the quota counters along with the session so they
         // don't accumulate forever across connect/disconnect cycles.
         self.inner.quotas.lock().remove(&conn_id);

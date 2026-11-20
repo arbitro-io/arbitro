@@ -42,6 +42,95 @@ async fn try_consumer(
         .map(|resp| TestServer::parse_id(&resp))
 }
 
+/// A raw protocol connection past the HELLO, for a peer the client library
+/// would not be: one that keeps writing after Disconnect, or drops its
+/// socket without one.
+async fn raw_connection(addr: &str) -> tokio::net::TcpStream {
+    use arbitro_proto::v2::ingress::hello::{HelloFrame, Role};
+    use tokio::io::AsyncWriteExt;
+    use zerocopy::IntoBytes;
+    let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(HelloFrame::new(Role::Client).as_bytes()).await.expect("HELLO");
+    sock
+}
+
+/// AUDIT P1-4. Disconnect (like eviction) dropped the session but left the
+/// read loop running: the socket kept dispatching frames, uncounted by
+/// `max_connections`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_sent_disconnect_cannot_publish() {
+    use arbitro_proto::action::Action;
+    use arbitro_proto::v2::header::Header;
+    use arbitro_proto::v2::ingress::pub_frame::PubFrame;
+    use tokio::io::AsyncWriteExt;
+    use zerocopy::IntoBytes;
+
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let sid = stream(&client, b"dc").await;
+
+    let mut raw = raw_connection(&server.addr).await;
+    raw.write_all(Header::new(Action::Disconnect.as_u16(), 8, 1).as_bytes()).await.unwrap();
+    raw.write_all(&[0u8; 8]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut publish = vec![0u8; PubFrame::wire_size(4, 0, 4)];
+    PubFrame::encode_into(&mut publish, 2, sid, 0, 0, b"dc.a", b"", b"late");
+    let _ = raw.write_all(&publish).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let cid = try_consumer(&client, sid, b"reader", b"reader", b"", MODE_FANOUT)
+        .await
+        .expect("consumer");
+    let mut sub = client.subscribe(sid, cid, b"").await.expect("subscribe");
+    let got = tokio::time::timeout(Duration::from_secs(1), sub.recv()).await;
+    assert!(got.is_err(), "a publish sent after Disconnect was stored");
+    server.shutdown().await;
+}
+
+/// AUDIT N-7. A socket closed without a Disconnect frame skipped the cron and
+/// subscription cleanup: the dead connection stayed a cron worker, took the
+/// next fire, and with no timeout the cron never fired again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_connection_leaves_no_cron_worker_behind() {
+    use arbitro_proto::wire::cron::{encode_create_cron, CreateCronBody};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    let mut server = TestServerBuilder::new().spawn().await;
+    let every_second = CreateCronBody {
+        name: "tick".into(),
+        every: "* * * * * *".into(),
+        tz: None,
+        timeout_ms: 0,
+        overlap: false,
+    };
+    let mut raw = raw_connection(&server.addr).await;
+    raw.write_all(&encode_create_cron(1, &every_second)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(raw);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let client = server.connect().await;
+    let fires = std::sync::Arc::new(AtomicU64::new(0));
+    let counted = fires.clone();
+    let cron = client
+        .cron(b"tick")
+        .every(b"* * * * * *")
+        .run(move |_ctx| {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .await
+        .expect("join cron");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let n = fires.load(Ordering::Relaxed);
+    assert!(n >= 2, "the live worker got {n} fires in 4 s: the dropped connection kept its slot");
+    cron.stop().await.unwrap();
+    server.shutdown().await;
+}
+
 /// AUDIT N-4. DeleteMessage tombstoned a bare shard-global seq: the stream it
 /// named only picked the shard, so it deleted another stream's message.
 #[tokio::test(flavor = "multi_thread")]

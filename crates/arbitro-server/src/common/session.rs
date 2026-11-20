@@ -46,6 +46,34 @@ pub struct Session {
     /// registry, so no signature anywhere needs to change. `Arc` so readers
     /// clone a pointer, not a `Vec<Permission>`, while holding the map lock.
     pub identity: Arc<crate::auth::Identity>,
+    /// Fired when the registry drops the session (eviction, idle, slow
+    /// consumer, Disconnect): the read loop stops reading frames on it.
+    pub closed: Arc<SessionClosed>,
+}
+
+/// One-shot close signal from the registry to a connection's read loop.
+#[derive(Default)]
+pub struct SessionClosed {
+    flag: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl SessionClosed {
+    pub fn close(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        // One waiter (the read loop): notify_one keeps the permit if it is not parked yet.
+        self.notify.notify_one();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub async fn wait(&self) {
+        while !self.is_closed() {
+            self.notify.notified().await;
+        }
+    }
 }
 
 /// Atomic connection ID generator.

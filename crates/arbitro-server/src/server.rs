@@ -13,7 +13,6 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use zerocopy::IntoBytes;
 
-use arbitro_engine_v2::types::ConnectionId;
 use arbitro_proto::action::Action;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::egress::rep_frame::RepErrFrame;
@@ -1024,6 +1023,14 @@ async fn read_loop(
     // slot indefinitely.
     let handshake_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
 
+    // A session the registry drops (eviction, idle, slow consumer, Disconnect)
+    // must stop dispatching: it is no longer counted by max_connections.
+    let closed = registry.close_signal(conn_id).unwrap_or_else(|| {
+        let gone = Arc::new(crate::common::session::SessionClosed::default());
+        gone.close();
+        gone
+    });
+
     'outer: loop {
         // ROB-3: refill the token bucket based on elapsed wall time at the
         // top of every outer iteration, instead of sleeping mid-drain. A
@@ -1181,6 +1188,9 @@ async fn read_loop(
                     tracing::warn!(conn_id, "malformed frame, dropping connection");
                     break 'outer;
                 }
+                if closed.is_closed() {
+                    break 'outer;
+                }
 
                 if max_ops_per_sec > 0 {
                     tokens_remaining -= 1;
@@ -1200,6 +1210,7 @@ async fn read_loop(
                     tracing::debug!(conn_id, "read loop stopping (shutdown)");
                     break 'outer;
                 }
+                _ = closed.wait() => break 'outer,
                 _ = tokio::time::sleep_until(handshake_deadline) => {
                     tracing::warn!(conn_id, "handshake deadline exceeded, closing");
                     send_error_frame(&registry, conn_id, ErrorCode::AuthRequired);
@@ -1231,6 +1242,7 @@ async fn read_loop(
                     tracing::debug!(conn_id, "read loop stopping (shutdown)");
                     break 'outer;
                 }
+                _ = closed.wait() => break 'outer,
                 _ = tokio::time::sleep_until(refill_at) => { /* loop, top refills tokens */ }
                 r = reader.read_buf(&mut acc) => {
                     match r {
@@ -1253,6 +1265,7 @@ async fn read_loop(
                     tracing::debug!(conn_id, "read loop stopping (shutdown)");
                     break 'outer;
                 }
+                _ = closed.wait() => break 'outer,
                 r = reader.read_buf(&mut acc) => {
                     match r {
                         Ok(0) => {
@@ -1270,24 +1283,10 @@ async fn read_loop(
         }
     }
 
-    // EOF / shutdown / error: drain the engine bookkeeping for this conn,
-    // then drop the connection from the registry. No frame is synthesized.
-    // PERF-10: fan the per-shard drains out concurrently instead of
-    // awaiting them one at a time — with N shards this turns teardown
-    // latency from O(N * drain_cost) into O(drain_cost). ShardRouter/
-    // ShardHandle are Arc-backed so cloning `server` per task is cheap.
-    let mut drain_set = tokio::task::JoinSet::new();
-    for i in 0..server.shard_count() {
-        let server = server.clone();
-        drain_set.spawn(async move {
-            let _ = server
-                .shard(i)
-                .drain_connection(ConnectionId(conn_id))
-                .await;
-        });
-    }
-    while drain_set.join_next().await.is_some() {}
-    registry.remove(conn_id);
+    // Every way out — Disconnect, EOF, eviction, idle, error — releases the
+    // same things; a socket closed without Disconnect used to keep its cron
+    // worker slots and subscription translations forever.
+    dispatch_v2::teardown_connection(conn_id, &server, &registry, &cron_registry).await;
 }
 
 fn send_shutdown_frame(registry: &ConnectionRegistry, conn_id: u64) {

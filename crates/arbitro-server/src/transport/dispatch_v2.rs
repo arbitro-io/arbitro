@@ -210,9 +210,9 @@ pub async fn dispatch_frame_v2(
         Action::CronFire => { /* server→client only; ignore if received */ }
 
         // ── System ──────────────────────────────────────────────────
-        Action::Disconnect => {
-            v2_disconnect(conn_id, server, registry, cron_registry).await;
-        }
+        // Closing the session stops the read loop, whose exit runs the one
+        // teardown every way of leaving shares (`teardown_connection`).
+        Action::Disconnect => registry.remove(conn_id),
         Action::Ping => v2_ping(conn_id, registry),
         // Auth is consumed by the handshake, before dispatch ever runs. One
         // still reaching here means the broker has auth disabled and the
@@ -2432,7 +2432,10 @@ async fn v2_list_consumers(
 
 // ── System ─────────────────────────────────────────────────────────────────
 
-/// Server-side disconnect: drain across all shards, drop the connection.
+/// Release everything a connection held: bindings on every shard, cron
+/// worker slots, subscription-id translations, and its session. Run once,
+/// by the read loop on exit — Disconnect, EOF, eviction, idle timeout and
+/// errors all end there.
 ///
 /// H9: previously this iterated `0..shard_count()` serially and awaited
 /// each `drain_connection` round-trip in turn. With N shards and a
@@ -2442,7 +2445,7 @@ async fn v2_list_consumers(
 /// We now build per-shard futures up front and poll them concurrently
 /// via `tokio::join!` semantics (collect + await each). Total wall
 /// time becomes `max(per-shard)` instead of `sum(per-shard)`.
-pub(crate) async fn v2_disconnect(
+pub(crate) async fn teardown_connection(
     conn_id: u64,
     server: &ShardRouter,
     registry: &ConnectionRegistry,
@@ -2454,7 +2457,7 @@ pub(crate) async fn v2_disconnect(
         target = "dispatch",
         conn = conn_id,
         shards,
-        "v2_disconnect: draining all shards"
+        "teardown: draining all shards"
     );
 
     // Spawn each drain_connection onto the same runtime so they execute
@@ -2481,7 +2484,7 @@ pub(crate) async fn v2_disconnect(
     tracing::debug!(
         target = "dispatch",
         conn = conn_id,
-        "v2_disconnect: drains complete"
+        "teardown: drains complete"
     );
     registry.remove(conn_id);
 }
