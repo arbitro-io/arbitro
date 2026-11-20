@@ -76,6 +76,12 @@ pub struct ClusterTlsConfig {
     pub peer_map: HashMap<String, u64>,
 }
 
+/// `ARBITRO_CLUSTER_STRICT_FROM`: on unless explicitly `0`/`false`. Off, a
+/// plaintext cluster port takes Raft and replication frames from any host.
+pub fn strict_from_setting(value: Option<&str>) -> bool {
+    !matches!(value, Some("0") | Some("false"))
+}
+
 impl ClusterSecurityConfig {
     /// Plaintext, no enforcement — the historical default. Used by tests and
     /// as the fallback when no security env vars are present.
@@ -96,10 +102,7 @@ impl ClusterSecurityConfig {
         let cert = std::env::var("ARBITRO_CLUSTER_TLS_CERT").ok();
         let key = std::env::var("ARBITRO_CLUSTER_TLS_KEY").ok();
         let ca = std::env::var("ARBITRO_CLUSTER_TLS_CA").ok();
-        let strict_from = matches!(
-            std::env::var("ARBITRO_CLUSTER_STRICT_FROM").as_deref(),
-            Ok("1") | Ok("true")
-        );
+        let strict_from = strict_from_setting(std::env::var("ARBITRO_CLUSTER_STRICT_FROM").ok().as_deref());
 
         match (cert, key, ca) {
             (None, None, None) => Ok(Self {

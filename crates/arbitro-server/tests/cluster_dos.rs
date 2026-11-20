@@ -207,3 +207,43 @@ async fn frame_rate_quota_disconnects_flooder() {
         .unwrap_or(0);
     assert_eq!(n, 0, "connection must be closed after the quota breach");
 }
+
+/// AUDIT N-17. An inbound connection that never sent a byte kept its
+/// permit forever: `max_inbound_connections` idle sockets locked every real
+/// peer out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_inbound_connections_release_their_permit() {
+    let receiver = transport_with(ClusterTransportLimits {
+        max_inbound_connections: 2,
+        jail_cooldown_ms: 0,
+        idle_timeout_ms: 300,
+        ..ClusterTransportLimits::default()
+    })
+    .await;
+    let addr = receiver.local_addr();
+    let _idle: Vec<_> = vec![
+        tokio::net::TcpStream::connect(addr).await.expect("connect"),
+        tokio::net::TcpStream::connect(addr).await.expect("connect"),
+    ];
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let _peer = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        receiver.connections_rejected_over_cap(),
+        0,
+        "two silent sockets still held both permits after their idle timeout"
+    );
+}
+
+/// AUDIT N-9. Plaintext cluster frames were accepted from any host unless
+/// the operator opted into strict_from; the production default must bind a
+/// connection to the peers configured for its address.
+#[test]
+fn strict_from_is_on_unless_explicitly_disabled() {
+    use arbitro_server::cluster::security::strict_from_setting;
+    assert!(strict_from_setting(None), "an unset ARBITRO_CLUSTER_STRICT_FROM left the cluster open");
+    assert!(strict_from_setting(Some("1")));
+    assert!(!strict_from_setting(Some("0")), "an explicit 0 opts out");
+    assert!(!strict_from_setting(Some("false")));
+}

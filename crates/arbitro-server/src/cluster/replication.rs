@@ -418,6 +418,49 @@ pub(crate) fn follower_expected_first_seq(local_last_seq: u64) -> u64 {
     local_last_seq.saturating_add(1)
 }
 
+/// Entries of a ReplicateEntries body: each is
+/// `[total_len:u32][subject_len:u16][subject][payload]`.
+pub(crate) fn parse_replicated_entries(
+    stream_id: u32,
+    entry_count: u32,
+    entries_data: &[u8],
+) -> Vec<arbitro_store::EntryRef<'_>> {
+    // The count is the peer's claim; the bytes bound what can actually follow.
+    const MIN_ENTRY_BYTES: usize = 4 + 2;
+    let fits = (entry_count as usize).min(entries_data.len() / MIN_ENTRY_BYTES);
+    let mut refs: Vec<arbitro_store::EntryRef<'_>> = Vec::with_capacity(fits);
+    let mut offset = 0usize;
+    for _ in 0..entry_count {
+        if offset + 4 > entries_data.len() {
+            break;
+        }
+        let total_len =
+            u32::from_le_bytes(entries_data[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if offset + total_len > entries_data.len() {
+            break;
+        }
+        let entry_bytes = &entries_data[offset..offset + total_len];
+        offset += total_len;
+
+        if entry_bytes.len() < 2 {
+            continue;
+        }
+        let subj_len = u16::from_le_bytes([entry_bytes[0], entry_bytes[1]]) as usize;
+        if 2 + subj_len > entry_bytes.len() {
+            continue;
+        }
+        refs.push(arbitro_store::EntryRef {
+            stream_id,
+            subject: &entry_bytes[2..2 + subj_len],
+            payload: &entry_bytes[2 + subj_len..],
+            flags: 0,
+            deliver_at_ms: 0,
+        });
+    }
+    refs
+}
+
 /// Follower-side replication handler. Spawned as a tokio task in
 /// `server.rs` when the cluster boots. Receives `ReplicateEntries`
 /// frames from the transport's replication channel (extracted via
@@ -478,42 +521,7 @@ pub async fn follower_replication_loop(
                 let timestamp_ms = header.timestamp_ms.get();
                 let entries_data = &body[REPLICATE_ENTRIES_HEADER_SIZE..];
 
-                // Parse entries: each is [total_len:u32][subject_len:u16][subject][payload]
-                let mut refs: Vec<arbitro_store::EntryRef<'_>> =
-                    Vec::with_capacity(entry_count as usize);
-                let mut offset = 0usize;
-                for _ in 0..entry_count {
-                    if offset + 4 > entries_data.len() {
-                        break;
-                    }
-                    let total_len =
-                        u32::from_le_bytes(entries_data[offset..offset + 4].try_into().unwrap())
-                            as usize;
-                    offset += 4;
-                    if offset + total_len > entries_data.len() {
-                        break;
-                    }
-                    let entry_bytes = &entries_data[offset..offset + total_len];
-                    offset += total_len;
-
-                    if entry_bytes.len() < 2 {
-                        continue;
-                    }
-                    let subj_len = u16::from_le_bytes([entry_bytes[0], entry_bytes[1]]) as usize;
-                    if 2 + subj_len > entry_bytes.len() {
-                        continue;
-                    }
-                    let subject = &entry_bytes[2..2 + subj_len];
-                    let payload = &entry_bytes[2 + subj_len..];
-
-                    refs.push(arbitro_store::EntryRef {
-                        stream_id: stream_id_raw,
-                        subject,
-                        payload,
-                        flags: 0,
-                        deliver_at_ms: 0,
-                    });
-                }
+                let refs = parse_replicated_entries(stream_id_raw, entry_count, entries_data);
 
                 // BUG-4 guard: verify the leader's first_seq aligns with our
                 // local next-seq (last_seq + 1). If not, the follower is
@@ -776,6 +784,19 @@ pub fn handle_catch_up_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUDIT N-8. `entry_count` is a wire u32: reserving for it before
+    /// looking at the bytes let one header-only frame allocate ~200 GiB.
+    #[test]
+    fn a_header_only_frame_reserves_nothing_for_its_entry_count() {
+        let refs = parse_replicated_entries(1, u32::MAX, &[]);
+        assert!(refs.is_empty());
+        assert!(
+            refs.capacity() <= 1024,
+            "reserved {} entries for a frame with no entry bytes",
+            refs.capacity()
+        );
+    }
 
     #[test]
     fn replicate_entries_frame_roundtrip() {

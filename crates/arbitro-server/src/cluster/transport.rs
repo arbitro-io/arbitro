@@ -85,6 +85,10 @@ pub struct ClusterTransportLimits {
     /// How long an offending source IP stays refused at accept; 0 disables
     /// the accept-jail.
     pub jail_cooldown_ms: u64,
+    /// An inbound connection that sends nothing (or stalls in its TLS
+    /// handshake) for this long is closed, releasing its permit. Raft peers
+    /// heartbeat far more often.
+    pub idle_timeout_ms: u64,
 }
 
 impl Default for ClusterTransportLimits {
@@ -94,6 +98,7 @@ impl Default for ClusterTransportLimits {
             max_inbound_connections: 256,
             max_frames_per_conn_per_sec: 0,
             jail_cooldown_ms: 2_000,
+            idle_timeout_ms: 30_000,
         }
     }
 }
@@ -127,6 +132,7 @@ impl ClusterTransportLimits {
                 d.max_frames_per_conn_per_sec,
             ),
             jail_cooldown_ms: parse("ARBITRO_CLUSTER_JAIL_COOLDOWN_MS", d.jail_cooldown_ms),
+            idle_timeout_ms: parse("ARBITRO_CLUSTER_IDLE_TIMEOUT_MS", d.idle_timeout_ms),
         }
     }
 }
@@ -537,10 +543,15 @@ impl TcpRaftTransport {
                     return;
                 }
             };
-            let tls_stream = match acceptor.accept(stream).await {
-                Ok(s) => s,
-                Err(e) => {
+            let handshake = Duration::from_millis(guard.limits.idle_timeout_ms);
+            let tls_stream = match tokio::time::timeout(handshake, acceptor.accept(stream)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
                     tracing::warn!(%remote, error = %e, "cluster TLS: handshake failed, refusing connection");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(%remote, "cluster TLS: handshake stalled past the idle timeout, refusing");
                     return;
                 }
             };
@@ -637,13 +648,15 @@ impl TcpRaftTransport {
         // configured).
         let mut rate_window_start = Instant::now();
         let mut frames_in_window: u64 = 0;
+        let idle = Duration::from_millis(guard.limits.idle_timeout_ms);
         loop {
             // Ensure we have at least the 32-byte header.
             while buf.len() < RAFT_FRAME_HEADER_SIZE {
                 let mut tmp = [0u8; 4096];
-                let n = match stream.read(&mut tmp).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => n,
+                // A silent connection gives its permit back.
+                let n = match tokio::time::timeout(idle, stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                    Ok(Ok(n)) => n,
                 };
                 buf.extend_from_slice(&tmp[..n]);
             }
@@ -697,9 +710,10 @@ impl TcpRaftTransport {
             // Read until we have the full frame.
             while buf.len() < total {
                 let mut tmp = [0u8; 4096];
-                let n = match stream.read(&mut tmp).await {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => n,
+                // A silent connection gives its permit back.
+                let n = match tokio::time::timeout(idle, stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                    Ok(Ok(n)) => n,
                 };
                 buf.extend_from_slice(&tmp[..n]);
             }
