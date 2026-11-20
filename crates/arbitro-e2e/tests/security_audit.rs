@@ -391,6 +391,22 @@ async fn a_stream_quota_counts_only_that_streams_live_messages() {
     server.shutdown().await;
 }
 
+/// AUDIT N-18. `now_ms + delay_ms` on a wire u64 wrapped: a near-u64::MAX
+/// delay became a deadline in the past, passed the 7-day check, and matured
+/// at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delay_that_overflows_the_clock_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = TestServerBuilder::new().data_dir(dir.path().to_str().unwrap()).spawn().await;
+    let client = server.connect().await;
+    let sid = stream(&client, b"dl").await;
+    let sent = client
+        .publish_delayed(sid, b"dl.a", bytes::Bytes::from_static(b"p"), u64::MAX - 1_000)
+        .await;
+    assert!(sent.is_err(), "a delay of ~u64::MAX ms was accepted");
+    server.shutdown().await;
+}
+
 /// AUDIT N-4. DeleteMessage tombstoned a bare shard-global seq: the stream it
 /// named only picked the shard, so it deleted another stream's message.
 #[tokio::test(flavor = "multi_thread")]

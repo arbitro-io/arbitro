@@ -915,7 +915,11 @@ fn v2_publish_delayed(
     // on a timer, so a deadline stamped from it is anchored in the past
     // and matures early. See `delayed::stamp_now_ms`.
     let now_ms = crate::delayed::stamp_now_ms();
-    let deliver_at_ms = now_ms + delay_ms;
+    // A wire u64: wrapping would yield a deadline in the past that matures at once.
+    let Some(deliver_at_ms) = now_ms.checked_add(delay_ms) else {
+        send_error_v2(registry, conn_id, req_seq, ErrorCode::InvalidLength);
+        return;
+    };
 
     let mut j = journal.lock();
     match j.append(

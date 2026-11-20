@@ -35,6 +35,13 @@ pub const MAX_DELAY_MS: u64 = 604_800_000;
 /// in-memory heap/index and the on-disk log.
 pub const MAX_PENDING_DELAYED: usize = 100_000;
 
+/// Pending entries one stream may hold, so a single stream cannot exhaust
+/// the journal-wide cap for everyone else.
+pub const MAX_PENDING_DELAYED_PER_STREAM: usize = MAX_PENDING_DELAYED / 16;
+
+/// Subject + payload bytes held in memory for pending entries.
+pub const MAX_PENDING_DELAYED_BYTES: usize = 256 << 20;
+
 // ── On-disk record format ──────────────────────────────────────────────
 //
 // Each record in `delayed.log`:
@@ -121,6 +128,10 @@ pub struct DelayedJournal {
     /// maturation loop can wake up immediately and recompute its
     /// sleep deadline instead of polling.
     notify: Arc<Notify>,
+    /// Pending entries per stream, against `MAX_PENDING_DELAYED_PER_STREAM`.
+    pending_by_stream: std::collections::HashMap<u32, usize>,
+    /// Subject + payload bytes pending, against `MAX_PENDING_DELAYED_BYTES`.
+    pending_bytes: usize,
 }
 
 impl DelayedJournal {
@@ -142,6 +153,27 @@ impl DelayedJournal {
             write_offset: 0,
             fsync_policy,
             notify: Arc::new(Notify::new()),
+            pending_by_stream: std::collections::HashMap::new(),
+            pending_bytes: 0,
+        }
+    }
+
+    /// Insert a pending entry into the heap, the index and the counters.
+    fn hold(&mut self, entry: DelayedEntry) {
+        *self.pending_by_stream.entry(entry.stream_id).or_insert(0) += 1;
+        self.pending_bytes += entry.subject.len() + entry.payload.len();
+        self.heap.push(Reverse((entry.deliver_at_ms, entry.file_offset)));
+        self.entries.insert(entry.file_offset, entry);
+    }
+
+    /// Counters side of an entry leaving `entries` (matured).
+    fn release(&mut self, entry: &DelayedEntry) {
+        self.pending_bytes -= entry.subject.len() + entry.payload.len();
+        if let Some(n) = self.pending_by_stream.get_mut(&entry.stream_id) {
+            *n -= 1;
+            if *n == 0 {
+                self.pending_by_stream.remove(&entry.stream_id);
+            }
         }
     }
 
@@ -197,7 +229,11 @@ impl DelayedJournal {
         if deliver_at_ms.saturating_sub(now_ms) > MAX_DELAY_MS {
             return Err(DelayedAppendError::DelayTooLarge);
         }
-        if self.entries.len() >= MAX_PENDING_DELAYED {
+        let stream_pending = self.pending_by_stream.get(&stream_id).copied().unwrap_or(0);
+        if self.entries.len() >= MAX_PENDING_DELAYED
+            || stream_pending >= MAX_PENDING_DELAYED_PER_STREAM
+            || self.pending_bytes + subject.len() + payload.len() > MAX_PENDING_DELAYED_BYTES
+        {
             return Err(DelayedAppendError::TooManyPending);
         }
 
@@ -241,8 +277,7 @@ impl DelayedJournal {
             flags,
             file_offset: offset,
         };
-        self.heap.push(Reverse((deliver_at_ms, offset)));
-        self.entries.insert(offset, entry);
+        self.hold(entry);
 
         // ROB-6: wake the maturation loop so it can recompute its sleep
         // deadline against the newly inserted entry instead of waiting
@@ -272,6 +307,7 @@ impl DelayedJournal {
             }
             self.heap.pop();
             if let Some(entry) = self.entries.remove(&offset) {
+                self.release(&entry);
                 offsets.push(offset);
                 matured.push(entry);
             }
@@ -382,8 +418,7 @@ impl DelayedJournal {
                     catch_up.push(entry);
                 } else {
                     // Still pending — add to heap.
-                    self.heap.push(Reverse((deliver_at_ms, offset)));
-                    self.entries.insert(offset, entry);
+                    self.hold(entry);
                 }
             }
             // else: already matured on a previous run, skip.
@@ -534,4 +569,37 @@ pub fn stamp_now_ms() -> u64 {
         .unwrap_or_default()
         .as_nanos()
         .div_ceil(1_000_000) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn append(j: &mut DelayedJournal, stream_id: u32, payload: &[u8]) -> Result<(), DelayedAppendError> {
+        j.append(1_000, 61_000, stream_id, b"s.a", payload, 0)
+    }
+
+    /// AUDIT P2-4. The pending cap was journal-wide: one stream filling it
+    /// refused every other stream's delayed publishes.
+    #[test]
+    fn one_stream_cannot_fill_the_delayed_journal_for_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = DelayedJournal::new(dir.path());
+        let mut accepted = 0;
+        while append(&mut j, 1, b"p").is_ok() {
+            accepted += 1;
+            assert!(accepted <= MAX_PENDING_DELAYED, "the journal never refused");
+        }
+        assert!(append(&mut j, 2, b"p").is_ok(), "stream 1 filled the journal for stream 2");
+    }
+
+    /// AUDIT P2-4. Pending payloads are held in memory with no byte bound.
+    #[test]
+    fn the_delayed_journal_has_a_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = DelayedJournal::new(dir.path());
+        let payload = vec![0u8; 4 << 20];
+        let refused = (0..80u32).any(|stream| append(&mut j, stream, &payload).is_err());
+        assert!(refused, "80 pending 4 MiB payloads (320 MiB) were all held in memory");
+    }
 }
