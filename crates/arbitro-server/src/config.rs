@@ -56,6 +56,10 @@ pub struct Config {
     pub tls_key: Option<String>,
     /// Auth token — if set, clients must send this in Hello frame (None = no auth).
     pub auth_token: Option<String>,
+    /// HTTP `/health` + `/ready` listen address (`ARBITRO_HEALTH_LISTEN`; None = off).
+    pub health_listen: Option<String>,
+    /// HTTP `/metrics` listen address (`ARBITRO_METRICS_LISTEN`; None = off).
+    pub metrics_listen: Option<String>,
     /// Maximum frame body size in bytes (default: 64 MiB).
     /// Frames larger than this are rejected and the connection is dropped.
     pub max_frame_size: usize,
@@ -127,6 +131,8 @@ impl Config {
             data_dir: Some(std::env::var("ARBITRO_DATA_DIR").unwrap_or_else(|_| "./data".into())),
             tls_cert: std::env::var("ARBITRO_TLS_CERT").ok(),
             tls_key: std::env::var("ARBITRO_TLS_KEY").ok(),
+            health_listen: std::env::var("ARBITRO_HEALTH_LISTEN").ok().filter(|a| !a.is_empty()),
+            metrics_listen: std::env::var("ARBITRO_METRICS_LISTEN").ok().filter(|a| !a.is_empty()),
             // Empty means "unset", not "auth with an empty token". `FOO=` is a
             // routine compose idiom; treating it as configured would demand an
             // Auth frame no client ever sends, locking everyone out.
@@ -307,6 +313,8 @@ impl Default for Config {
             tls_cert: None,
             tls_key: None,
             auth_token: None,
+            health_listen: None,
+            metrics_listen: None,
             max_frame_size: 64 * 1024 * 1024,
             max_ops_per_sec: 0,
             fsync_policy: FsyncPolicy::None,

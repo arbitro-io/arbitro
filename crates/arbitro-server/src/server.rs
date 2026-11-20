@@ -683,29 +683,38 @@ impl ArbitroServer {
         // ARBITRO_HEALTH_LISTEN is set (e.g. "0.0.0.0:9090"); off by
         // default. Replies "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
         // if the shard router reports at least one live shard.
-        if let Ok(addr) = std::env::var("ARBITRO_HEALTH_LISTEN") {
-            if !addr.is_empty() {
-                let health_server = self.server.clone();
-                let health_shutdown = shutdown_rx.clone();
-                background_tasks.lock().await.spawn(async move {
-                    run_healthcheck(addr, health_server, health_shutdown).await;
-                });
-            }
+        // How this broker authenticates: shared `ARBITRO_AUTH_TOKEN`, per-user
+        // `ARBITRO_AUTH_USERS`, or neither (Disabled). Resolved once here and
+        // shared by every connection task and the /metrics endpoint.
+        let authenticator_shared: Arc<Authenticator> =
+            Arc::new(Authenticator::from_config(self.config.auth_token.clone()));
+        if authenticator_shared.requires_credentials() {
+            tracing::info!(
+                users = authenticator_shared.user_count(),
+                "authentication enabled"
+            );
+        }
+
+        if let Some(addr) = self.config.health_listen.clone() {
+            let health_server = self.server.clone();
+            let health_shutdown = shutdown_rx.clone();
+            background_tasks.lock().await.spawn(async move {
+                run_healthcheck(addr, health_server, health_shutdown).await;
+            });
         }
 
         // H15: minimal Prometheus /metrics endpoint. Enabled when
         // ARBITRO_METRICS_LISTEN is set (e.g. "0.0.0.0:9091"); off by
         // default. Hand-rolled text-format, no hyper / no prometheus
         // crate dep.
-        if let Ok(addr) = std::env::var("ARBITRO_METRICS_LISTEN") {
-            if !addr.is_empty() {
-                let m_server = self.server.clone();
-                let m_registry = self.registry.clone();
-                let m_shutdown = shutdown_rx.clone();
-                background_tasks.lock().await.spawn(async move {
-                    run_metrics_endpoint(addr, m_server, m_registry, m_shutdown).await;
-                });
-            }
+        if let Some(addr) = self.config.metrics_listen.clone() {
+            let m_server = self.server.clone();
+            let m_registry = self.registry.clone();
+            let m_auth = Arc::clone(&authenticator_shared);
+            let m_shutdown = shutdown_rx.clone();
+            background_tasks.lock().await.spawn(async move {
+                run_metrics_endpoint(addr, m_server, m_registry, m_auth, m_shutdown).await;
+            });
         }
 
         // Per-connection ingress: each read_loop dispatches frames directly.
@@ -724,17 +733,6 @@ impl ArbitroServer {
         #[cfg(feature = "tls")]
         let tls_acceptor_shared = tls_acceptor.map(std::sync::Arc::new);
 
-        // How this broker authenticates: shared `ARBITRO_AUTH_TOKEN`, per-user
-        // `ARBITRO_AUTH_USERS`, or neither (Disabled). Resolved once here and
-        // shared by every connection task.
-        let authenticator_shared: Arc<Authenticator> =
-            Arc::new(Authenticator::from_config(self.config.auth_token.clone()));
-        if authenticator_shared.requires_credentials() {
-            tracing::info!(
-                users = authenticator_shared.user_count(),
-                "authentication enabled"
-            );
-        }
         let max_frame_size = self.config.max_frame_size;
         let max_ops_per_sec = self.config.max_ops_per_sec;
         let accept_background_tasks = Arc::clone(&background_tasks);
@@ -1477,6 +1475,7 @@ async fn run_healthcheck(addr: String, server: ShardRouter, mut shutdown: watch:
         }
     };
     tracing::info!(target = "healthcheck", addr = %addr, "healthcheck listening on /health and /ready");
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(HTTP_MAX_IN_FLIGHT));
 
     loop {
         tokio::select! {
@@ -1486,8 +1485,12 @@ async fn run_healthcheck(addr: String, server: ShardRouter, mut shutdown: watch:
                     Ok(v) => v,
                     Err(_) => continue,
                 };
+                let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
+                    continue;
+                };
                 let srv = server.clone();
-                tokio::spawn(async move {
+                tokio::spawn(tokio::time::timeout(HTTP_REQUEST_DEADLINE, async move {
+                    let _permit = permit;
                     // Read until \r\n\r\n or 1 KiB, whichever first.
                     let mut buf = [0u8; 1024];
                     let mut total = 0usize;
@@ -1537,7 +1540,7 @@ async fn run_healthcheck(addr: String, server: ShardRouter, mut shutdown: watch:
                     let _ = sock.write_all(resp.as_bytes()).await;
                     let _ = sock.write_all(status_body).await;
                     let _ = sock.shutdown().await;
-                });
+                }));
             }
         }
     }
@@ -1740,6 +1743,7 @@ async fn run_metrics_endpoint(
     addr: String,
     server: ShardRouter,
     registry: ConnectionRegistry,
+    authenticator: Arc<Authenticator>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1751,6 +1755,7 @@ async fn run_metrics_endpoint(
         }
     };
     tracing::info!(target = "metrics", addr = %addr, "Prometheus exporter listening on /metrics");
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(HTTP_MAX_IN_FLIGHT));
 
     loop {
         tokio::select! {
@@ -1760,9 +1765,15 @@ async fn run_metrics_endpoint(
                     Ok(v) => v,
                     Err(_) => continue,
                 };
+                // Past the cap the socket is dropped unanswered.
+                let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
+                    continue;
+                };
                 let srv = server.clone();
                 let reg = registry.clone();
-                tokio::spawn(async move {
+                let auth = Arc::clone(&authenticator);
+                tokio::spawn(tokio::time::timeout(HTTP_REQUEST_DEADLINE, async move {
+                    let _permit = permit;
                     // Read request headers (up to 2 KiB).
                     let mut buf = [0u8; 2048];
                     let mut total = 0usize;
@@ -1795,6 +1806,12 @@ async fn run_metrics_endpoint(
                         let _ = sock.shutdown().await;
                         return;
                     }
+                    if !metrics_authorized(&auth, &buf[..total]) {
+                        let resp = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp).await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
 
                     let body = build_prometheus_text(&srv, &reg).await;
                     let resp = format!(
@@ -1804,10 +1821,44 @@ async fn run_metrics_endpoint(
                     let _ = sock.write_all(resp.as_bytes()).await;
                     let _ = sock.write_all(body.as_bytes()).await;
                     let _ = sock.shutdown().await;
-                });
+                }));
             }
         }
     }
+}
+
+/// Concurrent requests one HTTP endpoint serves; the rest are dropped.
+const HTTP_MAX_IN_FLIGHT: usize = 64;
+
+/// Whole-request budget, write included: a client that stops reading
+/// cannot hold a permit.
+const HTTP_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `/metrics` needs what a client connection needs: on a broker with auth,
+/// a bearer token of an identity holding `Admin` (a shared token has no
+/// per-user policy and passes). With auth disabled it stays open.
+fn metrics_authorized(auth: &Authenticator, request: &[u8]) -> bool {
+    if !auth.requires_credentials() {
+        return true;
+    }
+    let Some(token) = bearer_token(request) else {
+        return false;
+    };
+    let creds = crate::auth::Credentials { token: Some(token) };
+    match auth.authenticate(&creds) {
+        crate::auth::AuthOutcome::Allow(id) => id.has_permission(crate::auth::Permission::Admin),
+        crate::auth::AuthOutcome::Deny(_) => false,
+    }
+}
+
+/// The token of an `Authorization: Bearer <token>` header line.
+fn bearer_token(request: &[u8]) -> Option<&[u8]> {
+    const PREFIX: &[u8] = b"authorization: bearer ";
+    request.split(|&b| b == b'\n').find_map(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let head = line.get(..PREFIX.len())?;
+        head.eq_ignore_ascii_case(PREFIX).then(|| &line[PREFIX.len()..])
+    })
 }
 
 /// Extract the path from a raw HTTP request. Returns "" on malformed input.

@@ -423,6 +423,42 @@ async fn a_tls_config_on_a_build_without_tls_refuses_to_start() {
     );
 }
 
+/// The status line of one HTTP GET, sent with `extra` header lines.
+async fn http_status(addr: &str, path: &str, extra: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for _ in 0..100 {
+        if let Ok(mut sock) = tokio::net::TcpStream::connect(addr).await {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\n{extra}\r\n");
+            sock.write_all(req.as_bytes()).await.expect("request");
+            let mut resp = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut resp)).await;
+            return String::from_utf8_lossy(&resp).lines().next().unwrap_or_default().to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("http endpoint at {addr} never came up");
+}
+
+/// AUDIT P2-5. `/metrics` answered anyone, even on a broker that requires
+/// authentication for every client connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_require_the_brokers_credentials() {
+    let port = |_| std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let (broker, metrics) = (port(0), port(1));
+    let mut config = arbitro_server::Config::default().listen_addr(broker);
+    config.auth_token = Some("s3cret".into());
+    config.metrics_listen = Some(metrics.clone());
+    let running = tokio::spawn(arbitro_server::ArbitroServer::new(config).run());
+
+    let anonymous = http_status(&metrics, "/metrics", "").await;
+    assert!(anonymous.contains("401"), "/metrics answered without credentials: {anonymous}");
+    let wrong = http_status(&metrics, "/metrics", "Authorization: Bearer nope\r\n").await;
+    assert!(wrong.contains("401"), "/metrics accepted a wrong token: {wrong}");
+    let ok = http_status(&metrics, "/metrics", "Authorization: Bearer s3cret\r\n").await;
+    assert!(ok.contains("200"), "control: the broker's token is accepted: {ok}");
+    running.abort();
+}
+
 /// AUDIT N-4. DeleteMessage tombstoned a bare shard-global seq: the stream it
 /// named only picked the shard, so it deleted another stream's message.
 #[tokio::test(flavor = "multi_thread")]
