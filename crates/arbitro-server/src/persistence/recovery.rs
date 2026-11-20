@@ -317,10 +317,21 @@ impl MetadataApplier for ReplayApplier {
                 };
 
                 let consumer_name = cv.name();
-                let (consumer_id, _) = self
+                let (consumer_id, created) = self
                     .server
                     .names()
                     .get_or_create_consumer(stream_id, consumer_name);
+                // A consumer holds one queue hold; one already registered has its own.
+                if consumer_id.raw() == u32::MAX || !created {
+                    self.server.names().release_queue(queue_id);
+                }
+                if consumer_id.raw() == u32::MAX {
+                    tracing::warn!(
+                        consumer = %String::from_utf8_lossy(consumer_name),
+                        "replay CreateConsumer: consumer slots exhausted — skipping"
+                    );
+                    return;
+                }
                 self.server
                     .names()
                     .set_consumer_queue(consumer_id, queue_id);

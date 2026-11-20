@@ -1941,21 +1941,23 @@ async fn v2_create_consumer(
         return;
     }
 
-    // Before the consumer is registered, so a refusal leaves nothing behind.
-    let queue_id = if is_fanout {
-        QueueId(0)
-    } else {
-        match server.names().get_or_create_queue(seq_stream, group) {
-            Some(q) => q,
-            None => {
-                registry.release_quota(conn_id, QuotaKind::Consumer);
-                send_error_v2(registry, conn_id, req_seq, ErrorCode::ConsumerAlreadyExists);
-                return;
-            }
+    let (seq_consumer, created) = server.names().get_or_create_consumer(seq_stream, name);
+    // B1: registry refused — consumer slot pool exhausted. Checked before any
+    // write indexed by the id: the sentinel is u32::MAX.
+    if seq_consumer.raw() == u32::MAX {
+        registry.release_quota(conn_id, QuotaKind::Consumer);
+        send_error_v2(registry, conn_id, req_seq, ErrorCode::ConsumerAlreadyExists);
+        return;
+    }
+    // Every refusal from here on gives back what this request took.
+    let refuse = |code: ErrorCode, queue: QueueId| {
+        registry.release_quota(conn_id, QuotaKind::Consumer);
+        server.names().release_queue(queue);
+        if created {
+            server.names().remove_consumer(seq_stream, name);
         }
+        send_error_v2(registry, conn_id, req_seq, code);
     };
-
-    let (seq_consumer, _created) = server.names().get_or_create_consumer(seq_stream, name);
     // C3/C4 — the consumer must live inside its stream's slice, and inherits
     // it when it declares none. The registry holds the stream filter because
     // it is the only structure that sees every stream. See `transport::rules`.
@@ -1970,20 +1972,16 @@ async fn v2_create_consumer(
         &siblings,
     ) {
         Ok(f) => f.to_vec(),
-        Err(v) => {
-            send_error_v2(registry, conn_id, req_seq, v.wire_code());
-            return;
+        Err(v) => return refuse(v.wire_code(), QueueId(0)),
+    };
+    let queue_id = if is_fanout {
+        QueueId(0)
+    } else {
+        match server.names().get_or_create_queue(seq_stream, group) {
+            Some(q) => q,
+            None => return refuse(ErrorCode::ConsumerAlreadyExists, QueueId(0)),
         }
     };
-    server
-        .names()
-        .set_consumer_filter(seq_consumer, &resolved_filter);
-    // B1: registry refused — consumer slot pool exhausted.
-    if seq_consumer.raw() == u32::MAX {
-        registry.release_quota(conn_id, QuotaKind::Consumer);
-        send_error_v2(registry, conn_id, req_seq, ErrorCode::ConsumerAlreadyExists);
-        return;
-    }
     let shard = server.shard_for(seq_stream);
 
     let create_res = shard
@@ -2019,9 +2017,14 @@ async fn v2_create_consumer(
 
     // Quota counts consumers this connection actually brought into being.
     // An idempotent re-join (code 0), a config-mismatch rejection (code 2)
-    // and a dead shard all give the reserved unit back.
+    // and a dead shard all give the reserved unit back. Only a new consumer
+    // keeps the queue hold; a re-joined one already holds its own.
     if create_code != Some(1) {
         registry.release_quota(conn_id, QuotaKind::Consumer);
+        server.names().release_queue(queue_id);
+    }
+    if created && !matches!(create_code, Some(0) | Some(1)) {
+        server.names().remove_consumer(seq_stream, name);
     }
 
     // DeliverPolicy::New (1): the consumer's start position is the journal
@@ -2047,6 +2050,8 @@ async fn v2_create_consumer(
     // consumer — durable registry state diverged from the engine and a
     // later subscribe (or restart replay) used the rejected config.
     if matches!(create_code, Some(0) | Some(1)) {
+        // A rejected re-create must not replace the live consumer's filter.
+        server.names().set_consumer_filter(seq_consumer, &resolved_filter);
         server.names().set_consumer_queue(seq_consumer, queue_id);
         server.names().set_consumer_stream(seq_consumer, seq_stream);
         server.names().set_consumer_deliver_policy(

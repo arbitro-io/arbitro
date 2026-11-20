@@ -223,6 +223,10 @@ struct Inner {
     /// to the same queue id (queue-group semantics).
     queues_by_key: HashMap<(StreamId, Vec<u8>), QueueId, foldhash::fast::FixedState>,
     next_queue: u32,
+    /// Holders of each queue id: one per live consumer plus one per create in
+    /// flight. At zero the id is freed — a group outlives no one.
+    queue_refs: HashMap<QueueId, u32, foldhash::fast::FixedState>,
+    free_queues: Vec<u32>,
 
     /// `(connection_id, client subscription id) → engine SubscriptionId`.
     /// Clients number their subscriptions from 1 within their own
@@ -289,6 +293,8 @@ impl Inner {
                 foldhash::fast::FixedState::default(),
             ),
             next_queue: 1,
+            queue_refs: HashMap::with_hasher(foldhash::fast::FixedState::default()),
+            free_queues: Vec::new(),
             subscriptions_by_conn: HashMap::with_capacity_and_hasher(
                 PREALLOC,
                 foldhash::fast::FixedState::default(),
@@ -797,7 +803,9 @@ impl NameRegistry {
         self.with_inner_swap(|g| {
             let key = (stream, name.to_vec());
             let removed = g.consumers_by_name.remove(&key)?;
-            g.consumer_queue.remove(&removed);
+            if let Some(queue) = g.consumer_queue.remove(&removed) {
+                Self::release_queue_locked(g, queue);
+            }
             if let Some(slot) = g.consumer_stream.get_mut(removed.0 as usize) {
                 *slot = CONSUMER_STREAM_UNSET;
             }
@@ -860,7 +868,9 @@ impl NameRegistry {
             })?;
             let name = key.1.clone();
             g.consumers_by_name.remove(&key);
-            g.consumer_queue.remove(&id);
+            if let Some(queue) = g.consumer_queue.remove(&id) {
+                Self::release_queue_locked(g, queue);
+            }
             if let Some(slot) = g.consumer_stream.get_mut(id.0 as usize) {
                 *slot = CONSUMER_STREAM_UNSET;
             }
@@ -873,26 +883,60 @@ impl NameRegistry {
 
     // ── Queues ─────────────────────────────────────────────────────────────
 
-    /// Resolve `(seq_stream, group)` → `QueueId`, allocating a fresh
-    /// sequential id the first time the tuple is seen.
+    /// Resolve `(seq_stream, group)` → `QueueId` and take one hold on it,
+    /// allocating an id the first time the tuple is seen. The caller owns
+    /// the hold: a consumer keeps it for its lifetime (dropped by
+    /// `remove_consumer*`), anything else gives it back with
+    /// [`Self::release_queue`].
     ///
-    /// `None` once `MAX_SLOT_COUNT` ids are minted: every QueueId indexes a
+    /// `None` once `MAX_SLOT_COUNT` ids are held: every QueueId indexes a
     /// fixed slice in the shard counters, so the caller must refuse the
     /// create — same contract as the stream and consumer pools (B1).
     pub fn get_or_create_queue(&self, stream: StreamId, group: &[u8]) -> Option<QueueId> {
         // Queues only live in `Inner`; no snapshot rebuild needed for them.
         let mut g = self.inner.lock().expect("name registry poisoned");
         let key = (stream, group.to_vec());
-        if let Some(&id) = g.queues_by_key.get(&key) {
-            return Some(id);
-        }
-        if g.next_queue >= Self::MAX_SLOT_COUNT {
-            return None;
-        }
-        let id = QueueId(g.next_queue);
-        g.next_queue += 1;
-        g.queues_by_key.insert(key, id);
+        let id = match g.queues_by_key.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = match g.free_queues.pop() {
+                    Some(slot) => QueueId(slot),
+                    None if g.next_queue < Self::MAX_SLOT_COUNT => {
+                        g.next_queue += 1;
+                        QueueId(g.next_queue - 1)
+                    }
+                    None => return None,
+                };
+                g.queues_by_key.insert(key, id);
+                id
+            }
+        };
+        *g.queue_refs.entry(id).or_insert(0) += 1;
         Some(id)
+    }
+
+    /// Give back one hold taken by [`Self::get_or_create_queue`].
+    pub fn release_queue(&self, queue: QueueId) {
+        let mut g = self.inner.lock().expect("name registry poisoned");
+        Self::release_queue_locked(&mut g, queue);
+    }
+
+    /// The id is recycled only when its last holder is gone, so a group shared
+    /// by concurrent creates never splits across two ids.
+    fn release_queue_locked(g: &mut Inner, queue: QueueId) {
+        if queue == QueueId(0) {
+            return;
+        }
+        let Some(refs) = g.queue_refs.get_mut(&queue) else {
+            return;
+        };
+        *refs -= 1;
+        if *refs > 0 {
+            return;
+        }
+        g.queue_refs.remove(&queue);
+        g.queues_by_key.retain(|_, q| *q != queue);
+        g.free_queues.push(queue.0);
     }
 
     /// Translate a client-chosen subscription id into a broker-unique one.

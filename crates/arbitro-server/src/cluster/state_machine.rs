@@ -342,9 +342,13 @@ impl ArbitroStateMachine {
             }
         };
 
-        let (seq_consumer, _created) = router
+        let (seq_consumer, created) = router
             .names()
             .get_or_create_consumer(seq_stream, name_bytes);
+        // A consumer holds one queue hold; one already registered has its own.
+        if seq_consumer.raw() == u32::MAX || !created {
+            router.names().release_queue(queue_id);
+        }
         if seq_consumer.raw() == u32::MAX {
             tracing::warn!(name, "state_machine: consumer slot full");
             return;
