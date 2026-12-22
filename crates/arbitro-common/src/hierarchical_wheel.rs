@@ -145,9 +145,14 @@ impl<T: Copy> Level<T> {
     /// Live window: the 64 ids from the cursor. Below it the bucket is
     /// past; at or above `+ WHEEL_SIZE` the id wraps onto another
     /// rotation's bucket.
+    ///
+    /// One wrapping subtraction, not two comparisons: `next_vid + WHEEL_BITS`
+    /// overflows within 64 ids of the end of the clock. Below the cursor the
+    /// difference wraps to a huge value, so both bounds fall out of the same
+    /// test.
     #[inline]
     fn accepts(&self, vid: u64) -> bool {
-        vid >= self.next_vid && vid < self.next_vid + WHEEL_BITS
+        vid.wrapping_sub(self.next_vid) < WHEEL_BITS
     }
 
     #[inline]
@@ -204,8 +209,15 @@ impl<T: Copy> Level<T> {
         }
         let rot = (self.next_vid % WHEEL_BITS) as u32;
         let ahead = self.occupied.rotate_right(rot).trailing_zeros() as u64;
-        // Handed over once `now` reaches `(vid + lag) * tick`.
-        Some((self.next_vid + ahead + lag) * self.tick_ms)
+        // Handed over once `now` reaches `(vid + lag) * tick`. Saturating:
+        // near the end of the clock this overflowed and reported an instant
+        // in the past, which drives the caller's sleep to zero and spins.
+        Some(
+            self.next_vid
+                .saturating_add(ahead)
+                .saturating_add(lag)
+                .saturating_mul(self.tick_ms),
+        )
     }
 
     fn clear(&mut self) {
@@ -1085,6 +1097,42 @@ mod tests {
         out.sort_unstable();
         assert_eq!(out, vec![1, 2], "both timers are due at the end of time");
         assert!(wheel.is_empty());
+        assert_consistent(&wheel);
+    }
+
+    #[test]
+    fn one_tick_short_of_the_end_of_the_clock_does_not_overflow() {
+        // The test above lands on exactly `u64::MAX`, which is the single
+        // value where this arithmetic happens to fit. Stopping one
+        // millisecond short makes `accepts()` evaluate `next_vid + 64`
+        // with `next_vid == u64::MAX - 1`. In release that wraps to 62,
+        // the timer re-parks on a bucket the cursor can never reach
+        // again, and `next_expiry_ms()` then reports an instant in the
+        // PAST — which saturates the driver's sleep to zero and spins a
+        // core forever.
+        let mut wheel: HierarchicalTimingWheel<u32> = HierarchicalTimingWheel::new(1, 0);
+        assert_eq!(wheel.insert(2, u64::MAX), Insert::Scheduled);
+
+        let mut out = Vec::new();
+        wheel.advance_to(u64::MAX - 1, &mut out);
+        assert!(out.is_empty(), "the timer is not due until u64::MAX");
+    }
+
+    #[test]
+    fn next_expiry_near_the_end_of_the_clock_does_not_overflow() {
+        // Unlike the `accepts()` overflow, this one reproduces at the
+        // broker's own tick: `next_due_ms` computes
+        // `(next_vid + ahead + lag) * tick_ms` with nothing guarding
+        // either operation.
+        let mut wheel: HierarchicalTimingWheel<u32> =
+            HierarchicalTimingWheel::new(100, u64::MAX - 1000);
+        assert_eq!(wheel.insert(1, u64::MAX), Insert::Scheduled);
+
+        let due = wheel.next_expiry_ms().expect("a timer is pending");
+        assert!(
+            due >= u64::MAX - 1000,
+            "a pending timer reported as due in the past: {due}",
+        );
         assert_consistent(&wheel);
     }
 
