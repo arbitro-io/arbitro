@@ -3,14 +3,6 @@
 //! The shard calls `release()` after publish/ack/nack to signal new work.
 //! The drain loop checks `is_open()` to decide whether to run drain_cycle.
 //! When drain_cycle finds nothing, it calls `lock()` — the drain awaits.
-//!
-//! Implementation: `arbitro_kit::gate::SignalSet<NotifyWaiter>` with a
-//! single signal (bit 0). `NotifyWaiter` → `tokio::sync::Notify`, so the
-//! drain is a cooperative tokio task instead of an OS thread parked via
-//! `thread::park`. This removes the impedance mismatch with the tokio
-//! runtime (no more `spawn_blocking` for `h.join()`, no more
-//! `parking_lot::Mutex<Vec<JoinHandle>>`) and makes shutdown deterministic
-//! under parallel tests.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;

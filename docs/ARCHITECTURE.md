@@ -355,7 +355,7 @@ Key invariants:
 - **Drain never touches the engine.** Reads atomics + snapshot only.
 - **Command never blocks on drain.** Sends mpsc notifications; drain processes them inside its own next cycle.
 - **Engine is `&mut self`**, so the compiler guarantees single-writer safety. No `Arc<Mutex<...>>` anywhere in the engine.
-- **No spinning.** The Gate uses 512 iterations of `hint::spin_loop()` then falls back to `thread::park()` until command calls `gate.release()`. Idle CPU = 0 %.
+- **No spinning.** The drain awaits the Gate until someone calls `gate.release()`. Idle CPU = 0 %.
 
 ### Gate protocol
 
@@ -669,18 +669,18 @@ The command thread pushes each freed `(consumer, subject_hash)` into the SPSC ri
 
 ### Gate (`arbitro-common::gate`)
 
-A `kit::SignalSet`-backed doorbell that wakes the drain when work arrives, and parks when idle (0% CPU).
+A doorbell that wakes the drain task when work arrives. The drain awaits it when idle (0% CPU).
 
 ```rust
-#[repr(transparent)]
 pub struct Gate {
-    inner: arbitro_kit::gate::SignalSet,  // single bit (bit 0)
+    open: AtomicBool,
+    notify: tokio::sync::Notify,
 }
 ```
 
-- `release()` — publisher/command calls. Atomic bit-OR into the signal set + `thread::unpark`. ~5 ns.
-- `acquire()` — drain calls. Parks via `thread::park` (Linux futex). 0% CPU when idle.
-- `lock()` — drain calls when cursor has caught up. Clears the signal bit.
+- `release()` — publisher/command calls. Sets the flag and calls `notify_one`.
+- `acquire()` — drain calls. Awaits `notified()` until the flag is set.
+- `lock()` — drain calls when cursor has caught up. Clears the flag.
 - `is_open()` — non-blocking check if there is pending work (used in drain tight-loop).
 
 ### Split-phase drain (store lock minimization)

@@ -21,8 +21,8 @@ The server is the **async coordination layer** between transport and the sync en
 
 | Concept | Its only home |
 |---|---|
-| Subject matching, `SubjectTrie` | `arbitro_engine::common::{subject, trie}` |
-| Config enums | Wire: `arbitro_proto::config`. Runtime: `arbitro_engine::types`. `AckPolicy` and `DeliverMode` exist in both, and `FsyncPolicy` in the server and the store: known twins, do not add a third |
+| Subject matching, `SubjectTrie` | `arbitro_engine_v2::common::{subject, trie}` (crate `arbitro-engine`, imported under that name) |
+| Config enums | Wire: `arbitro_proto::config`. Runtime: `arbitro_engine_v2::types`. `AckPolicy` and `DeliverMode` exist in both, and `FsyncPolicy` in the server and the store: known twins, do not add a third |
 | Hasher | `foldhash` |
 | Drain doorbell | `arbitro_common::Gate` |
 | Broker timers | `arbitro_common::HierarchicalTimingWheel`, tick `WHEEL_TICK_MS`. `TimingWheel` is for idempotency only. The planned replacement is `arbitro_kit::scheduler`; do not write another |

@@ -5,9 +5,7 @@
 //! `arbitro-server`. They are re-exported here to keep server-internal
 //! call sites stable.
 //!
-//! `Gate` is hand-rolled on `AtomicBool` + `tokio::sync::Notify`, NOT on the
-//! kit's `SignalSet`. See its own docs for why: `SignalSet::acquire_async`
-//! borrows across an await in a way rust-lang#100013 rejects here.
+//! `Gate` does not use the kit's `SignalSet`; its own docs say why.
 //!
 //! `reply_v2` and `session` remain server-local:
 //! - `reply_v2` depends on `crate::transport::ConnectionRegistry`.
