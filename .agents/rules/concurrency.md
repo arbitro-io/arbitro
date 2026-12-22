@@ -1,65 +1,63 @@
 ---
-description: Concurrency model, channel patterns, and thread safety — INVIOLABLE
+description: Shard ownership, channels, Gate, shutdown — INVIOLABLE
 ---
 
-# CONCURRENCY RULES
+# CONCURRENCY AND OWNERSHIP
 
-The server (`arbitro-server`) is the **only place** where async, threads, and channels exist.
+`arbitro-server` is the only crate with async tasks and channels. Routing is
+`stream_id.raw() % shard_count`: every operation on a stream lands on one shard.
 
-## SHARD OWNERSHIP MODEL — INVIOLABLE
+## Each shard is two tasks (`shard/worker.rs`, spawned in `shard/router.rs`)
 
-Each `ArbitroEngine` is **exclusively owned** by one `ShardWorker` thread. No sharing, no locks.
+| Task | Owns | Never does |
+|---|---|---|
+| `CommandWorker` | `ArbitroEngine`, bindings, ack floors, the timing wheel, DLQ counts | deliver frames |
+| `DrainWorker` | `DrainScratch`, per-(consumer, subject) inflight | touch the engine or the command channel |
 
-1. **One engine per thread.** No `Arc<Engine>`, `Mutex<Engine>`, or `RwLock<Engine>`.
-2. **No engine references escape the shard thread.** All results copied into reply types.
+What a task owns is a plain field. No `Arc<Engine>`, no lock around the engine,
+no accessor or `Option` standing in for a field. If something cannot be
+reached, the problem is ownership: move the construction.
 
-## CHANNEL PATTERNS
+Publish does not go through either task. The connection's dispatch
+(`transport/dispatch_v2.rs`) appends to the shard's `SharedStore` under its
+lock and then rings the Gate.
 
-### Shard channel: `mpsc::channel<ShardCommand>`
-- held by `ShardHandle`, cloneable. The **`CommandWorker`** (one tokio
-  task per shard, lives in `shard/worker.rs`) drains it via
-  `tokio::select!`. The **`DrainWorker`** (one OS thread per shard,
-  same file) is a separate primitive and never touches the command
-  channel — it sleeps on the Gate.
-- **Wake**: `ShardHandle.send().await` is sufficient; we no longer use
-  `try_recv() + thread::park()` on the command path.
-- **Direction**: always transport → shard. Never shard → shard.
+## Channels
 
-### Reply channel: `oneshot::channel`
-- `Sender` travels with the command; `Receiver` is `.await`ed by the caller.
-- **Never store a oneshot::Sender.** Consumed within the handler.
+| Channel | Direction | Type |
+|---|---|---|
+| commands | transport → `CommandWorker` | `tokio::mpsc`, `ARBITRO_CHANNEL_CAPACITY` (4096) |
+| replies | `CommandWorker` → caller | `oneshot`, consumed inside the handler, never stored |
+| `NotifyRing` | drain → command | kit `Mpsc`, 8192 |
+| `DrainEventRing` | command → drain | kit `Ring` |
 
-## SHARD ROUTING
-Deterministic: `stream_id.raw() % shard_count`.
-1. **All operations for a stream → same shard.** (Publish, claim, ack).
-2. **Router never buffers or inspects payloads.** forwards immediately.
+- Commands use `send().await`. A full channel blocks the sender on purpose:
+  never `try_send` to drop a command, never raise the capacity to hide slowness.
+- A refused `try_send` on either ring must be handled or counted in
+  `SilentDrops`. It is never discarded.
+- Never shard → shard. The router never buffers and never reads payloads.
 
-## SHUTDOWN PROTOCOL
-1. `Server::shutdown()` sends `ShardCommand::Shutdown` to each shard.
-2. Shard threads exit naturally. Never `thread.join()` from async; never force-kill.
-3. Shutdown is idempotent.
+## Gate (`arbitro_common::Gate`)
 
-## BACKPRESSURE
-When shard channel is full (4096), sender `.await` blocks. **Intentional**.
-1. Never `try_send` to drop commands. Never increase capacity to "fix" slowness.
+An `AtomicBool` plus `tokio::sync::Notify`. No threads, no worker registration.
 
-## THREAD NAMING — MANDATORY
-All shard threads must be named: `shard-0`, `shard-1`, etc. Never use unnamed threads.
+- `release()` rings it: every append (publish, delayed, replication) and every
+  command that can unblock a delivery (ack, nack, bind, resume, rewind).
+- `acquire().await` waits at 0% CPU. No spin loops.
+- `lock()` closes it. **Only the drain closes it**, and only after a cycle that
+  found nothing to deliver. Everyone else only rings.
+- Release after an ack or nack only if work was accepted or requeued.
 
-## DRAIN DELIVERY — ON DRAIN THREAD VIA GATE
-Delivery runs on a **dedicated drain OS thread** (`drain-N`).
+## Shutdown
 
-The drain thread blocks on `gate.acquire()` (0% CPU).
-```
-Drain loop: gate.acquire() → while gate.is_open() { drain_cycle() } → park
-Gate opens: publish, ack, nack, subscribe/bind
-Gate closes: drain_cycle found nothing to deliver
-```
+1. `ShardCommand::Shutdown` to each shard; `running` goes false and the Gate is
+   released so a waiting drain observes it.
+2. Tasks exit on their own and are awaited. Never abort one.
+3. Idempotent. Every inner loop checks `running`.
 
-### Gate (`arbitro_common::Gate`)
-Wraps `SignalSet` with a single signal.
-- `release()`: atomic `fetch_or` + `thread::unpark`.
-- `acquire()`: fast-paths on bitmap, falls to `thread::park` (0% CPU).
-- `lock()`: atomic `fetch_and` clears the bit.
-- **Rule**: `set_worker(thread)` must be called before any `release()`.
-- **Rule**: 0% CPU idle (blocks via `thread::park`), coalescing is safe (multiple releases merge).
+## Across roles
+
+- Commands never deliver. The drain never replies to a client.
+- Structural change → update the engine → publish the new snapshot. State is
+  consistent before the handler returns.
+- Slow work in one role must not delay another: no `fsync` in a shard task.

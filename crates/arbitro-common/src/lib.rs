@@ -5,10 +5,10 @@
 //! shared across crate boundaries and (2) have no heavy dependencies
 //! (no tokio, no server-internal types). This crate MUST stay safe for
 //! the engine to depend on — see the engine's dependency bans in
-//! `.agent/rules/code-anti-patterns.md`.
+//! `arbitro-engine/.agent/rules/engine.md`.
 //!
 //! Currently extracted:
-//! - `gate::Gate` — drain-delivery doorbell (kit SignalSet, 0% CPU idle).
+//! - `gate::Gate` — drain-delivery doorbell (`AtomicBool` + `Notify`, 0% CPU idle).
 //! - `name_registry::NameRegistry` — wire ID ↔ sequential engine ID map.
 //!
 //! Intentionally **not** extracted (still in `arbitro-server/src/common/`):

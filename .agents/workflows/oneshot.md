@@ -17,6 +17,7 @@ Where `n` represents the number of reasoning cycles required to reach a logical 
 4. **Logic over Velocity**: It is faster to think for 60 seconds and edit once than to edit for 5 minutes and debug for an hour.
 
 ## Operational Loop
+1. **Search**: Grep the concept in the module, its siblings, the other crates and `git log -S`. If it exists, reuse or extend it. State what you searched.
 1. **Analyze**: Map the dependency graph and identify side effects.
 2. **Synthesize**: Construct the optimal solution in cognitive memory.
 3. **Atomic Commit**: Apply the change using the most efficient tool path (e.g., `multi_replace_file_content` with unique anchors).

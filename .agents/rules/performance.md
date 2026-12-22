@@ -1,63 +1,47 @@
 ---
-description: Hardware sympathy and zero-copy rules — MANDATORY
+description: Hardware sympathy and zero-copy rules for every crate in arbitro/ — MANDATORY
 ---
 
-# HARDWARE SYMPATHY & ZERO-COPY
+# PERFORMANCE
 
-## Zero-Copy
-1. **No copies on hot path**: One copy max (into journal). Use `zerocopy::ref_from_bytes`.
-2. **Lazy views**: Never parse fields you don't read.
-3. **No `String`/`Vec`**: Use `&[u8]` or `Box<[u8]>`.
-4. **No `copy_from_slice`**: Build headers on stack; use `send_parts`.
-5. **Reuse buffers**: Pre-allocate scratch buffers; `.clear()` per batch.
+Measure first. No optimization without a number before and a number after.
 
-## Cache Sympathy
-6. **64B Alignment**: Hot structs must be cache-line aligned.
-7. **No false sharing**: Pad mutable fields.
-8. **Sequential access**: Arrays/Vecs beat pointer chasing.
-9. **Small hot data**: Envelope=16B, PublishEntry=12B.
+## Copies and allocations
 
-## Allocation Discipline
-10. **Zero malloc on hot path**: Pre-allocate everything.
-11. **`Box<[u8]>`**: 16B vs 24B for `Vec`.
+1. One copy on the hot path: into the journal. After ingress use
+   `Bytes::clone()` or `.slice()`, never `copy_from_slice`.
+2. Zero allocations per message. Scratch buffers are pre-allocated and
+   `.clear()`ed per batch. No `String`, `Vec::new`, `Box::new`, `collect`,
+   `format!`.
+3. Wire types are `zerocopy` with `#[repr(C)]`, explicit padding and a size
+   assertion. Overlay a header once; do not parse fields you do not read.
+   No `transmute`.
+4. Subjects stay `&[u8]`. Validate UTF-8 only at ingress.
 
-## ID Storage — Dense vs Sparse (INVIOLABLE)
-**Container determined by key shape.**
+## Cache
 
-### Dense IDs (Monotonic 0..N) → `Vec<T>` / `Box<[T]>`
-Lookup: **O(1) (~1.4 ns)** direct indexing.
-- Applies to: `ConnectionId`, `ConsumerId`, `QueueId`, `StreamId`, `SubscriptionId`.
-- **Enforcement**: `iter().find()` or `binary_search()` on dense keys is a violation.
+5. Hot shared structs are 64-byte aligned. Fields with different writers never
+   share a line.
+6. Arrays beat pointer chasing. Inline the parent IDs.
 
-### Sparse IDs (Hashes/User Bytes) → `HashMap` with `ahash`
-Lookup: **O(1) (~3 ns)**.
-- Applies to: `subject_hash`, content hashes.
-- **Rule**: Standard `HashMap` (SipHash) is too slow; always use `ahash`.
+## Containers, by key shape
 
-### Decision Table
-| ID Origin | Shape | Container | Cost |
-|---|---|---|---|
-| Registry (Bounded) | Dense 0..N | `Vec` direct index | ~1.4 ns |
-| Registry (Monotonic) | Dense-unbounded | `HashMap + ahash` | ~3 ns |
-| Content Hash | Sparse u32/u64 | `HashMap + ahash` | ~3 ns |
-| Composite / Any | Any | `HashMap + ahash` | ~3.5 ns |
-| Small Cache (≤8) | Any | `ArrayVec` linear scan | ~1.5 ns |
+| Key | Container |
+|---|---|
+| Dense, bounded (`StreamId`, `ConsumerId`, ...) | `Vec` indexed directly |
+| Dense but unbounded, sparse hash, composite | `HashMap` + `foldhash` |
+| 8 entries or fewer | linear scan |
 
-## Syscall Minimization
-13. **Batch I/O**: `write_vectored` for multiple frames.
-14. **No `Instant::now()`**: Pass timestamps from caller.
-15. **No logging**: Info/Tracing only on cold paths.
+`iter().find()` or `binary_search()` on a dense key is a violation. So is the
+default SipHash hasher. The hasher here is `foldhash`; do not add another one.
 
-## Branch Prediction
-16. **Batch-as-standard**: Single message = batch(1).
-17. **Predictable dispatch**: Order match arms by frequency (Publish/Deliver/Ack first).
+## Work per message
 
-## Lock Discipline
-19. **Single lock per stream**: Append under shard lock; release fast.
-20. **No contention**: Sharded `StreamMap` (64-way).
-21. **Batch delivery**: Collect entries; send one frame via `write_vectored`.
-
-## Engine Integration
-22. **Engine types as bytes**: Use `as_bytes()` pointer cast for `FanoutEntry`, `AckEntry`, etc.
-23. **No mirror types**: Engine types ARE the wire types.
-24. **`send_parts`**: Build envelope on stack; zero-alloc wire frames.
+7. Resolve subject → consumers at subscribe time, never per message.
+8. One code path: a single message is a batch of 1.
+9. No `Instant::now()` and no logging per message. Timestamps come from the
+   caller; observability is `Relaxed` counters.
+10. `SeqCst` needs a written reason.
+11. Hold the store lock for the append only. Batch socket writes with
+    `write_vectored`. Never `fsync` per message inside a shard task.
+12. Order match arms by frequency: publish, deliver, ack first.

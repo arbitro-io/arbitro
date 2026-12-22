@@ -1,61 +1,37 @@
 ---
 trigger: always_on
-description: Mandatory rules for compiling and running benchmarks and tests
+description: Mandatory rules for compiling and running tests and benchmarks
 ---
 
-# BUILD, TEST & BENCH — MANDATORY
+# BUILD, TEST, BENCH
 
-All builds, tests, and benchmarks must run inside WSL.
+Everything runs in WSL. Source may stay under `/mnt/`; benches may not run there
+(the 9P mount distorts TCP, disk and latency numbers).
 
-Source code may live under `/mnt/`, but performance execution must not. Windows-mounted paths use the 9P bridge and can distort TCP, disk, memory, and latency results.
-
-## Compile
-
-Compile from the project source directory when needed:
+## Test
 
 ```bash
-wsl bash -lc "cd /mnt/d/.../arbitro && cargo bench --bench <name> --no-run 2>&1"
-Run Performance Benchmarks
-
-For TCP, disk, memory, or latency benchmarks, compile first, move/copy the compiled benchmark executable to native WSL storage, then run it from /tmp/arbitro.
-
-wsl bash -lc "
-  mkdir -p /tmp/arbitro &&
-  cp -a <compiled-bench-executable> /tmp/arbitro/ &&
-  cd /tmp/arbitro &&
-  timeout 120 ./<compiled-bench-executable-name> --bench 2>&1 | tee /tmp/bench.log
-"
-Rules
-WSL is mandatory for build, test, bench, and execution.
-Source under /mnt/ is allowed for compilation.
-Never run performance benchmarks from /mnt/.
-Performance benchmarks must run from /tmp/arbitro.
-Move/copy the compiled benchmark executable before running it.
-Use cp -a, never rsync.
-Always use timeout 120.
-Always log with tee /tmp/bench.log.
-Run one benchmark at a time.
-Never run benchmarks in background.
-
-## Feature flags — never bench with `--features lifecycle_trace`
-
-F30: the `lifecycle_trace!` macro in `arbitro-server/src/lifecycle_trace.rs`
-takes a global Mutex on every hot-path call site when the feature is
-**on** (`record()` writes to a shared trace buffer). Compiles to a
-zero-instruction no-op when **off**. Enabling it costs ~50% of throughput
-on the publish/ack hot path.
-
-Bench rule: every `cargo bench` invocation MUST run without the
-`lifecycle_trace` feature. The feature is for one-shot end-to-end
-profiling of a single message — not steady-state measurement.
-
-```bash
-# CORRECT — feature off
-cargo bench --bench throughput --no-run
-
-# WRONG — locks every hot-path call site, numbers are useless
-cargo bench --bench throughput --no-run --features lifecycle_trace
+wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/d/.../arbitro && cargo test -p <crate> <test_name>'
 ```
 
-If you need lifecycle traces, run them as a separate one-shot test or
-unit test, never as a benchmark.
+- After a fix: the one failing test first. The full workspace suite at the end.
+- Some suites need `RUST_MIN_STACK=67108864`.
+- `timeout` kills cargo, not the broker that a test started. Before blaming a
+  race, look for leftovers: `ps -eo pid,etime,args | grep target/`.
+
+## Bench
+
+```bash
+# 1. compile in place
+wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/d/.../arbitro && cargo bench --bench <name> --no-run'
+# 2. copy the binary, run it from native storage
+wsl.exe -d Ubuntu -- bash -lc 'mkdir -p /tmp/arbitro && cp -a <binary> /tmp/arbitro/ && cd /tmp/arbitro && timeout 120 ./<binary> --bench 2>&1 | tee /tmp/bench.log'
+```
+
+- One bench at a time, in the foreground, smoke run under 1000 messages first.
+- `cp -a` for the binary only. Never `rsync`, never a copy of the source tree.
+- Never with `--features lifecycle_trace`: it takes a global lock at every hot
+  call site and costs about half the throughput.
+- Real client against a real broker. Label fire-and-forget and confirmed
+  publish separately.
+- Benches live in `benches/`, examples in `examples/`.

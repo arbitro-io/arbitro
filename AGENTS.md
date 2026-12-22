@@ -1,25 +1,21 @@
-# arbitro
+# arbitro — the broker
 
-## Rules
-Read all `.agents/rules/*.md` before writing or modifying any code. Rules are INVIOLABLE.
+**Rule 0: search before you create.** Grep for the concept in the same module,
+its siblings, the other crates and `git log -S` before adding anything. If it
+exists, use it, extend it, or copy its name and shape. State what you searched.
+The ecosystem rules in `../AGENTS.md` apply here and come first.
 
-## Skills
-Read `.agents/skills/*.md` for available skills.
+Rules below are inviolable. Read the file that covers what you are touching.
 
-## Testing
-Read `.agents/rules/testing.md` before any `cargo test` or `cargo bench`.
+| Before you... | Read |
+|---|---|
+| move code, cross a crate boundary, add an operation | `.agents/rules/arch-boundaries.md` |
+| touch a shard task, channel, Gate, shutdown | `.agents/rules/concurrency.md` |
+| call `ArbitroEngine` or add a `Command` | `.agents/rules/engine-contract.md` |
+| change publish / deliver / ack | `.agents/rules/performance.md` |
+| change delivery semantics, limits, identity | `.agents/rules/features-invariants.md` |
+| run any test or bench | `.agents/rules/testing.md` |
+| edit `crates/arbitro-engine` | `crates/arbitro-engine/.agent/rules/engine.md` |
 
-## Performance
-Read `.agents/rules/performance.md` before writing hot-path code or modifying publish/ack/deliver paths.
-
-## Architecture
-Read `.agents/rules/arch-boundaries.md` before modifying module structure, crossing crate boundaries, or importing types between crates. This file defines which crate owns which feature — never duplicate.
-
-## Engine Contract
-Read `.agents/rules/engine-contract.md` before adding new commands, modifying the shard worker, or calling ArbitroEngine methods.
-
-## Roles
-Read `.agents/rules/roles.md` before adding, moving, or modifying any handler in `shard.rs`. Defines the hot/cold path boundaries and which role (publisher, accumulator, acker, drainer, admin, seeder) owns which primitive. INVIOLABLE.
-
-## Concurrency
-Read `.agents/rules/concurrency.md` before touching channels, thread spawning, shutdown, or async boundaries.
+A rule that names a symbol which no longer exists is a bug in the rule: fix it
+in the same change.

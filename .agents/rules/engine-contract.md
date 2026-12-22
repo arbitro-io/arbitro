@@ -4,47 +4,38 @@ description: Contract between arbitro-server and arbitro-engine — INVIOLABLE
 
 # ENGINE CONTRACT
 
-The server is a **caller** of `ArbitroEngine`: batch-first, sync, `&mut self`, zero-copy within shard.
+The engine is a pure in-memory oracle: sync, `&mut self`, no I/O, no clock. It
+does not store messages and does not deliver them. The server does both, tells
+the engine what happened, and acts on the answer.
 
-## ENGINE API — ALLOWED CALLS
+## API (`crates/arbitro-engine/src/lib.rs` is the source of truth)
 
-| Method | Output | Notes |
-|---|---|---|
-| `publish(&PublishBatch)` | `RepPublish` | Always `drain_fanout` after |
-| `drain_fanout()` | `FanoutDrain` | RAII guard, drop after reading |
-| `claim(&ClaimBatch, sub, bind)` | `&ScratchReply` | Borrow released on next call |
-| `ack(&AckBatch)` | `&ScratchReply` | Borrow released on next call |
-| `nack(&NackBatch)` | `&ScratchReply` | Borrow released on next call |
-| `ensure_{stream, consumer}` | `Result<SlabKey>` | Idempotent |
-| `open/drain_connection` | `SlabKey`/`Report` | Management |
-| `tick(now, &mut expired)` | — | Scheduler tick |
+| Kind | Methods |
+|---|---|
+| Hot mutation | `execute(&Command) -> DeltaEvents` |
+| Hot query, O(1) | `has_demand`, `has_any_demand`, `consumer_has_capacity`, `consumer_inflight` |
+| Admin | `create_stream`, `delete_stream`, `create_consumer`, `delete_consumer`, `subscribe`, `unsubscribe`, `pause_consumer`, `resume_consumer`, `open_connection`, `mark_connection_dead` |
+| Introspection | `consumer`, `list_streams`, `list_consumers`, `consumer_states_snapshot`, `metrics_arc`, `ctx` (read only) |
 
-## CALLING RULES — INVIOLABLE
+`Command` is `Delivered`, `Ack`, `Nack`, `PublishAccepted` or `Tombstone`.
 
-1. **Always drain fanout after publish**: `engine.publish(&batch); engine.drain_fanout();`. Fanout from batch1 is lost if batch2 is called before drain.
-2. **Copy ScratchReply results**: Copy results (e.g. `.to_vec()`) before the next engine call to avoid dangling references.
-3. **Catalog setup first**: Ensure entities are created and connection bound before hot-path calls.
-4. **No async calls**: Engine is not `Send`. Call only from the shard thread.
-5. **Timestamp discipline**: Server provides timestamps. Engine never reads the clock.
+## Rules
 
-## COMMAND LIFECYCLE
-1. Parse wire frame -> Build owned command -> Create oneshot.
-2. `send(cmd).await` -> Shard `blocking_recv()`.
-3. Convert owned → borrowed -> Call engine method -> Copy result to reply -> `tx.send()`.
-4. Transport `rx.await` -> Build response frame -> Send.
+1. **Never ignore `DeltaEvents`.** It is `#[must_use]`: it says whether to wake
+   the drain, retire bindings or release subjects.
+2. **Only `CommandWorker` calls it.** The drain reports through `NotifyRing`.
+3. **Decrement by what the engine matched**, never by how many entries the
+   client sent. Acks repeat.
+4. **The server passes timestamps.** The engine never reads a clock.
+5. **Do not mirror engine state.** Two copies of one counter drift apart. If
+   the engine knows it, ask the engine.
+6. **Do not define owned copies of engine types.** `Vec` or `Bytes` only where
+   data crosses a channel.
+7. Entities exist before any hot call that names them.
+8. New behaviour that is not I/O goes in the engine first, then in the server.
 
-## ENGINE TYPES TRAVEL AS BYTES
-Engine types (`#[repr(C)] + IntoBytes + FromBytes`) cast to/from `&[u8]`.
+## Errors
 
-| Type | Size | Direction |
-|---|---|---|
-| `FanoutEntry` | 24B | engine → reply |
-| `ClaimedEntry` | 16B | engine → reply |
-| `AckEntry` | 8B | wire → engine |
-| `RepPublish` | 16B | engine → inline Copy |
-
-**Rule**: Never define owned mirror types. Use engine types directly. Owned types in `command.rs` only hold `Vec` or `Bytes` for channel crossing.
-
-## ERROR HANDLING
-- **Shard errors**: `SendError` / `RecvError` = shard crashed. Log and let operator decide. Never restart silently.
-- **Engine errors**: Validation/catalog errors are not shard failures. Map to `ErrorCode` and send `RepError`.
+- Engine error → map to `ErrorCode` and send `RepError`. The shard is healthy.
+- `SendError` / `RecvError` on a shard channel → the shard died. Log it loudly;
+  never restart it silently.

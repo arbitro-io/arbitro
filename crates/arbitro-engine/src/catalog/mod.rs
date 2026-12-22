@@ -55,7 +55,7 @@ pub struct ConsumerConfig {
     ///
     /// Consumed on the **management path only** — folded into the stream's
     /// match table when a subscription is created. It is never read
-    /// per-message: `code-anti-patterns.md` bans runtime subject filter
+    /// per-message: `.agent/rules/engine.md` bans runtime subject filter
     /// evaluation on the hot path, and `Binding` deliberately does not
     /// carry it.
     pub filter: Box<[u8]>,

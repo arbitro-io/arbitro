@@ -4,10 +4,9 @@
 //! the protocol layer can snapshot from a metrics thread independently of
 //! the engine thread.
 //!
-//! Rule compliance (`performance.md` §15, `code-anti-patterns.md`): the
-//! **only** permitted form of hot-path observability in this crate. All
-//! increments use `Ordering::Relaxed` — counters have no ordering deps
-//! (`code-concurrency.md` §6).
+//! Rule compliance (`.agent/rules/engine.md`): the **only** permitted form
+//! of hot-path observability in this crate. All increments use
+//! `Ordering::Relaxed` — counters have no ordering deps.
 //!
 //! Layout: `#[repr(C, align(64))]` with explicit padding between counter
 //! groups prevents false sharing when the protocol layer reads snapshots

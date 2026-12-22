@@ -18,7 +18,7 @@
 10. [Storage backends](#10-storage-backends)
 11. [Testing rules](#11-testing-rules)
 12. [Benchmark rules (WSL discipline)](#12-benchmark-rules)
-13. [Agent rules (code-zero-copy, hot-cold-path, anti-patterns)](#13-agent-rules)
+13. [Agent rules](#13-agent-rules)
 14. [How to evolve the system — concrete next steps](#14-how-to-evolve)
 15. [Glossary](#15-glossary)
 
@@ -744,36 +744,28 @@ pub enum DrainNotification {
 
 This is the only mutex-free cross-thread channel.
 
-### Timing Wheel (`arbitro-common::wheel`)
+### Timing Wheel (`arbitro_common::hierarchical_wheel`)
 
-A per-shard hashed timing wheel that handles both **ack-timeout** (auto-nack
-on expiry) and **nack-with-delay** (deferred redelivery). O(1) insert,
-O(expired) per tick. One wheel per shard, owned by the CommandWorker.
+A per-shard hierarchical timing wheel that handles both **ack-timeout**
+(auto-nack on expiry) and **nack-with-delay** (deferred redelivery). One wheel
+per shard, owned by the CommandWorker. `WheelEntry::kind` tells the two apart.
+The flat `arbitro_common::wheel::TimingWheel` serves idempotency only.
 
-```rust
-pub struct WheelEntry {
-    pub seq: u64,           // message sequence
-    pub consumer_id: u32,   // which consumer
-    pub subject_hash: u32,  // 0 = nack-delay, != 0 = ack-timeout
-}
-// 16 bytes, Copy
-```
-
-**Configuration**: 120 buckets, 1-second resolution per tick (max delay = 120s).
-The wheel is created lazily (`Option<TimingWheel>`) — zero overhead when no
-consumer has `ack_wait_ms > 0` and no `nack_delay` is used.
+**Configuration**: `WHEEL_TICK_MS` = 100 ms. The wheel is created lazily, so it
+costs nothing when no consumer has `ack_wait_ms > 0` and no `nack_delay` is
+used, and an idle wheel arms no timer.
 
 **Ack-timeout flow**:
 1. Drain delivers message → command thread receives `Delivered` notification.
-2. If consumer has `ack_wait_ms > 0`, insert entry into wheel with `delay_ticks = ack_wait_ms / 1000`.
+2. If consumer has `ack_wait_ms > 0`, insert an `AckTimeout` entry with its deadline.
 3. On tick: if entry still in `binding.pending` → auto-nack + dec inflight + rewind cursor.
 4. If already acked (not in pending) → skip (lazy cancel, zero cost).
 
 **Nack-with-delay flow**:
 1. Client calls `msg.nack_delay(5000)`.
 2. Server receives `NackCmd { delay_ms: 5000 }`.
-3. Engine nacks immediately (releases inflight), entry inserted into wheel with `subject_hash = 0`.
-4. On tick: `subject_hash == 0` → just rewind cursor (no pending check needed). Drain re-delivers.
+3. Engine nacks immediately (releases inflight), `NackDelay` entry inserted into the wheel.
+4. On expiry: `NackDelay` → just rewind cursor (no pending check needed). Drain re-delivers.
 
 **Lazy cancel** — the ack path never touches the wheel. When a message is acked
 normally, the wheel entry becomes stale. On the next tick the `still_pending`
@@ -786,7 +778,7 @@ check returns false and the entry is silently discarded.
 3. Drain wakes → scans store → dispatches frames directly to connection writers → atomically bumps `consumer_inflight` / `subject_inflight` / cursor.
 4. Drain pushes `Delivered` notification → command thread processes → updates engine's `Binding::pending` for future ack/retire. If `ack_wait_ms > 0`, inserts into timing wheel.
 5. Ack arrives → command thread mutates engine → emits `DeltaEvents::subject_hashes_acked` → worker decrements atomic counters and rewinds cursor if needed.
-6. Wheel tick (every 1s) → advances wheel → processes expired entries (auto-nack or delayed rewind).
+6. Next wheel deadline (100 ms resolution) → advances wheel → processes expired entries (auto-nack or delayed rewind).
 
 ---
 
@@ -887,7 +879,7 @@ The store is **agnostic to stream**: each `Entry` carries its own `stream_id`. O
 
 ## 11. Testing rules
 
-Read `crates/arbitro-engine/.agent/rules/testing.md` before any `cargo test` or `cargo bench`. Highlights:
+Read `.agents/rules/testing.md` before any `cargo test` or `cargo bench`. Highlights:
 
 - **Race detector required** — every PR runs `cargo test --workspace` with no fails.
 - **E2E tests live in `crates/arbitro-e2e/tests/*`** — start a real `ArbitroServer` on a random port, connect a real `Client`, assert full lifecycle. Never parse wire frames manually in tests — use the client.
@@ -910,7 +902,7 @@ crates/arbitro-e2e/tests/
 
 ## 12. Benchmark rules
 
-Read `crates/arbitro-engine/.agent/rules/testing.md` §benchmarks. Critical:
+Read `.agents/rules/testing.md`. Critical:
 
 1. **WSL only** for benchmarks. Windows is ~10× slower on TCP loopback due to the scheduler and WinSock overhead. Don't publish Windows numbers.
 2. **Compile from `/mnt/...`** but **run from `/tmp/...`** — the 9P filesystem bridge drops `mmap` throughput by orders of magnitude.
@@ -940,18 +932,9 @@ Key benches:
 
 ## 13. Agent rules
 
-Files under `crates/arbitro-engine/.agent/rules/`. They are **inviolable** for new code:
-
-| File | What to remember |
-|------|------------------|
-| `code-zero-copy.md` | No `copy_from_slice` after ingest. `Bytes::clone()` is 3 ns. Scratch buffers reused. |
-| `code-hot-cold-path.md` | Hot path = 0 heap allocs, 0 HashMap lookups on inner loops, 0 lock acquisitions, 0 virtual dispatch. |
-| `code-anti-patterns.md` | Banned on hot path: `format!`, `String::from`, `Box<dyn Trait>`, `Ordering::SeqCst` without justification, `Instant::now()`, tracing macros. |
-| `code-concurrency.md` | Engine is `&mut self`, no locks. Metric counters = `AtomicU64::fetch_add(Relaxed)`. |
-| `arch-modules.md` | DAG imports — Level N imports only from Levels < N. Never sideways, never up. |
-| `arch-structs.md` | Newtypes over primitives (`StreamId(u32)`). Cache-line alignment for hot structs. Explicit `_pad` fields; `const _: () = assert!(size_of::<T>() == N)`. |
-| `performance.md` | Shape determines container (Vec for dense, HashMap for sparse). Batch I/O. No syscalls on hot path. |
-| `testing.md` | `-race` required. WSL benches. Timeout every bench. |
+`AGENTS.md` is the index. The rules live in `.agents/rules/`, and the engine
+crate adds `crates/arbitro-engine/.agent/rules/engine.md`. They are
+**inviolable** for new code.
 
 ---
 
@@ -1009,7 +992,7 @@ the papaya implementation.
 - **Magic byte `0xAF`** — validates the start of a persisted record in `TolerantStore`. Corruption after the last valid byte is truncated on startup.
 - **Snapshot swap** — atomic replacement of the `DrainSnapshot` pointer when structural state changes. Drain readers see either the old or the new state, never torn.
 - **`#[must_use] DeltaEvents`** — the compiler forces callers to inspect engine output (wake drain? retire bindings? release subjects?).
-- **Timing Wheel** — hashed timing wheel (120 buckets, 1s/tick). Handles ack-timeout (auto-nack) and nack-delay (deferred redelivery). One per shard, lazy-initialized.
+- **Timing Wheel** — hierarchical timing wheel, 100 ms tick. Handles ack-timeout (auto-nack) and nack-delay (deferred redelivery). One per shard, lazy-initialized.
 - **Lazy cancel** — ack path never touches the wheel. On tick, if the entry is no longer pending, it's silently discarded. Zero overhead for the happy path.
 
 ---

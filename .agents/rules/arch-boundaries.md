@@ -4,28 +4,31 @@ description: Crate boundaries and module responsibilities — INVIOLABLE
 
 # CRATE BOUNDARIES
 
-The server is the **async coordination layer** between transport and the sync engine. It owns tokio, channels, and threads. The engine owns nothing async.
+The server is the **async coordination layer** between transport and the sync engine. The engine owns nothing async.
 
-## ENGINE CONTRACT — BOUNDARY
+## WHO OWNS WHAT
 
 | Crate | Owns | Never Owns |
 |---|---|---|
-| `arbitro-engine` | Engine logic, graph, edges, plugins, types, subject matching | tokio, async, threads, channels, I/O |
-| `arbitro-server` | Shard routing, channels, thread lifecycle, frame dispatch | Engine logic, graph mutations, edges |
+| `arbitro-engine` | Demand, credits, bindings, match tables, subject matching | async, channels, I/O, message storage |
+| `arbitro-server` | Shard routing, tasks, channels, delivery, frame dispatch | Engine logic |
 | `arbitro-store` | Journal persistence (append, read, purge) | Routing, delivery, matching |
 | `arbitro-proto` | Wire protocol, action codes, zerocopy metadata | Engine logic, transport logic |
-| `arbitro-common`| Gates (async signal), Flusher (I/O coalescing) | Engine logic, inflight tracking |
+| `arbitro-common`| `Gate`, timing wheels, `NameRegistry`, `IdPool`, `SharedClock` | Engine logic, inflight tracking |
+| `arbitro-client-tokio` | The reference client | Anything the server links |
 
-**Server calls `ArbitroEngine` methods. It never reaches into `EngineContext` internals.**
+## ONE HOME PER CONCEPT — SEARCH HERE FIRST
 
-## DEDUPLICATION — USE ENGINE, NOT COMMON
-
-| Feature | USE (source of truth) | DO NOT USE |
-|---|---|---|
-| `subject_matches()` | `arbitro_engine::common::subject` | `arbitro_common::subject` |
-| `SubjectTrie` | `arbitro_engine::common::trie` | `arbitro_common::subject_trie` |
-| `fnv1a_32()` | `arbitro_engine::catalog::fnv1a_32` | any other hash |
-| Config Enums | `arbitro_engine::types` | `arbitro_proto::config` |
+| Concept | Its only home |
+|---|---|
+| Subject matching, `SubjectTrie` | `arbitro_engine::common::{subject, trie}` |
+| Config enums | Wire: `arbitro_proto::config`. Runtime: `arbitro_engine::types`. `AckPolicy` and `DeliverMode` exist in both, and `FsyncPolicy` in the server and the store: known twins, do not add a third |
+| Hasher | `foldhash` |
+| Drain doorbell | `arbitro_common::Gate` |
+| Broker timers | `arbitro_common::HierarchicalTimingWheel`, tick `WHEEL_TICK_MS`. `TimingWheel` is for idempotency only. The planned replacement is `arbitro_kit::scheduler`; do not write another |
+| Channels | `arbitro_kit::{stream, route}` |
+| Lost-message counters | `common/silent_drops.rs` |
+| Reply frames | `common/reply_v2.rs` |
 
 ## CONFIG TYPE MAPPING (proto → engine)
 
@@ -36,16 +39,14 @@ fn map_stream_config(wire: &proto::config::StreamConfig) -> engine::catalog::Str
 }
 ```
 
-## MODULE RESPONSIBILITIES (current layout — M28 refresh)
-
-The server is split into `shard/`, `transport/`, `common/`, and
-`persistence/` modules. The historical single `shard.rs` / `transport.rs`
-files no longer exist.
+## MODULE RESPONSIBILITIES
 
 | Module | Responsibility | Depends On |
 |---|---|---|
 | `shard/command.rs` | `ShardCommand` enum + reply types | `arbitro-engine` |
-| `shard/worker.rs` | `DrainWorker` (OS thread) + `CommandWorker` (tokio task); owns engine | `arbitro-engine`, `arbitro-store` |
+| `shard/worker.rs` | `DrainWorker` + `CommandWorker`, one task each; the latter owns the engine | `arbitro-engine`, `arbitro-store` |
+| `shard/accumulator.rs` | Packs one cycle's deliveries into `RepBatch` frames | `arbitro-proto` |
+| `shard/ack_floor.rs` | Per-consumer contiguous-acked floor | — |
 | `shard/drain.rs` | `drain_read` / `drain_deliver` for the DrainWorker | `worker`, `arbitro-store` |
 | `shard/handlers.rs` | Per-command handler impls on `CommandWorker` | `worker`, `arbitro-engine` |
 | `shard/idempotency.rs` | Per-shard dedup tracker | `arbitro-engine` |
@@ -68,7 +69,9 @@ files no longer exist.
 `handle -> command -> engine` | `router -> handle, worker, drain, shared` | `transport -> proto, router, common`. No circular dependencies.
 
 ## ADDING NEW OPERATIONS
-1. Add variant to `ShardCommand` and owned structs in `command.rs`.
-2. Add `handle_*` in `shard.rs` and match arm in `ShardWorker::run()`.
-3. Add async method in `handle.rs`, wire parsing in `wire_parse.rs`, and dispatch in `transport.rs`.
-4. **Never add engine logic in the server** — add it to `arbitro-engine` first.
+1. **Search first**: `ShardCommand`, the `handle_*` functions and the action codes in `arbitro-proto`. Extending a variant beats adding one.
+2. Action code and frame in `arbitro-proto`.
+3. Engine logic, if any, in `arbitro-engine`.
+4. Variant in `shard/command.rs`, `handle_*` in `shard/handlers.rs`, async method in `shard/handle.rs`.
+5. Dispatch in `transport/dispatch_v2.rs`, validation in `transport/rules/`.
+6. A row in `scripts/parity-map.json` if clients expose it.
