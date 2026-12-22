@@ -15,7 +15,7 @@ The server is the **async coordination layer** between transport and the sync en
 | `arbitro-store` | Journal persistence (append, read, purge) | Routing, delivery, matching |
 | `arbitro-proto` | Wire protocol, action codes, zerocopy metadata | Engine logic, transport logic |
 | `arbitro-common`| `Gate`, timing wheels, `NameRegistry`, `IdPool`, `SharedClock` | Engine logic, inflight tracking |
-| `arbitro-client-tokio` | The reference client | Anything the server links |
+| `arbitro-client-tokio` | The reference client. The server crate links it only for the `arbitroctl` binary | Broker logic |
 
 ## ONE HOME PER CONCEPT — SEARCH HERE FIRST
 

@@ -1,11 +1,7 @@
-//! arbitro-common — primitives shared between `arbitro-server`,
-//! `arbitro-engine` (kernel migration), and any future driver crates.
+//! arbitro-common — primitives shared between `arbitro-server` and any
+//! future driver crates, with no server-internal types.
 //!
-//! Contents are deliberately minimal: only pieces that (1) need to be
-//! shared across crate boundaries and (2) have no heavy dependencies
-//! (no tokio, no server-internal types). This crate MUST stay safe for
-//! the engine to depend on — see the engine's dependency bans in
-//! `arbitro-engine/.agent/rules/engine.md`.
+//! It depends on the engine for its ID types, so the engine never depends on it.
 //!
 //! Currently extracted:
 //! - `gate::Gate` — drain-delivery doorbell (`AtomicBool` + `Notify`, 0% CPU idle).
