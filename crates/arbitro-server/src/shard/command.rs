@@ -99,11 +99,9 @@ pub struct NackReply {
 
 // ── Subscription management ─────────────────────────────────────────────────
 
-/// Subscribe: ensure stream + consumer + subscription + bind.
+/// Subscribe a connection to a consumer that is there.
 pub struct SubscribeCmd {
-    pub stream_config: StreamConfig,
-    pub consumer_config: ConsumerConfig,
-    pub subscription_config: SubscriptionConfig,
+    pub config: SubscriptionConfig,
     pub connection_id: ConnectionId,
     /// Deliver policy — from which message on this subscription reads.
     pub deliver_policy: u8,

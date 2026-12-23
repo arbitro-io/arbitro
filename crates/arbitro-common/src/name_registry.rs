@@ -72,7 +72,7 @@ use parking_lot::Mutex;
 
 use arbitro_engine_v2::types::{ConsumerId, QueueId, StreamId, SubscriptionId};
 
-use crate::id_pool::IdPool;
+use crate::id_pool::{IdPool, PoolSnapshot};
 use crate::progress::{advance, Progress, Slice};
 
 /// Shared wire-id → engine-id registry.
@@ -1172,6 +1172,13 @@ impl NameRegistry {
         let generation = |id: ConsumerId| g.consumer_pool.generation(id.0).unwrap_or(0);
         let all = g.consumer_progress.iter();
         all.map(|(&id, progress)| (id, generation(id), progress.clone())).collect()
+    }
+
+    /// The ids of the streams and those of the consumers: which are in use,
+    /// and which one the next will get.
+    pub fn id_pools(&self) -> (PoolSnapshot, PoolSnapshot) {
+        let g = self.inner.lock();
+        (g.stream_pool.snapshot(), g.consumer_pool.snapshot())
     }
 }
 

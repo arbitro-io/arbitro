@@ -14,13 +14,12 @@ use tokio::time::{timeout_at, Instant};
 
 use arbitro_proto::lifecycle::LifeCycle;
 
-use crate::config::Config;
+use crate::catalog::{progress, replay};
+use crate::config::{Config, FsyncPolicy};
 use crate::cron::{cron_loop, CronRegistry};
 use crate::delayed::maturation;
 use crate::observe::{health, metrics, summary};
-use crate::persistence::command_log::SharedCommandLog;
-use crate::persistence::cursor_persist::CursorPersister;
-use crate::persistence::recovery::{rebuild_idempotency, ReplayApplier};
+use crate::persistence::recovery::rebuild_idempotency;
 use crate::persistence::shard_marker;
 use crate::shard::router::ShardRouter;
 use crate::transport::connection::{Limits, Service};
@@ -37,7 +36,6 @@ pub struct ArbitroServer {
     server: ShardRouter,
     registry: ConnectionRegistry,
     services: Vec<Box<dyn LifeCycle>>,
-    command_log: Option<SharedCommandLog>,
     listener: Option<TcpListener>,
 }
 
@@ -47,7 +45,6 @@ struct Running {
     /// Ends when no connection may ask a shard for anything any more.
     busy: mpsc::Receiver<()>,
     background: JoinSet<()>,
-    persisting: Option<JoinHandle<CursorPersister>>,
     /// Ends when every connection is over.
     accepting: JoinHandle<()>,
 }
@@ -62,7 +59,6 @@ impl ArbitroServer {
             server,
             services: vec![Box::new(registry.clone())],
             registry,
-            command_log: None,
             listener: None,
         }
     }
@@ -77,16 +73,6 @@ impl ArbitroServer {
     /// bind) is never free for another process before the server has it.
     pub fn set_listener(&mut self, listener: TcpListener) {
         self.listener = Some(listener);
-    }
-
-    /// Set the shared command log for metadata persistence.
-    /// Also registers it as a lifecycle service and wires it into the shard
-    /// router so v2 dispatch records metadata mutations (create/delete
-    /// stream/consumer) on the cold path.
-    pub fn set_command_log(&mut self, log: SharedCommandLog) {
-        self.server.set_command_log(log.clone());
-        self.services.push(Box::new(log.clone()));
-        self.command_log = Some(log);
     }
 
     /// Access the server configuration.
@@ -132,29 +118,32 @@ impl ArbitroServer {
 
     /// Bring back everything that was stored, before anyone can publish.
     async fn recover(&mut self) -> io::Result<()> {
-        if let Some(dir) = self.config.data_dir.as_deref() {
-            shard_marker::check(Path::new(dir), self.config.shard_count)?;
+        let config = &self.config;
+        let dir = config.data_dir.as_deref().map(Path::new);
+        if let Some(dir) = dir {
+            shard_marker::check(dir, config.shard_count)?;
         }
         self.server.open_stores()?;
         for service in &mut self.services {
             service.on_init();
         }
-        if let Some(log) = &self.command_log {
-            let mut applier = ReplayApplier::new(self.server.clone());
-            // Without its streams a broker would hand their ids, and what is
-            // stored under them, to new ones.
-            let count = log.replay(&mut applier).inspect_err(|e| {
-                tracing::error!(error = %e, "cannot read the metadata log");
+        if let Some(dir) = dir {
+            // A node of a cluster never asks again for what it carried out.
+            let policy = match config.cluster_peers.is_empty() {
+                true => config.fsync_policy,
+                false => FsyncPolicy::Every,
+            };
+            let log = dir.join("metadata.log");
+            replay::run(&self.server, &log, policy).await.inspect_err(|e| {
+                tracing::error!(error = %e, path = %log.display(), "cannot read the metadata log");
             })?;
-            applier.flush().await;
-            tracing::debug!(count, "metadata replay complete");
         }
         // After the replay: there have to be streams to patch.
         for i in 0..self.server.shard_count() {
             let loaded = self.server.shard(i).load_stream_lifecycle().await;
             loaded.map_err(io::Error::other)??;
         }
-        rebuild_idempotency(&self.server).await;
+        rebuild_idempotency(&self.server).await?;
         maturation::restore(&self.server, &self.config)
     }
 
@@ -169,10 +158,7 @@ impl ArbitroServer {
         background.spawn(cron_loop(Arc::clone(&crons), self.registry.clone(), stopping.clone()));
         background.spawn(maturation::run(self.server.clone(), stopping.clone()));
         self.observe(&mut background, &authenticator, &stopping)?;
-        let persisting = self.command_log.as_ref().map(|log| {
-            let names = Arc::clone(self.server.names());
-            tokio::spawn(CursorPersister::new().run(names, log.clone(), stopping.clone()))
-        });
+        background.spawn(progress::keep_saving(self.server.clone(), stopping.clone()));
         #[cfg(feature = "cluster")]
         let cluster = crate::cluster::boot::start(
             &self.config,
@@ -186,7 +172,7 @@ impl ArbitroServer {
             crons,
             authenticator,
             #[cfg(feature = "cluster")]
-            cluster: Arc::new(cluster.await?),
+            cluster: cluster.await?,
             limits: Limits::new(&self.config),
         };
         let max = self.config.max_connections as usize;
@@ -196,7 +182,6 @@ impl ArbitroServer {
             stop,
             busy,
             background,
-            persisting,
             accepting: tokio::spawn(accepting),
         })
     }
@@ -238,7 +223,6 @@ impl ArbitroServer {
             stop,
             mut busy,
             mut background,
-            persisting,
             mut accepting,
         } = running;
         stop.send_replace(true);
@@ -253,27 +237,14 @@ impl ArbitroServer {
             background.abort_all();
         }
         self.server.shutdown().await;
-        self.persist_progress(persisting).await;
+        // A7: a restart goes on exactly where the shards put everybody down.
+        progress::save(&self.server).await;
         // Somebody slow may still be reading what was left for it.
         if timeout_at(deadline, &mut accepting).await.is_err() {
             accepting.abort();
         }
         for service in &mut self.services {
             service.on_shutdown();
-        }
-    }
-
-    /// A7: a restart goes on exactly where the shards put everybody down.
-    async fn persist_progress(&mut self, persisting: Option<JoinHandle<CursorPersister>>) {
-        let (Some(persisting), Some(log)) = (persisting, &self.command_log) else {
-            return;
-        };
-        match persisting.await {
-            Ok(mut persister) => {
-                let records = persister.persist_changed(self.server.names(), log);
-                tracing::debug!(records, "final consumer-cursor flush");
-            }
-            Err(e) => tracing::error!(error = %e, "consumer progress is as old as its last sweep"),
         }
     }
 }

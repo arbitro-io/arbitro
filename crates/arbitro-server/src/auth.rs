@@ -24,10 +24,8 @@ use arbitro_proto::error::ErrorCode;
 
 /// A permission grantable to an authenticated connection.
 ///
-/// Scaffold: no dispatch call site enforces these yet. When one does, the
-/// choke point is the `match action` in `transport::dispatch_v2`, which
-/// already receives `conn_id` and the connection registry — so authorization
-/// needs no new plumbing, only a lookup.
+/// Scaffold: nothing enforces these yet. The place for it is the `match
+/// action` in `transport::dispatch`, which has the session and its identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
     Publish,

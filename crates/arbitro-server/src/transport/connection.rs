@@ -25,7 +25,7 @@ use crate::common::Session;
 use crate::config::Config;
 use crate::cron::CronRegistry;
 use crate::shard::ShardRouter;
-use crate::transport::dispatch_v2::dispatch_frame_v2;
+use crate::transport::dispatch::{dispatch, Malformed};
 use crate::transport::socket::{ConnReader, ConnWriter};
 use crate::transport::ConnectionRegistry;
 
@@ -45,8 +45,9 @@ pub(crate) struct Service {
     pub registry: ConnectionRegistry,
     pub crons: Arc<CronRegistry>,
     pub authenticator: Arc<Authenticator>,
+    /// `None`: the broker is on its own.
     #[cfg(feature = "cluster")]
-    pub cluster: Arc<crate::cluster::ClusterState>,
+    pub cluster: Option<Arc<crate::cluster::agreement::Agreement>>,
     pub limits: Limits,
 }
 
@@ -289,19 +290,13 @@ impl<'a> Connection<'a> {
     }
 
     async fn handle(&mut self, frame: Bytes) -> Result<(), End> {
-        let Service { router, registry, crons, .. } = self.service;
-        let conn_id = self.peer.session.id;
-        #[cfg(feature = "cluster")]
-        let handling =
-            dispatch_frame_v2(conn_id, frame, router, registry, crons, &self.service.cluster);
-        #[cfg(not(feature = "cluster"))]
-        let handling = dispatch_frame_v2(conn_id, frame, router, registry, crons);
-        if handling.await.is_err() {
-            tracing::warn!(conn_id, "malformed frame, dropping connection");
+        let session = self.peer.session;
+        if let Err(Malformed) = dispatch(session, frame, self.service).await {
+            tracing::warn!(conn_id = session.id, "malformed frame, dropping connection");
             return Err(End::Closed);
         }
         // Its own Disconnect, or an answer it had no room for.
-        match self.peer.session.is_closed() {
+        match session.is_closed() {
             true => Err(End::Closed),
             false => Ok(()),
         }

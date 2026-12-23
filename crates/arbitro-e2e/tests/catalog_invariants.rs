@@ -1341,3 +1341,26 @@ async fn sibling_filters_applied_at_subscribe_do_cut() {
         "even with the pattern at subscribe, the premium consumer got {foreign:?}"
     );
 }
+
+/// A subscribe that reached the shard after the delete of its consumer brought
+/// it back there. Whoever got its id next was refused, for its other settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_subscribe_does_not_bring_a_consumer_back() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let late = [server.connect().await, server.connect().await, server.connect().await];
+    let stream = create_stream(&client, b"late", b"evt.>").await;
+    for round in 1..=300 {
+        let created = client.create_consumer(stream, b"c", b"c", b"", round, 1, 0, 0, 0, 0).await;
+        let created = created.unwrap_or_else(|e| panic!("round {round}: {e}"));
+        let consumer = TestServer::parse_id(&created);
+        let (deleted, ..) = tokio::join!(
+            client.delete_consumer(consumer),
+            late[0].subscribe(stream, consumer, b""),
+            late[1].subscribe(stream, consumer, b""),
+            late[2].subscribe(stream, consumer, b""),
+        );
+        deleted.unwrap();
+    }
+    server.shutdown().await;
+}

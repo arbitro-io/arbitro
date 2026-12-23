@@ -14,9 +14,11 @@
 //!
 //! Module layout:
 //!
-//! * `common/`      — `Gate`, reply builders, per-connection session.
-//! * `transport/`   — `ConnectionRegistry` and wire-frame dispatch.
-//! * `persistence/` — metadata `CommandLog` and replay.
+//! * `common/`      — `Gate` and the session of a connection.
+//! * `transport/`   — connections, and what their frames ask for.
+//! * `catalog/`     — creating and deleting streams and consumers, and what
+//!   the next start has to know of them.
+//! * `persistence/` — files, and what is worked out from them at the start.
 //! * `shard/`       — `ShardRouter`, `ShardHandle` and the two workers of a
 //!   shard.
 //! * `delayed/`     — messages published for later.
@@ -26,6 +28,7 @@
 
 pub mod auth;
 pub mod banner;
+pub(crate) mod catalog;
 #[cfg(feature = "cluster")]
 pub mod cluster;
 pub mod common;
@@ -40,8 +43,8 @@ pub mod shard;
 pub mod transport;
 
 // ── Compat re-exports ─────────────────────────────────────────────────────
-// Keep the old `arbitro_server::{router,command,command_log}::*` paths alive
-// for tests, benches and `main.rs` without forcing a rename cascade.
+// Keep the old `arbitro_server::{router,command}::*` paths alive for tests and
+// benches without forcing a rename cascade.
 pub mod router {
     pub use crate::shard::router::ShardRouter;
     /// Back-compat alias for the old `Server` name.
@@ -49,9 +52,6 @@ pub mod router {
 }
 pub mod command {
     pub use crate::shard::command::*;
-}
-pub mod command_log {
-    pub use crate::persistence::command_log::*;
 }
 
 pub use config::{Config, FsyncPolicy};

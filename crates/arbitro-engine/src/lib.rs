@@ -14,20 +14,9 @@
 //!
 //! # Persistence (FEAT-4)
 //!
-//! The engine is a pure in-memory oracle — it owns no I/O and persists
-//! nothing itself. Durable state is handled at the server layer:
-//!
-//! - **Metadata** (create/delete stream/consumer): persisted via the
-//!   append-only command log (`arbitro-server/src/persistence/command_log.rs`).
-//!   Replayed at startup by `ReplayApplier`.
-//!
-//! - **Consumer progress** (per filter, up to where everything is
-//!   acked): persisted in the command log, restored into
-//!   `NameRegistry` during replay.
-//!
-//! - **In-flight pending set**: memory-only. On restart, a subscription
-//!   goes on from the progress of its filter, and what was in flight
-//!   beyond it is delivered again.
+//! The engine is a pure in-memory oracle: it persists nothing. Whoever runs
+//! it creates its streams and consumers again after a restart. What was in
+//! flight is not known then, and is delivered again.
 
 // Level 0 — no internal deps
 pub mod common;

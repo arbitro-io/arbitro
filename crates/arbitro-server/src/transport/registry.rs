@@ -123,13 +123,6 @@ impl ConnectionRegistry {
         }
     }
 
-    /// Queue a small fixed-size frame. One allocation: `Bytes` has no inline
-    /// representation.
-    #[inline]
-    pub fn send_inline(&self, conn_id: u64, data: &[u8]) -> bool {
-        self.send_bytes(conn_id, Bytes::copy_from_slice(data))
-    }
-
     /// Queue a frame, see [`Session::send`].
     #[inline]
     pub fn send_bytes(&self, conn_id: u64, frame: Bytes) -> bool {

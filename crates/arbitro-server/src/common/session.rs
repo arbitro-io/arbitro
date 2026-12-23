@@ -26,7 +26,7 @@ pub struct Session {
     pub id: u64,
     queue: mpsc::Sender<Bytes>,
     closed: CancellationToken,
-    /// Who the peer proved to be, for a check per action in `dispatch_v2`.
+    /// Who the peer proved to be, for a check per action in `dispatch`.
     /// Set once, by the handshake: another identity is another connection.
     identity: OnceLock<Identity>,
     /// By `QuotaKind`.

@@ -460,10 +460,7 @@ impl Catalog {
             return Ok(());
         }
 
-        // The filters arrive already resolved: `transport::rules` inherits
-        // the consumer's slice when none is declared and rejects anything
-        // reaching outside it. The engine's catalog is sharded and cannot
-        // see the whole picture, so admission is decided above it.
+        // Whoever calls has checked them against the consumer's own.
         let filters: Vec<Vec<u8>> = config.filters.clone();
 
         self.subscriptions.insert(

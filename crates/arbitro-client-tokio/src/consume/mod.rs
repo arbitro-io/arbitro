@@ -160,8 +160,7 @@ pub(crate) fn subscribe_async(
 
     async move {
         let body = inner.request(seq, sub_body).await?;
-        // RepOk body: consumer_id in the low 32 bits, delivery mode in bit
-        // 63. See `dispatch_v2::v2_subscribe`.
+        // RepOk body: consumer_id in the low 32 bits, delivery mode in bit 63.
         if let Some(b) = body.first_chunk::<8>() {
             inner
                 .subscriptions

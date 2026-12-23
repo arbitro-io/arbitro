@@ -22,7 +22,7 @@ no accessor or `Option` standing in for a field. If something cannot be
 reached, the problem is ownership: move the construction.
 
 Publish does not go through either task. The connection's dispatch
-(`transport/dispatch_v2.rs`) appends to the shard's `SharedStore` under its
+(`transport/dispatch/publish.rs`) appends to the shard's `SharedStore` under its
 lock and then rings the Gate.
 
 ## Channels

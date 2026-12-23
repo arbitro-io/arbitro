@@ -928,9 +928,9 @@ async fn t8_retention_max_msgs_survives_restart() {
 // ═══════════════════════════════════════════════════════════════════════════
 // TEST-1: Command log survives a bit-flip corruption in its trailing entry.
 //
-// CommandLog::record() frames each entry as [4 len_le][4 crc32_le][payload].
+// Each entry is [4 len_le][4 crc32_le][payload].
 // A single flipped bit inside the payload of the last entry breaks its
-// CRC32 check; replay() must skip that one entry (CRC mismatch) while
+// CRC32 check; the replay must skip that one entry (CRC mismatch) while
 // keeping every valid entry before it. This test creates 3 streams
 // (3 valid log entries), corrupts a byte inside the last entry's payload
 // on disk, restarts the broker, and asserts the first 2 streams recovered
@@ -1079,14 +1079,10 @@ async fn command_log_skips_mid_log_corruption_and_continues_replay() {
 // ═══════════════════════════════════════════════════════════════════════════
 // AUDIT-6a: DiscardPolicy::New quota survives a restart.
 //
-// The publish pre-check (dispatch_v2 `stream_quota`) rejects with
-// StreamFull when a DiscardPolicy::New stream is at its max_msgs quota.
-// The quota is stored in NameRegistry by `v2_create_stream`
-// (`set_stream_quota`) — but recovery replay never restored it, so after
-// a restart the stream silently flipped from reject-new to
-// truncate-oldest, dropping head entries. This test fills a
-// DiscardPolicy::New stream to quota, restarts against the same data
-// dir, and asserts one more publish is still REJECTED.
+// A DiscardPolicy::New stream at its max_msgs refuses a publish with
+// StreamFull. The replay once left the quota out, and after a restart the
+// stream dropped its oldest messages instead. This test fills one, restarts
+// on the same data dir, and asserts one more publish is still REJECTED.
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test(flavor = "multi_thread")]

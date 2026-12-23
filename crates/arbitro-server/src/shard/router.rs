@@ -15,10 +15,10 @@ use arbitro_store::{MemoryStore, Store, TolerantStore};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
 
+use crate::catalog::MetadataLog;
 use crate::common::{Gate, NameRegistry};
 use crate::config::{Config, FsyncPolicy};
 use crate::delayed::SharedDelayedJournal;
-use crate::persistence::command_log::SharedCommandLog;
 use crate::shard::drain::{DrainConfig, DrainParts, DrainWorker};
 use crate::shard::drain_events::DrainEventRing;
 use crate::shard::handle::{SendError, ShardHandle};
@@ -54,10 +54,8 @@ pub struct ShardRouter {
     names: Arc<NameRegistry>,
     /// The drains and command workers, for `shutdown` to wait for.
     tasks: Arc<parking_lot::Mutex<Vec<JoinHandle<()>>>>,
-    /// Optional persistent command log — set when `data_dir` is configured.
-    /// Used by dispatch to record metadata mutations (create/delete stream/consumer)
-    /// so they survive server restarts.
-    command_log: Option<SharedCommandLog>,
+    /// Locked for each change of the catalog, from its first step to its last.
+    catalog: Arc<tokio::sync::Mutex<MetadataLog>>,
     /// Shared monotonic millisecond clock (F7). Replaces per-publish
     /// `SystemTime::now()` syscalls with a single relaxed atomic load.
     clock: SharedClock,
@@ -85,7 +83,7 @@ impl ShardRouter {
             shards,
             names,
             tasks: Arc::new(parking_lot::Mutex::new(tasks)),
-            command_log: None,
+            catalog: Arc::default(),
             clock,
             ticking,
             delayed: Arc::default(),
@@ -108,16 +106,9 @@ impl ShardRouter {
         self.clock.clone()
     }
 
-    /// Wire the persistent command log. Called by `ArbitroServer::set_command_log`
-    /// before `run()`. After this, metadata mutations are recorded to the log.
-    pub fn set_command_log(&mut self, log: SharedCommandLog) {
-        self.command_log = Some(log);
-    }
-
-    /// Return a reference to the command log, if configured.
-    #[inline]
-    pub fn command_log(&self) -> Option<&SharedCommandLog> {
-        self.command_log.as_ref()
+    /// For the `catalog` module alone: it knows in which order things go.
+    pub(crate) fn catalog(&self) -> &tokio::sync::Mutex<MetadataLog> {
+        &self.catalog
     }
 
     #[inline]
@@ -188,12 +179,17 @@ impl ShardRouter {
     }
 
     /// Delete a stream with its consumers and what waits to be published to
-    /// it. `false` if there is none of that name.
-    pub async fn delete_stream(&self, wire_id: u32) -> Result<bool, SendError> {
+    /// it. `false` if there is none of that name. See `DeleteStreamCmd` for
+    /// `purge_disk`.
+    pub(crate) async fn delete_stream(
+        &self,
+        wire_id: u32,
+        purge_disk: bool,
+    ) -> Result<bool, SendError> {
         let Some(stream) = self.names.stream_seq(wire_id) else {
             return Ok(false);
         };
-        self.shard_for(stream).delete_stream(stream, true).await?;
+        self.shard_for(stream).delete_stream(stream, purge_disk).await?;
         // The engine removed them; here are their names.
         for consumer in self.names.consumers_for_stream(stream) {
             self.names.remove_consumer_by_id(consumer);

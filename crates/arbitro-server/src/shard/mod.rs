@@ -30,7 +30,7 @@ mod handlers;
 pub mod idempotency;
 mod ledger;
 mod lifecycle;
-mod list_cache;
+pub(crate) mod list_cache;
 mod open_seqs;
 mod outbox;
 mod place;

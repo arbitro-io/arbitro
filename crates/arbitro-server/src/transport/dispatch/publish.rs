@@ -1,4 +1,4 @@
-//! Publish frames: decode, admit into the stream, store, reply.
+//! Publish frames: decode, admit into the stream, store.
 //!
 //! Every publish is stored whole or refused whole, and its msg_ids count as
 //! seen only if it was stored: a client must be able to retry a refusal.
@@ -23,11 +23,9 @@ use bytes::Bytes;
 use smallvec::SmallVec;
 use zerocopy::FromBytes;
 
-use crate::common::reply_v2::{send_error_v2, send_rep_ok_v2};
 use crate::delayed::{stamp_now_ms, DelayedAppendError};
 use crate::shard::idempotency::{idempotency_for_stream, stored_msg_id};
 use crate::shard::router::ShardRouter;
-use crate::transport::ConnectionRegistry;
 
 /// A payload with something put in front of it or around it. Inline up to
 /// here, so a small publish allocates nothing.
@@ -35,13 +33,6 @@ type Wrapped = SmallVec<[u8; 256]>;
 
 /// The seq the publish got, or 0 when it has none yet (delayed).
 type Outcome = Result<u64, ErrorCode>;
-
-pub(super) fn reply(registry: &ConnectionRegistry, conn_id: u64, req_seq: u64, outcome: Outcome) {
-    match outcome {
-        Ok(first_seq) => send_rep_ok_v2(registry, conn_id, req_seq, first_seq),
-        Err(code) => send_error_v2(registry, conn_id, req_seq, code),
-    }
-}
 
 pub(super) fn publish(frame: &Bytes, server: &ShardRouter) -> Outcome {
     let f = PubFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;

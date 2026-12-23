@@ -1,19 +1,10 @@
-//! common/ — shared primitives used across shard, transport and persistence.
+//! What shard, transport and persistence share.
 //!
-//! `Gate` and `NameRegistry` live in the shared `arbitro-common` crate so
-//! the kernel drainer can reach for them without depending on
-//! `arbitro-server`. They are re-exported here to keep server-internal
-//! call sites stable.
-//!
-//! `Gate` does not use the kit's `SignalSet`; its own docs say why.
-//!
-//! `reply_v2` and `session` remain server-local:
-//! - `reply_v2` depends on `crate::transport::ConnectionRegistry`.
-//! - `session` depends on `tokio::sync::mpsc` (banned inside the engine).
+//! `Gate` and `NameRegistry` live in `arbitro-common`, which knows nothing of
+//! a server. They are re-exported here. `Gate` does not use the kit's
+//! `SignalSet`; its own docs say why.
 
-pub mod reply_v2;
 pub mod session;
 
 pub use arbitro_common::{Gate, NameRegistry};
-pub use reply_v2::{send_error_v2, send_rep_ok_v2};
 pub use session::{ConnIdGen, Session};

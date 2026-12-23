@@ -33,6 +33,27 @@ oldest messages. Check the limits of your streams before you upgrade.
 - A broker that cannot read its journal or its metadata log refuses to start.
   It used to log the error and serve without the data.
 - Deleting a cron that does not exist is no longer `InternalError`.
+- Streams or consumers created at the same moment could swap their messages and
+  their progress at the next restart.
+- Half a record at the end of the metadata log, as a power cut leaves it, hid
+  everything written after it from later restarts.
+- The metadata log grew for ever with the progress of consumers. It is now
+  rewritten when it is long. Older brokers can read the result.
+- A subscribe that raced with the delete of its consumer brought half of it
+  back, and the consumer could not be created again.
+- `list_streams` and `list_consumers` ignored `offset` and `limit`. Clients
+  that read page by page got everything on every page.
+
+### Fixed — clusters
+
+- A node that started again carried out every change since the beginning once
+  more: a stream deleted and created again lost its messages. It now goes on
+  from where it was.
+- A create or delete refused by a node that did not lead could still happen,
+  once that node became the leader.
+- **Upgrading a cluster:** a node refuses to start on the raft log of an older
+  version. Stop all nodes, delete `raft/` in the data directory of each, start
+  them, and create the streams and consumers again.
 
 ### Fixed — Rust client
 
@@ -47,6 +68,8 @@ oldest messages. Check the limits of your streams before you upgrade.
 
 - Frames queued on a connection leave in one write: a single connection
   publishing one message at a time went from 1.2 to 3.2 million a second.
+- Replies no longer go through one lock that every connection shares: four
+  connections publishing went from 2.5 to 8.4 million a second.
 - Purging 5,000 messages on disk went from 10.8 s to 1.3 ms.
 
 ### Added

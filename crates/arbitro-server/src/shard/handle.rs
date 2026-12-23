@@ -91,20 +91,17 @@ impl ShardHandle {
 
     // ── Subscription management ─────────────────────────────────────────
 
+    /// `false`: its consumer or the connection is gone.
     pub async fn subscribe(
         &self,
-        stream_config: StreamConfig,
-        consumer_config: ConsumerConfig,
-        subscription_config: SubscriptionConfig,
+        config: SubscriptionConfig,
         connection_id: ConnectionId,
         deliver_policy: u8,
         start_seq: u64,
     ) -> Result<bool, SendError> {
         let (tx, rx) = oneshot::channel();
         self.send(ShardCommand::Subscribe(SubscribeCmd {
-            stream_config,
-            consumer_config,
-            subscription_config,
+            config,
             connection_id,
             deliver_policy,
             start_seq,

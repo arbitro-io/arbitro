@@ -1,7 +1,6 @@
 //! Connections and what they are subscribed to.
 
 use arbitro_common::{progress, Progress};
-use arbitro_engine_v2::error::ErrorCode;
 use arbitro_engine_v2::types::*;
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -14,24 +13,18 @@ use crate::shard::worker::{ActiveBinding, CommandWorker};
 
 impl CommandWorker {
     pub(super) fn handle_subscribe(&mut self, cmd: SubscribeCmd) {
-        let reply = cmd.reply;
         let asked = Asked {
             connection_id: cmd.connection_id,
-            consumer_id: cmd.consumer_config.id,
-            subscription_id: cmd.subscription_config.id,
-            filters: filters(cmd.subscription_config.filters.clone()),
+            consumer_id: cmd.config.consumer_id,
+            subscription_id: cmd.config.id,
+            filters: filters(cmd.config.filters.clone()),
             origin: first_allowed(cmd.deliver_policy, cmd.start_seq),
         };
-        let known = self.engine.create_stream(cmd.stream_config).is_ok()
-            // One created with other settings is still that consumer.
-            && match self.engine.create_consumer(cmd.consumer_config) {
-                Ok(_) => true,
-                Err(e) => e.code() == ErrorCode::ConsumerConfigMismatch,
-            }
-            && self.engine.create_subscription(cmd.subscription_config).is_ok();
+        // Its consumer may have been deleted while this was on its way.
+        let known = self.engine.create_subscription(cmd.config).is_ok();
         let subscribed = known && self.bind(asked);
         self.tell_drain();
-        let _ = reply.send(subscribed);
+        let _ = cmd.reply.send(subscribed);
     }
 
     /// `false`: the connection or the consumer is gone.

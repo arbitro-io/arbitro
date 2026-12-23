@@ -153,9 +153,11 @@ fn snapshot_crc(header_prefix: &[u8], payload: &[u8]) -> u32 {
 
 /// Sanity cap used during replay: a header claiming a payload larger than
 /// this is treated as corruption (torn/garbage tail) and the file is
-/// truncated at the last good record boundary. Matches the apply-loop's
-/// 16 MiB per-entry ceiling with headroom.
+/// truncated at the last good record boundary.
 const MAX_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
+
+/// What reading into too small a buffer fails with: try a larger one.
+pub(super) const PAYLOAD_BUF_TOO_SMALL: &str = "payload_buf too small";
 
 /// Owned representation of a log entry plus its byte offset in the WAL file.
 #[derive(Debug, Clone)]
@@ -646,7 +648,7 @@ impl RaftStorage for FileRaftStorage {
         };
         let e = &inner.entries[i];
         if payload_buf.len() < e.payload.len() {
-            return Err(RaftError::Storage("payload_buf too small".into()));
+            return Err(RaftError::Storage(PAYLOAD_BUF_TOO_SMALL.into()));
         }
         payload_buf[..e.payload.len()].copy_from_slice(&e.payload);
 
@@ -758,7 +760,7 @@ impl RaftStorage for FileRaftStorage {
                 // UB, one refactor away from a use-after-free). Clear the
                 // partial fill so an Err never leaks borrowed views.
                 out.clear();
-                return Err(RaftError::Storage("payload_buf too small".into()));
+                return Err(RaftError::Storage(PAYLOAD_BUF_TOO_SMALL.into()));
             }
             payload_buf[offset..offset + len].copy_from_slice(&e.payload);
 
@@ -1047,7 +1049,7 @@ mod tests {
     /// Audit #10 — `read_entries` must not leak partially-filled views on
     /// the "payload_buf too small" error path. The pushed `LogEntry<'a>`
     /// views are transmuted borrows into `payload_buf`; the caller
-    /// (apply_loop) resizes the buffer and retries after this error, so a
+    /// (`agreement`) resizes the buffer and retries after this error, so a
     /// surviving partial fill would dangle into the old allocation.
     #[test]
     fn read_entries_error_path_clears_partial_fill() {

@@ -257,15 +257,6 @@ impl TestServerBuilder {
             server.set_listener(listener);
         }
 
-        // Enable command-log persistence when data_dir is set.
-        if let Some(ref data_dir) = self.data_dir {
-            if !data_dir.is_empty() {
-                let path = std::path::Path::new(data_dir).join("metadata.log");
-                let log = arbitro_server::command_log::CommandLog::open(path).unwrap();
-                server.set_command_log(arbitro_server::command_log::SharedCommandLog::new(log));
-            }
-        }
-
         let handle = tokio::spawn(async move {
             let _ = server.run_with_shutdown(rx).await;
         });

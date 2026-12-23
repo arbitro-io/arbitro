@@ -4,10 +4,6 @@
 //! pure-tokio `Client`, and exercises every CRUD method round-trip:
 //! `create_stream`, `get_stream`, `list_streams`, `create_consumer`,
 //! `list_consumers`, `delete_consumer`, `delete_stream`.
-//!
-//! The server is **v1-by-default**; this test proves the v2 HELLO switch
-//! plus `dispatch_v2.rs` answers correctly to v2 frames.
-
 
 use arbitro_client_tokio::{Client, ClientConfig};
 use arbitro_server::{ArbitroServer, Config};

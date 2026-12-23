@@ -49,6 +49,29 @@ async fn test_list_streams() {
     server.shutdown().await;
 }
 
+/// The page was ignored: a client that goes on until one is not full never
+/// came to the end.
+#[tokio::test]
+async fn a_list_comes_in_the_pages_that_were_asked_for() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let mut stream = 0;
+    for name in [b"a", b"b", b"c"] {
+        let created = client.create_stream(name, name, 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
+        stream = TestServer::parse_id(&created);
+    }
+    for name in [b"x", b"y", b"z"] {
+        client.create_consumer(stream, name, name, b"", 1, 1, 0, 0, 0, 0).await.unwrap();
+    }
+    for (offset, left) in [(0, 2), (2, 1), (3, 0)] {
+        let streams = client.list_streams(offset, 2).await.unwrap();
+        let consumers = client.list_consumers(stream, offset, 2).await.unwrap();
+        let listed = (TestServer::stream_count(&streams), TestServer::consumer_count(&consumers));
+        assert_eq!(listed, (left, left), "from {offset}");
+    }
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn test_list_streams_empty() {
     let mut server = TestServerBuilder::new().spawn().await;

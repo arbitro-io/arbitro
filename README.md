@@ -338,27 +338,20 @@ wf.stop();
 | **Cancel** | `wf.cancel(instance_id)` terminates a running or suspended instance. |
 | **Source** | `.source(stream, subject)` triggers instances from an external stream. |
 
-## Message Replication
+## Clustering
 
-Arbitro supports async message replication on a per-stream basis. Replication is controlled by the `replicas` parameter at stream creation time: `replicas=1` (default) means no replication; `replicas=3` replicates to two followers.
+> **Messages are not replicated.** A message is stored only by the node that
+> took it, whatever `replicas` its stream asks for, and is lost with that node.
+> The broker warns about it at startup and when such a stream is created.
 
-```rust
-// Rust — create a stream with 3 replicas
-client.create_stream(b"orders", b"orders.>", 0, 0, 0, 3, 0, 0, 0, 0).await?;
-```
+What a cluster shares today is its catalog: streams and consumers are agreed on
+through Raft and exist on every node. It needs a build with the `cluster`
+feature, which the Docker image does not have, and a `ARBITRO_DATA_DIR`.
 
-Replication is transparent to clients. Publish, subscribe, ack, and nack work identically regardless of the replica count.
-
-> **Limitation — replication is best-effort today.** Publishers receive their
-> acknowledgment (RepOk) *before* the message is replicated, replication
-> batches dropped under load or on a TCP error are not caught up, and
-> in-sync-replica / high-watermark tracking is not enforced. As a result,
-> `replicas > 1` does **not** yet guarantee acknowledged messages survive a
-> leader failover — acknowledged-but-unreplicated data can be lost. The
-> server logs a warning at startup and at stream creation when `replicas > 1`
-> is requested. Full self-healing replication (catch-up protocol + ISR
-> enforcement) is tracked in the cluster workstream
-> (`crates/arbitro-server/ROBUSTNESS_AUDIT.md`, action #8).
+- Create and delete on the leader. Any other node answers `InternalError`
+  after half a second.
+- After that error the change may still happen, if the leader had already sent
+  it to the others. Creating the same stream again is safe.
 
 ## License
 

@@ -1,6 +1,5 @@
 //! arbitro-server — TCP message broker.
 
-use arbitro_server::command_log::{CommandLog, SharedCommandLog};
 use arbitro_server::{ArbitroServer, Config};
 
 #[tokio::main]
@@ -123,14 +122,6 @@ async fn main() -> std::io::Result<()> {
         arbitro_server::banner::render(&config, &arbitro_server::banner::BannerContext::from_env())
     );
 
-    let mut server = ArbitroServer::new(config);
-
-    // Wire command log if data_dir is configured
-    if let Some(ref dir) = server.config().data_dir {
-        let path = std::path::Path::new(dir).join("metadata.log");
-        let log = CommandLog::open_with_policy(path, server.config().fsync_policy)?;
-        server.set_command_log(SharedCommandLog::new(log));
-    }
-
+    let server = ArbitroServer::new(config);
     server.run().await.inspect_err(|e| tracing::error!(error = %e, "the broker cannot run"))
 }

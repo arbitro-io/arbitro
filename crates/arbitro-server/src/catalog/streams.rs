@@ -1,0 +1,136 @@
+//! Creating and deleting streams.
+
+use arbitro_engine_v2::catalog::StreamConfig;
+use arbitro_engine_v2::common::wire_hash_32;
+use arbitro_engine_v2::types::StreamId;
+use arbitro_proto::error::ErrorCode;
+use arbitro_proto::v2::cold::CreateStream;
+use arbitro_proto::validate::{validate_name, validate_subject};
+
+use super::records::Record;
+use super::rules::{stream_rules, Violation};
+use super::{not_written, records, Applied, MetadataLog, Outcome};
+use crate::common::NameRegistry;
+use crate::shard::command::StreamLimits;
+use crate::shard::handle::SendError;
+use crate::shard::ShardRouter;
+
+pub(super) async fn create(
+    router: &ShardRouter,
+    log: &mut MetadataLog,
+    asked: &CreateStream,
+) -> Outcome {
+    let CreateStream { name, filter, .. } = asked;
+    // H1: before it takes an id. What gets in is echoed and indexed by.
+    let nameable = validate_name(name).is_ok();
+    if !nameable || !(filter.is_empty() || validate_subject(filter).is_ok()) {
+        return Err(ErrorCode::InvalidLength);
+    }
+    let wire_id = wire_hash_32(name);
+    let (id, new) = admit(router.names(), wire_id, name, filter)?;
+    let created = establish(router, id, asked).await;
+    let created = created.map_err(|_| ErrorCode::InternalError);
+    let written = created.and_then(|()| {
+        log.stream_created(id, records::create_stream(asked)).map_err(not_written)
+    });
+    if let Err(why) = written {
+        go_back(router, log, wire_id, id).await;
+        return Err(why);
+    }
+    if new && asked.replicas > 1 {
+        tracing::warn!(
+            stream = %String::from_utf8_lossy(name),
+            replicas = asked.replicas,
+            "a stream asks for replicas, but messages are kept by the node that takes them"
+        );
+    }
+    Ok(Applied { id: wire_id, new })
+}
+
+/// Bring back a stream that was created before.
+pub(super) async fn restore(
+    router: &ShardRouter,
+    asked: &CreateStream,
+) -> Result<StreamId, String> {
+    let names = router.names();
+    let (id, _) = names.get_or_create_stream_named(wire_hash_32(&asked.name), &asked.name);
+    if id.raw() >= NameRegistry::STREAM_COLLISION_SENTINEL {
+        return Err("no id left for it".into());
+    }
+    names.set_stream_filter(id, &asked.filter);
+    establish(router, id, asked).await.map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+pub(super) async fn delete(
+    router: &ShardRouter,
+    log: &mut MetadataLog,
+    name: &[u8],
+    purge_disk: bool,
+) -> Outcome {
+    let wire_id = wire_hash_32(name);
+    let id = router.names().stream_seq(wire_id).ok_or(ErrorCode::StreamNotFound)?;
+    let consumers = router.names().consumers_for_stream(id);
+    // Written first: one that is back after a restart would be empty.
+    log.stream_deleted(id, &consumers, records::delete_stream(name)).map_err(not_written)?;
+    let deleted = router.delete_stream(wire_id, purge_disk).await;
+    deleted.map_err(|_| ErrorCode::InternalError)?;
+    Ok(Applied { id: wire_id, new: false })
+}
+
+/// The id of the stream, and whether it is a new one.
+fn admit(
+    names: &NameRegistry,
+    wire_id: u32,
+    name: &[u8],
+    filter: &[u8],
+) -> Result<(StreamId, bool), ErrorCode> {
+    // S3: the registry alone sees the streams of all shards.
+    let (id, new) = names
+        .get_or_create_stream_checked(
+            wire_id,
+            name,
+            filter,
+            stream_rules::on_create,
+            stream_rules::on_recreate,
+        )
+        .map_err(Violation::wire_code)?;
+    match id.raw() {
+        NameRegistry::STREAM_SLOT_FULL_SENTINEL => Err(ErrorCode::StreamFull),
+        // M7: another name with the same hash.
+        NameRegistry::STREAM_COLLISION_SENTINEL => {
+            let name = String::from_utf8_lossy(name);
+            tracing::error!(wire_id, %name, "a stream of another name has its wire id, refused");
+            Err(ErrorCode::StreamAlreadyExists)
+        }
+        _ => Ok((id, new)),
+    }
+}
+
+/// Tell the shard, and what publishers go by. One that exists gets its limits
+/// changed.
+async fn establish(
+    router: &ShardRouter,
+    id: StreamId,
+    asked: &CreateStream,
+) -> Result<(), SendError> {
+    let config = StreamConfig { id, name: asked.name.clone() };
+    let limits = StreamLimits::from_wire(asked.max_age_secs, asked.retention);
+    router.shard_for(id).create_stream(config, limits).await?;
+    let names = router.names();
+    names.set_stream_idempotency(id, asked.idempotency_window_ms);
+    names.set_stream_replicas(id, asked.replicas);
+    names.set_stream_quota(id, asked.max_msgs, asked.max_bytes, asked.discard);
+    Ok(())
+}
+
+/// After a refusal: back to what is written down.
+async fn go_back(router: &ShardRouter, log: &MetadataLog, wire_id: u32, id: StreamId) {
+    let back = match log.stream(id).and_then(records::read) {
+        Some(Record::CreateStream(before)) => establish(router, id, &before).await,
+        _ => router.delete_stream(wire_id, true).await.map(drop),
+    };
+    if back.is_err() {
+        tracing::error!(wire_id, "a refused change of a stream stays until the restart");
+    }
+}

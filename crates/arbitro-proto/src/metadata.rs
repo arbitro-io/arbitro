@@ -1,4 +1,4 @@
-//! Zerocopy metadata commands — raft-compatible, zero serde.
+//! Zerocopy metadata commands, as the metadata log keeps them.
 //!
 //! Every metadata mutation (create/delete stream/consumer) is encoded as raw bytes:
 //!
@@ -6,10 +6,8 @@
 //! [1 command_type][body...]
 //! ```
 //!
-//! The body is the **same wire bytes** as the TCP frame body for that action.
-//! This means `StateMachine::apply(&[u8])` from arbitro-raft receives bytes
-//! that can be parsed with the existing zerocopy views (CreateStreamView, etc.)
-//! with zero copies, zero serde, zero allocations.
+//! The body is the **same wire bytes** as the TCP frame body for that action,
+//! so the views of the wire (CreateStreamView, etc.) read it.
 //!
 //! ## Command types
 //!
@@ -187,18 +185,6 @@ impl<'a> ConsumerProgressView<'a> {
             Some(filter)
         })
     }
-}
-
-// ── Trait — compatible with StateMachine::apply(&[u8]) ─────────────────────
-
-/// Trait for applying raw metadata commands.
-///
-/// Compatible with arbitro-raft's `StateMachine::apply(&[u8])`.
-/// The default file-based implementation appends raw bytes to a log file.
-/// A raft implementation passes the same bytes through `LogEntry.payload`.
-pub trait MetadataApplier {
-    /// Apply a raw metadata command. The bytes are `[1 type][body...]`.
-    fn apply(&mut self, command: &[u8]);
 }
 
 #[cfg(test)]
