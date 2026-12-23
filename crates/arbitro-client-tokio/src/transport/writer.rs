@@ -1,8 +1,12 @@
 //! Single-writer transport task — generic over `AsyncWrite`, drains the
 //! kit Mpsc consumer with `recv_async` + `try_recv`.
 
+use arbitro_proto::action::Action;
+use arbitro_proto::v2::header::Header;
+use arbitro_proto::wire::system::DisconnectAction;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
+use zerocopy::IntoBytes;
 
 use crate::error::ClientError;
 use crate::transport::frame::{WriteConsumer, WriteFrame};
@@ -84,6 +88,13 @@ mod tests {
             .unwrap();
         assert!(wire == expected);
     }
+
+    #[test]
+    fn the_goodbye_is_a_whole_frame() {
+        let mut expected = [0; 24];
+        (expected[0], expected[1], expected[4]) = (0x05, 0x06, 8);
+        assert_eq!(disconnect_frame(), expected);
+    }
 }
 
 /// Small frames already queued leave together in one write of up to this size.
@@ -139,14 +150,8 @@ async fn write_queued<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// 24-byte Disconnect frame: 16B header (action=0x0605, msg_len=8) + 8B body.
-#[inline]
-pub(crate) fn disconnect_frame() -> [u8; 24] {
-    let mut buf = [0u8; 24];
-    // action = 0x0605 (Disconnect) little-endian at offset 0
-    buf[0] = 0x05;
-    buf[1] = 0x06;
-    // msg_len = 8 little-endian at offset 4
-    buf[4] = 8;
-    buf
+pub(crate) fn disconnect_frame() -> Vec<u8> {
+    let body = DisconnectAction { reason_code: 0.into(), _pad: [0; 6] };
+    let header = Header::new(Action::Disconnect.as_u16(), size_of_val(&body) as u32, 0);
+    [header.as_bytes(), body.as_bytes()].concat()
 }

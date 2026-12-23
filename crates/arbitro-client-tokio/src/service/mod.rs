@@ -11,13 +11,14 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use arbitro_proto::v2::ingress::pub_with_reply::encode_reply_to;
 use bytes::Bytes;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::client::Client;
-use crate::consume::message::{encode_reply_to, Message};
+use crate::consume::message::Message;
 use crate::error::ClientError;
 use crate::manage::number_in;
 use crate::workers::handler;

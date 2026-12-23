@@ -64,7 +64,7 @@ pub mod transport_internal {
 pub use ackstore::WalConfig;
 pub use client::{BatchEntry, Client};
 pub use config::{ClientConfig, KeepAlive, ReconnectPolicy};
-pub use consume::message::{decode_reply_to, encode_reply_to, Message, REPLY_TO_MAGIC};
+pub use consume::message::Message;
 pub use consume::{SubscribeBatchOutcome, SubscribeReject, SubscriptionHandle};
 pub use consumer_builder::ConsumerBuilder;
 pub use cron::{CronBuilder, CronContext, CronHandle};
@@ -81,5 +81,8 @@ pub use workflow::{
 
 pub use arbitro_proto::config::{
     AckPolicy, DeliverMode, DeliverPolicy, DiscardPolicy, JournalKind, RetentionPolicy,
+};
+pub use arbitro_proto::v2::ingress::pub_with_reply::{
+    decode_reply_to, encode_reply_to, REPLY_TO_MAGIC,
 };
 pub use arbitro_proto::v2::manager::SubjectLimit;

@@ -19,6 +19,7 @@ use arbitro_proto::action::Action;
 use arbitro_proto::error::{ErrorCode, ProtoError};
 use arbitro_proto::v2::egress::rep_frame::RepErrFrame;
 use arbitro_proto::v2::header::{Header, HEADER_SIZE, MAX_FRAME_BODY_BYTES};
+use arbitro_proto::wire::envelope::Envelope;
 
 use crate::ackstore::broker::on_ack_state;
 use crate::consume::demux;
@@ -84,18 +85,12 @@ fn next_frame(buf: &mut BytesMut) -> Result<Option<Bytes>, ClientError> {
     let Ok((header, _)) = Header::ref_from_prefix(buf) else {
         return Ok(None);
     };
-    // The server uses TWO different 16-byte header formats:
-    //
-    //  • v2 Header (management frames: RepOk, RepError, Pong, …):
-    //      bytes 4-7 = msg_len
-    //
-    //  • Envelope (delivery frames: RepBatch):
-    //      bytes 4-7 = stream_id   ← NOT msg_len
-    //      bytes 8-11 = msg_len
+    // Deliveries have a header of their own. Both begin with the action.
     let msg_len = match Action::from_u16(header.action.get()) {
-        Some(Action::RepBatch | Action::FanoutBatch) => {
-            u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]])
-        }
+        Some(Action::RepBatch | Action::FanoutBatch) => match Envelope::ref_from_prefix(buf) {
+            Ok((envelope, _)) => envelope.msg_len.get(),
+            Err(_) => return Ok(None),
+        },
         _ => header.msg_len.get(),
     } as usize;
     if msg_len > MAX_FRAME_BODY_BYTES {

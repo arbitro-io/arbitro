@@ -3,38 +3,11 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use arbitro_proto::v2::ingress::pub_with_reply::decode_reply_to;
 use bytes::Bytes;
 
 use crate::error::ClientError;
 use crate::state::Inner;
-
-/// Magic byte prefix for encoded reply_to addresses that carry a stream_id.
-/// Format: `[0xFF][stream_id: 4B LE][subject bytes]`
-pub const REPLY_TO_MAGIC: u8 = 0xFF;
-
-/// Minimum length of an encoded reply_to with stream_id.
-pub const REPLY_TO_MIN_LEN: usize = 5; // 1 magic + 4 stream_id
-
-/// Encode a reply_to address with embedded stream_id.
-#[inline]
-pub fn encode_reply_to(stream_id: u32, subject: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(REPLY_TO_MIN_LEN + subject.len());
-    buf.push(REPLY_TO_MAGIC);
-    buf.extend_from_slice(&stream_id.to_le_bytes());
-    buf.extend_from_slice(subject);
-    buf
-}
-
-/// Parse an encoded reply_to: returns (stream_id, subject) or None if not encoded.
-#[inline]
-pub fn decode_reply_to(reply_to: &[u8]) -> Option<(u32, &[u8])> {
-    if reply_to.len() >= REPLY_TO_MIN_LEN && reply_to[0] == REPLY_TO_MAGIC {
-        let stream_id = u32::from_le_bytes([reply_to[1], reply_to[2], reply_to[3], reply_to[4]]);
-        Some((stream_id, &reply_to[REPLY_TO_MIN_LEN..]))
-    } else {
-        None
-    }
-}
 
 /// Internal command enqueued by `Message::ack()` and drained by the sender
 /// task.  Never exposed publicly.

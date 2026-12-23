@@ -161,10 +161,45 @@ impl PubWithReplyFrame {
     }
 }
 
+/// First byte of a reply address that names the stream of its subject:
+/// `[0xFF][stream_id: u32 LE][subject]`. The broker does not look inside.
+pub const REPLY_TO_MAGIC: u8 = 0xFF;
+const REPLY_TO_FIXED: usize = 5;
+
+/// Encode a reply_to address with embedded stream_id.
+#[inline]
+pub fn encode_reply_to(stream_id: u32, subject: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(REPLY_TO_FIXED + subject.len());
+    buf.push(REPLY_TO_MAGIC);
+    buf.extend_from_slice(&stream_id.to_le_bytes());
+    buf.extend_from_slice(subject);
+    buf
+}
+
+/// Parse an encoded reply_to: returns (stream_id, subject) or None if not encoded.
+#[inline]
+pub fn decode_reply_to(reply_to: &[u8]) -> Option<(u32, &[u8])> {
+    let (fixed, subject) = reply_to.split_first_chunk::<REPLY_TO_FIXED>()?;
+    let [REPLY_TO_MAGIC, stream_id @ ..] = *fixed else {
+        return None;
+    };
+    Some((u32::from_le_bytes(stream_id), subject))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::action::Action;
+
+    #[test]
+    fn a_reply_address_names_its_stream() {
+        let to = encode_reply_to(0x0102_0304, b"_svc.a");
+        assert_eq!(to[..5], [0xFF, 4, 3, 2, 1]);
+        assert_eq!(decode_reply_to(&to), Some((0x0102_0304, &b"_svc.a"[..])));
+        assert_eq!(decode_reply_to(&to[..5]), Some((0x0102_0304, &b""[..])));
+        assert_eq!(decode_reply_to(&to[..4]), None);
+        assert_eq!(decode_reply_to(b"_INBOX.1"), None);
+    }
 
     #[test]
     fn body_size_is_12() {
