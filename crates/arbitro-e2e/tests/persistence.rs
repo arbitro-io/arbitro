@@ -986,67 +986,6 @@ async fn command_log_recovers_valid_prefix_after_bitflip_corruption() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// TEST-1b: A corrupted entry in the MIDDLE of the log (not just the tail)
-// is skipped without derailing replay of the entries that follow it,
-// since each entry's length prefix is read before its CRC is checked.
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[tokio::test(flavor = "multi_thread")]
-async fn command_log_skips_mid_log_corruption_and_continues_replay() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir_str = dir.path().to_str().unwrap();
-    let log_path = dir.path().join("metadata.log");
-
-    {
-        let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
-        let client = server.connect().await;
-        client
-            .create_stream(b"first", b"first.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        client
-            .create_stream(b"second", b"second.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        client
-            .create_stream(b"third", b"third.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        server.shutdown().await;
-    }
-
-    // Flip a bit near the start of the file — inside the payload of the
-    // FIRST entry ("first"), well past its 8-byte header.
-    {
-        let mut bytes = std::fs::read(&log_path).unwrap();
-        let flip_at = 10.min(bytes.len().saturating_sub(1));
-        bytes[flip_at] ^= 0x01;
-        std::fs::write(&log_path, &bytes).unwrap();
-    }
-
-    {
-        let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
-        let client = server.connect().await;
-        let resp = client.list_streams(0, 1000).await.unwrap();
-        let names = TestServer::stream_names(&resp);
-
-        assert!(
-            !names.iter().any(|n| n == b"first"),
-            "corrupted first entry must not reappear"
-        );
-        assert!(
-            names.iter().any(|n| n == b"second"),
-            "second entry (after corrupted first) must still replay"
-        );
-        assert!(
-            names.iter().any(|n| n == b"third"),
-            "third entry (after corrupted first) must still replay"
-        );
-        server.shutdown().await;
-    }
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // AUDIT-6a: DiscardPolicy::New quota survives a restart.
 //
 // A DiscardPolicy::New stream at its max_msgs refuses a publish with

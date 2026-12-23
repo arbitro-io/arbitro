@@ -4,7 +4,7 @@
 mod test_helper;
 use std::time::Duration;
 
-use arbitro_client_tokio::{BatchEntry, Client, Message, SubscriptionHandle};
+use arbitro_client_tokio::{BatchEntry, Client, ClientError, Message, SubscriptionHandle};
 use bytes::Bytes;
 use test_helper::{receive, TestServer, TestServerBuilder};
 
@@ -29,7 +29,13 @@ async fn consumer(client: &Client, stream: u32, name: &[u8], filter: &[u8], infl
 async fn publish(client: &Client, rounds: u32, to: &[(u32, &[u8])]) {
     for n in 0..rounds {
         for &(stream, subject) in to {
-            client.publish(stream, subject, Bytes::from(n.to_string())).unwrap();
+            loop {
+                match client.publish(stream, subject, Bytes::from(n.to_string())) {
+                    Ok(()) => break,
+                    Err(ClientError::QueueFull) => tokio::task::yield_now().await,
+                    Err(e) => panic!("publish: {e}"),
+                }
+            }
         }
     }
     let &(stream, subject) = to.last().unwrap();
