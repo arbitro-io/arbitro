@@ -151,7 +151,7 @@ async fn main() {
     // ── Manager: create stream and N consumers sharing the same group ──
     let manager = connect(&addr).await;
     let resp = manager
-        .create_stream(STREAM, b">", 0, 0, 0, 1, 0, 0, 0, 0)
+        .create_stream(STREAM, SUBJECT, 0, 0, 0, 1, 0, 0, 0, 0)
         .await
         .expect("create stream");
     let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
@@ -162,8 +162,7 @@ async fn main() {
     );
 
     // Create each consumer with a UNIQUE name + SHARED group.
-    // AckPolicy::Explicit=1, DeliverPolicy::All=0, DeliverMode::Push=0
-    // Queue semantics: shared group with same group bytes.
+    // Queue semantics: DeliverMode::Queue plus the same group bytes.
     let mut consumer_ids: Vec<u32> = Vec::with_capacity(n_consumers as usize);
     for i in 0..n_consumers {
         let name = format!("worker-{i}");
@@ -176,7 +175,7 @@ async fn main() {
                 u16::MAX,
                 1, // ack_policy = Explicit
                 0, // deliver_policy = All
-                0, // deliver_mode = Push/Fanout (queue semantics via shared group)
+                1, // deliver_mode = Queue
                 30_000,
                 0,
             )

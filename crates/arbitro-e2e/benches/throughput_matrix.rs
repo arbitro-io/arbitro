@@ -274,14 +274,24 @@ async fn connect(addr: &str) -> Client {
 /// category can delete every stream it created on the way out. `journal_kind`
 /// is sent as Memory(0) but is advisory — the physical store is chosen by the
 /// server's data_dir, so the real durability comes from the category's config.
-async fn make_stream(client: &Client, name: &[u8], created: &mut Vec<Vec<u8>>) -> u32 {
+async fn make_stream(client: &Client, name: &[u8], created: &mut Vec<Vec<u8>>) -> Stream {
     let _ = client.delete_stream(name).await.ok();
     let resp = client
-        .create_stream(name, b">", 0, 0, 0, 1, 0, 0, 0, 0)
+        .create_stream(name, name, 0, 0, 0, 1, 0, 0, 0, 0)
         .await
         .expect("create stream");
     created.push(name.to_vec());
-    u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32
+    Stream {
+        id: u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32,
+        subject: Bytes::copy_from_slice(name),
+    }
+}
+
+/// A stream owns its subjects alone, so each one here gets its own.
+#[derive(Clone)]
+struct Stream {
+    id: u32,
+    subject: Bytes,
 }
 
 async fn cleanup_streams(client: &Client, created: &[Vec<u8>]) {
@@ -299,7 +309,7 @@ fn shared_payload() -> Arc<[u8]> {
 /// single_ff — fire-and-forget, one msg per publish. Never waits for the OK.
 async fn run_single_ff(
     clients: &[Client],
-    stream_ids: &[u32],
+    streams: &[Stream],
     msgs: u32,
     payload: &Arc<[u8]>,
 ) -> Duration {
@@ -307,12 +317,12 @@ async fn run_single_ff(
     let mut js = tokio::task::JoinSet::new();
     for (i, client) in clients.iter().enumerate() {
         let c = client.clone();
-        let stream_id = stream_ids[i % stream_ids.len()];
+        let stream = streams[i % streams.len()].clone();
         let payload = payload.clone();
         js.spawn(async move {
             for _ in 0..msgs {
                 loop {
-                    match c.publish(stream_id, b"bench.msg", Bytes::copy_from_slice(&payload)) {
+                    match c.publish(stream.id, &stream.subject, Bytes::copy_from_slice(&payload)) {
                         Ok(()) => break,
                         Err(arbitro_client_tokio::ClientError::QueueFull) => {
                             tokio::task::yield_now().await;
@@ -331,7 +341,7 @@ async fn run_single_ff(
 /// (batch-of-1 sync). This is where the fsync policy becomes visible.
 async fn run_single_wait(
     clients: &[Client],
-    stream_ids: &[u32],
+    streams: &[Stream],
     msgs: u32,
     payload: &Arc<[u8]>,
 ) -> Duration {
@@ -339,17 +349,17 @@ async fn run_single_wait(
     let mut js = tokio::task::JoinSet::new();
     for (i, client) in clients.iter().enumerate() {
         let c = client.clone();
-        let stream_id = stream_ids[i % stream_ids.len()];
+        let stream = streams[i % streams.len()].clone();
         let payload = payload.clone();
         js.spawn(async move {
             let payload_bytes = Bytes::copy_from_slice(&payload[..]);
             let entry = [BatchEntry {
-                subject: b"bench.msg".as_slice(),
+                subject: &stream.subject,
                 msg_id: &[],
                 payload: payload_bytes,
             }];
             for _ in 0..msgs {
-                c.publish_batch_wait(stream_id, &entry)
+                c.publish_batch_wait(stream.id,&entry)
                     .await
                     .expect("publish_batch_wait(1)");
             }
@@ -362,7 +372,7 @@ async fn run_single_wait(
 /// batch_ff — batch publish, fire-and-forget.
 async fn run_batch_ff(
     clients: &[Client],
-    stream_ids: &[u32],
+    streams: &[Stream],
     total: usize,
     batch_size: usize,
     payload: &Arc<[u8]>,
@@ -371,14 +381,14 @@ async fn run_batch_ff(
     let mut js = tokio::task::JoinSet::new();
     for (i, client) in clients.iter().enumerate() {
         let c = client.clone();
-        let stream_id = stream_ids[i % stream_ids.len()];
+        let stream = streams[i % streams.len()].clone();
         let payload = payload.clone();
         js.spawn(async move {
             let payload_bytes = Bytes::copy_from_slice(&payload[..]);
             let mut entries: Vec<BatchEntry<'_>> = Vec::with_capacity(batch_size);
             for _ in 0..batch_size {
                 entries.push(BatchEntry {
-                    subject: b"bench.msg".as_slice(),
+                    subject: &stream.subject,
                     msg_id: &[],
                     payload: payload_bytes.clone(),
                 });
@@ -387,7 +397,7 @@ async fn run_batch_ff(
             for b in 0..batches {
                 let size = batch_size.min(total - b * batch_size);
                 loop {
-                    match c.publish_batch(stream_id, &entries[..size]) {
+                    match c.publish_batch(stream.id,&entries[..size]) {
                         Ok(()) => break,
                         Err(arbitro_client_tokio::ClientError::QueueFull) => {
                             tokio::task::yield_now().await;
@@ -408,7 +418,7 @@ async fn run_batch_ff(
 /// collapses — the batching-vs-fsync tradeoff, measured.
 async fn run_batch_wait(
     clients: &[Client],
-    stream_ids: &[u32],
+    streams: &[Stream],
     total: usize,
     batch_size: usize,
     payload: &Arc<[u8]>,
@@ -417,14 +427,14 @@ async fn run_batch_wait(
     let mut js = tokio::task::JoinSet::new();
     for (i, client) in clients.iter().enumerate() {
         let c = client.clone();
-        let stream_id = stream_ids[i % stream_ids.len()];
+        let stream = streams[i % streams.len()].clone();
         let payload = payload.clone();
         js.spawn(async move {
             let payload_bytes = Bytes::copy_from_slice(&payload[..]);
             let mut entries: Vec<BatchEntry<'_>> = Vec::with_capacity(batch_size);
             for _ in 0..batch_size {
                 entries.push(BatchEntry {
-                    subject: b"bench.msg".as_slice(),
+                    subject: &stream.subject,
                     msg_id: &[],
                     payload: payload_bytes.clone(),
                 });
@@ -432,7 +442,7 @@ async fn run_batch_wait(
             let batches = total.div_ceil(batch_size);
             for b in 0..batches {
                 let size = batch_size.min(total - b * batch_size);
-                c.publish_batch_wait(stream_id, &entries[..size])
+                c.publish_batch_wait(stream.id,&entries[..size])
                     .await
                     .expect("publish_batch_wait");
             }
@@ -451,7 +461,7 @@ async fn run_batch_wait(
 /// per-batch sync cost doesn't matter. Returns Err if the broker rejects.
 async fn prefill(
     client: &Client,
-    stream_id: u32,
+    stream: &Stream,
     msgs: u32,
     payload: &Arc<[u8]>,
 ) -> Result<(), arbitro_client_tokio::ClientError> {
@@ -459,7 +469,7 @@ async fn prefill(
     let mut entries: Vec<BatchEntry<'_>> = Vec::with_capacity(BATCH_SIZE);
     for _ in 0..BATCH_SIZE {
         entries.push(BatchEntry {
-            subject: b"bench.msg".as_slice(),
+            subject: &stream.subject,
             msg_id: &[],
             payload: payload_bytes.clone(),
         });
@@ -469,7 +479,7 @@ async fn prefill(
     for b in 0..batches {
         let size = BATCH_SIZE.min(total - b * BATCH_SIZE);
         client
-            .publish_batch_wait(stream_id, &entries[..size])
+            .publish_batch_wait(stream.id,&entries[..size])
             .await?;
     }
     Ok(())
@@ -480,7 +490,7 @@ async fn prefill(
 async fn run_replay(
     setup: &Client,
     reader_clients: &[Client],
-    stream_ids: &[u32],
+    streams: &[Stream],
     n: usize,
     msgs: u32,
     tag: u64,
@@ -491,9 +501,9 @@ async fn run_replay(
     let mut pf = tokio::task::JoinSet::new();
     for i in 0..n {
         let c = setup.clone();
-        let sid = stream_ids[i];
+        let stream = streams[i].clone();
         let payload: Arc<[u8]> = Arc::from(vec![0u8; PAYLOAD_SIZE].into_boxed_slice());
-        pf.spawn(async move { prefill(&c, sid, msgs, &payload).await });
+        pf.spawn(async move { prefill(&c, &stream, msgs, &payload).await });
     }
     let mut prefill_ok = true;
     while let Some(res) = pf.join_next().await {
@@ -516,7 +526,7 @@ async fn run_replay(
     // Create consumers.
     let mut consumers: Vec<(u32, u32)> = Vec::with_capacity(n);
     for i in 0..n {
-        let sid = stream_ids[i];
+        let sid = streams[i].id;
         let name = format!("replay_{tag}_{i}");
         let resp = setup
             .create_consumer(
@@ -676,7 +686,7 @@ fn run_category(
                 }
                 v
             });
-            let stream_ids: Vec<u32> = rt.block_on(async {
+            let streams: Vec<Stream> = rt.block_on(async {
                 let mut ids = Vec::with_capacity(n);
                 for i in 0..n {
                     let name = format!("m_{run_tag}_{cat_label}_{}_{n}_{i}", scenario.label());
@@ -690,7 +700,7 @@ fn run_category(
                 let warm = (msgs_per_client / 10).max(1).min(200);
                 let _ = tokio::time::timeout(
                     LEVEL_TIMEOUT,
-                    run_scenario(scenario, &clients, &stream_ids, warm, batch_size, &payload),
+                    run_scenario(scenario, &clients, &streams, warm, batch_size, &payload),
                 )
                 .await;
 
@@ -704,7 +714,7 @@ fn run_category(
                         run_scenario(
                             scenario,
                             &clients,
-                            &stream_ids,
+                            &streams,
                             msgs_per_client,
                             batch_size,
                             &payload,
@@ -754,20 +764,20 @@ fn run_category(
 async fn run_scenario(
     scenario: Scenario,
     clients: &[Client],
-    stream_ids: &[u32],
+    streams: &[Stream],
     msgs_per_client: u32,
     batch_size: usize,
     payload: &Arc<[u8]>,
 ) -> Duration {
     match scenario {
-        Scenario::SingleFf => run_single_ff(clients, stream_ids, msgs_per_client, payload).await,
+        Scenario::SingleFf => run_single_ff(clients, streams, msgs_per_client, payload).await,
         Scenario::SingleWait => {
-            run_single_wait(clients, stream_ids, msgs_per_client, payload).await
+            run_single_wait(clients, streams, msgs_per_client, payload).await
         }
         Scenario::BatchFf => {
             run_batch_ff(
                 clients,
-                stream_ids,
+                streams,
                 msgs_per_client as usize,
                 batch_size,
                 payload,
@@ -777,7 +787,7 @@ async fn run_scenario(
         Scenario::BatchWait => {
             run_batch_wait(
                 clients,
-                stream_ids,
+                streams,
                 msgs_per_client as usize,
                 batch_size,
                 payload,
@@ -804,10 +814,10 @@ fn run_replay_cell(
 
     rt.block_on(async {
         // Fresh streams + one reader connection per consumer.
-        let mut stream_ids = Vec::with_capacity(n);
+        let mut streams = Vec::with_capacity(n);
         for i in 0..n {
             let name = format!("r_{run_tag}_{cat_label}_{n}_{i}");
-            stream_ids.push(make_stream(setup, name.as_bytes(), created).await);
+            streams.push(make_stream(setup, name.as_bytes(), created).await);
         }
         let readers: Vec<Client> = {
             let mut v = Vec::with_capacity(n);
@@ -823,7 +833,7 @@ fn run_replay_cell(
         let tag = run_tag as u64 * 100 + n as u64;
         let elapsed = match tokio::time::timeout(
             REPLAY_TIMEOUT,
-            run_replay(setup, &readers, &stream_ids, n, replay_msgs, tag),
+            run_replay(setup, &readers, &streams, n, replay_msgs, tag),
         )
         .await
         {

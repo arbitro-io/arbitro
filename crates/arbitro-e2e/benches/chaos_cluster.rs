@@ -78,7 +78,7 @@ async fn connect_retry(addr: &str) -> Client {
 async fn ensure_stream_and_consumer(addr: &str) -> (u32, u32) {
     let c = connect_retry(addr).await;
     let resp = c
-        .create_stream(STREAM, b">", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
+        .create_stream(STREAM, b"prod.>", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
         .await
         .expect("create_stream");
     let sid = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
@@ -327,7 +327,7 @@ async fn find_leader(nodes: &[ClusterNode]) -> Option<usize> {
         let result = tokio::time::timeout(Duration::from_secs(3), async {
             let client = connect_retry(&node.client_addr).await;
             client
-                .create_stream(STREAM, b">", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
+                .create_stream(STREAM, b"prod.>", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
                 .await
         })
         .await;
@@ -488,7 +488,7 @@ async fn main() {
                     let client = connect_retry(&node.client_addr).await;
                     // Try creating stream (idempotent) to verify this is leader.
                     client
-                        .create_stream(STREAM, b">", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
+                        .create_stream(STREAM, b"prod.>", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
                         .await
                 })
                 .await;
