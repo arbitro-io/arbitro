@@ -1,5 +1,7 @@
 //! Opening and closing subscriptions.
 
+use std::collections::BTreeMap;
+
 use arbitro_engine_v2::catalog::SubscriptionConfig;
 use arbitro_engine_v2::types::{ConnectionId, QueueId};
 use arbitro_proto::error::ErrorCode;
@@ -11,6 +13,8 @@ use arbitro_proto::validate::validate_subject;
 
 use super::{shard_down, Answer, Reply, Request};
 use crate::catalog::rules::{subscription_rules, Violation};
+use crate::shard::command::SubscribeEntry;
+use crate::shard::ShardHandle;
 
 /// In an answer, beside the id of the consumer: every connection of it gets
 /// every message. The broker says so because the consumer may have been there
@@ -19,7 +23,8 @@ const FANOUT: u64 = 1 << 63;
 
 pub(super) async fn subscribe(request: &Request<'_>) -> Answer {
     let asked = request.cold(ErrorCode::BufferTooShort)?;
-    open(request, asked).await.map(Reply::Done)
+    let opened = open(request, vec![asked]).await.pop();
+    opened.unwrap_or(Err(ErrorCode::InternalError)).map(Reply::Done)
 }
 
 /// N subscriptions in one round trip. One that is refused does not take the
@@ -30,16 +35,10 @@ pub(super) async fn subscribe_batch(request: &Request<'_>) -> Answer {
     if entries.is_empty() || entries.len() > MAX_SUBSCRIBE_BATCH {
         return Err(ErrorCode::InvalidEntryCount);
     }
+    let ids: Vec<u32> = entries.iter().map(|asked| asked.subscription_id).collect();
+    let opened = open(request, entries).await;
     let mut done = RepSubscribeBatch { ok: 0, errors: Vec::new(), fanout_consumers: Vec::new() };
-    let mut seen = Vec::with_capacity(entries.len());
-    for asked in entries {
-        let subscription_id = asked.subscription_id;
-        // The second would take the place of the first, and both be counted.
-        let opened = match seen.contains(&subscription_id) {
-            true => Err(ErrorCode::InvalidSubscriptionFilter),
-            false => open(request, asked).await,
-        };
-        seen.push(subscription_id);
+    for (subscription_id, opened) in ids.into_iter().zip(opened) {
         match opened {
             Ok(reference) => {
                 done.ok += 1;
@@ -60,8 +59,77 @@ pub(super) async fn subscribe_batch(request: &Request<'_>) -> Answer {
     Ok(Reply::Frame(done.encode(request.seq)))
 }
 
-/// Returns the id of the consumer, with `FANOUT`.
-async fn open(request: &Request<'_>, asked: Subscribe) -> Result<u64, ErrorCode> {
+/// What became of each, in their order: the id of its consumer, with `FANOUT`,
+/// or why it was refused. A shard gets all of its own at once.
+async fn open(request: &Request<'_>, asked: Vec<Subscribe>) -> Vec<Result<u64, ErrorCode>> {
+    let mut opened = Vec::with_capacity(asked.len());
+    let mut seen = Vec::with_capacity(asked.len());
+    let mut groups = BTreeMap::<u32, Group<'_>>::new();
+    for (at, asked) in asked.into_iter().enumerate() {
+        let subscription_id = asked.subscription_id;
+        // The second would take the place of the first, and both be counted.
+        let ready = match seen.contains(&subscription_id) {
+            true => Err(ErrorCode::InvalidSubscriptionFilter),
+            false => prepare(request, asked),
+        };
+        seen.push(subscription_id);
+        opened.push(ready.map(|Ready { shard, entry, fresh, reference }| {
+            let group = groups.entry(shard.shard_id()).or_insert_with(|| Group::new(shard));
+            group.entries.push(entry);
+            group.sent.push(Sent { at, subscription_id, fresh });
+            reference
+        }));
+    }
+    let conn_id = request.session.id;
+    for Group { shard, entries, sent } in groups.into_values() {
+        let answers = shard.subscribe(ConnectionId(conn_id), entries).await.map_err(shard_down);
+        for (i, Sent { at, subscription_id, fresh }) in sent.into_iter().enumerate() {
+            let refused = match &answers {
+                Ok(subscribed) if subscribed.get(i) == Some(&true) => continue,
+                Ok(_) => ErrorCode::ConsumerNotFound,
+                Err(down) => *down,
+            };
+            if fresh {
+                request.names().forget_subscription(conn_id, subscription_id);
+            }
+            opened[at] = Err(refused);
+        }
+    }
+    opened
+}
+
+/// What one shard is asked for.
+struct Group<'a> {
+    shard: &'a ShardHandle,
+    entries: Vec<SubscribeEntry>,
+    /// One for each of `entries`.
+    sent: Vec<Sent>,
+}
+
+impl<'a> Group<'a> {
+    fn new(shard: &'a ShardHandle) -> Self {
+        Self { shard, entries: Vec::new(), sent: Vec::new() }
+    }
+}
+
+struct Sent {
+    /// Where it was in the request.
+    at: usize,
+    subscription_id: u32,
+    fresh: bool,
+}
+
+/// Nothing speaks against it. Its shard has the last word.
+struct Ready<'a> {
+    shard: &'a ShardHandle,
+    entry: SubscribeEntry,
+    /// The connection did not have it before.
+    fresh: bool,
+    /// The id of its consumer, with `FANOUT`.
+    reference: u64,
+}
+
+fn prepare<'a>(request: &Request<'a>, asked: Subscribe) -> Result<Ready<'a>, ErrorCode> {
     let Subscribe { consumer_id, subscription_id, mut filters } = asked;
     if filters.len() > MAX_FILTERS_PER_SUBSCRIPTION {
         return Err(ErrorCode::InvalidEntryCount);
@@ -92,20 +160,13 @@ async fn open(request: &Request<'_>, asked: Subscribe) -> Result<u64, ErrorCode>
         consumer_id: consumer.id,
         filters,
     };
-    let connection = ConnectionId(conn_id);
-    let opened = consumer.shard.subscribe(config, connection, deliver_policy, start_seq).await;
-    let refused = match opened {
-        Ok(true) => {
-            let fanout = if queue == QueueId(0) { FANOUT } else { 0 };
-            return Ok(u64::from(consumer_id) | fanout);
-        }
-        Ok(false) => ErrorCode::ConsumerNotFound,
-        Err(e) => shard_down(e),
-    };
-    if fresh {
-        names.forget_subscription(conn_id, subscription_id);
-    }
-    Err(refused)
+    let fanout = if queue == QueueId(0) { FANOUT } else { 0 };
+    Ok(Ready {
+        shard: consumer.shard,
+        entry: SubscribeEntry { config, deliver_policy, start_seq },
+        fresh,
+        reference: u64::from(consumer_id) | fanout,
+    })
 }
 
 /// Without a `subscription_id`, every one that this connection has of the

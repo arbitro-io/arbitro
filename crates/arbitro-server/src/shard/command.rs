@@ -95,15 +95,22 @@ pub struct NackCmd {
 
 // ── Subscription management ─────────────────────────────────────────────────
 
-/// Subscribe a connection to a consumer that is there.
+/// Subscribe a connection to consumers that are there. A single one is a list
+/// of one.
 pub struct SubscribeCmd {
-    pub config: SubscriptionConfig,
     pub connection_id: ConnectionId,
+    pub entries: Vec<SubscribeEntry>,
+    /// Of each, in their order: `false` = its consumer or the connection is
+    /// gone.
+    pub reply: oneshot::Sender<Vec<bool>>,
+}
+
+pub struct SubscribeEntry {
+    pub config: SubscriptionConfig,
     /// Deliver policy — from which message on this subscription reads.
     pub deliver_policy: u8,
     /// Start sequence for `DeliverPolicy::ByStartSeq`.
     pub start_seq: u64,
-    pub reply: oneshot::Sender<bool>,
 }
 
 /// Unsubscribe: retire bindings for this subscription.

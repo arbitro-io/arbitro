@@ -53,7 +53,8 @@ fn map_stream_config(wire: &proto::config::StreamConfig) -> engine::catalog::Str
 | `shard/deliveries.rs` | News from the drain, and what an engine change means to it | `worker`, `ledger`, `outbox` |
 | `shard/timers.rs` | Ack deadlines, delayed nacks, everything periodic | `worker` |
 | `shard/place.rs` | A *place*: where one subscriber, or one group, stands in the store | — |
-| `shard/ledger.rs`, `shard/open_seqs.rs` | Per place, what was given and is not finished | `place` |
+| `shard/ledger.rs`, `shard/open_seqs.rs` | Per place, what was given and is not finished | `place`, `siblings` |
+| `shard/siblings.rs` | The places of one addressee, found by filter | `place`, `SubjectTrie` |
 | `shard/outbox.rs`, `shard/snapshot.rs` | What the command worker says to the drain, in order | `drain_events`, `shared` |
 | `shard/drain/mod.rs` | `DrainWorker`: waits for the gate, runs cycles | `cycle` |
 | `shard/drain/cycle.rs` | One cycle: what is owed, who is behind, who is in step | `dispatch`, `arbitro-store` |

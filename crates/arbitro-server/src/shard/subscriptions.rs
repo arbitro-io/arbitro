@@ -13,21 +13,28 @@ use crate::shard::worker::{ActiveBinding, CommandWorker};
 
 impl CommandWorker {
     pub(super) fn handle_subscribe(&mut self, cmd: SubscribeCmd) {
-        let asked = Asked {
-            connection_id: cmd.connection_id,
-            consumer_id: cmd.config.consumer_id,
-            subscription_id: cmd.config.id,
-            filters: filters(cmd.config.filters.clone()),
-            origin: first_allowed(cmd.deliver_policy, cmd.start_seq),
-        };
-        // Its consumer may have been deleted while this was on its way.
-        let known = self.engine.create_subscription(cmd.config).is_ok();
-        let subscribed = known && self.bind(asked);
+        let connection_id = cmd.connection_id;
+        let subscribed =
+            cmd.entries.into_iter().map(|entry| self.open(connection_id, entry)).collect();
+        // Once for all of them: each time copies the match tables.
         self.tell_drain();
         let _ = cmd.reply.send(subscribed);
     }
 
     /// `false`: the connection or the consumer is gone.
+    fn open(&mut self, connection_id: ConnectionId, entry: SubscribeEntry) -> bool {
+        let SubscribeEntry { config, deliver_policy, start_seq } = entry;
+        let asked = Asked {
+            connection_id,
+            consumer_id: config.consumer_id,
+            subscription_id: config.id,
+            filters: filters(config.filters.clone()),
+            origin: first_allowed(deliver_policy, start_seq),
+        };
+        // Its consumer may have been deleted while this was on its way.
+        self.engine.create_subscription(config).is_ok() && self.bind(asked)
+    }
+
     fn bind(&mut self, asked: Asked) -> bool {
         // First of all: a binding without a connection would never be retired.
         let session = self.registry.session(asked.connection_id.0);
@@ -162,5 +169,60 @@ fn first_allowed(deliver_policy: u8, start_seq: u64) -> u64 {
         1 => start_seq.saturating_add(1),
         2 => start_seq.max(1),
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shard::worker::tests::test_worker;
+    use crate::transport::socket::connected;
+    use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    fn entry(id: u32, consumer: u32) -> SubscribeEntry {
+        let config = SubscriptionConfig {
+            id: SubscriptionId(id),
+            external_id: id,
+            stream_id: StreamId(1),
+            consumer_id: ConsumerId(consumer),
+            filters: vec![format!("s.{id}").into_bytes()],
+        };
+        SubscribeEntry { config, deliver_policy: 0, start_seq: 0 }
+    }
+
+    /// One for each subscription made a batch of them take time by the square.
+    #[tokio::test]
+    async fn a_batch_makes_one_snapshot_and_it_has_every_subscription() {
+        let (mut w, _events) = test_worker();
+        let stream = StreamConfig { id: StreamId(1), name: b"s".to_vec() };
+        w.engine.create_stream(stream).unwrap();
+        let consumer = ConsumerConfig {
+            id: ConsumerId(1),
+            queue_id: QueueId(0),
+            stream_id: StreamId(1),
+            durable: true,
+            ack_policy: AckPolicy::Explicit,
+            max_inflight: 10,
+            ack_wait_ms: 0,
+            max_nack: 0,
+            filter: Box::default(),
+        };
+        w.engine.create_consumer(consumer).unwrap();
+        let (_peer, writer) = connected().await;
+        let (session, _writing) = w.registry.register(writer);
+        let connection_id = ConnectionId(session.id);
+        w.engine.open_connection(connection_id, NodeId(1));
+
+        let before = w.snapshot.load();
+        assert!(w.open(connection_id, entry(1, 1)));
+        assert!(Arc::ptr_eq(&before, &w.snapshot.load()), "the drain was told of the first");
+
+        let (reply, answer) = oneshot::channel();
+        let entries = vec![entry(2, 1), entry(3, 99), entry(4, 1)];
+        w.handle_subscribe(SubscribeCmd { connection_id, entries, reply });
+        assert_eq!(answer.await.unwrap(), [true, false, true]);
+        assert_eq!(w.snapshot.load().bindings.len(), 3);
     }
 }

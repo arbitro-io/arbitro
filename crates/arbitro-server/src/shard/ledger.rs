@@ -11,6 +11,7 @@ use arbitro_engine_v2::types::{BindingId, ConsumerId, QueueId};
 
 use crate::shard::open_seqs::OpenSeqs;
 use crate::shard::place::{covers, Addressee, Filters, PlaceDef, PlaceId};
+use crate::shard::siblings::Siblings;
 
 /// Places without a reader one addressee may keep. Past it the one that got
 /// least far is forgotten: that filter would start over, nothing is lost.
@@ -65,7 +66,7 @@ pub(in crate::shard) struct Ledger {
     slots: Vec<Option<Place>>,
     free: Vec<u32>,
     births: u32,
-    by_addressee: HashMap<Addressee, Vec<u32>, foldhash::fast::FixedState>,
+    by_addressee: HashMap<Addressee, Siblings, foldhash::fast::FixedState>,
     by_binding: HashMap<BindingId, PlaceId, foldhash::fast::FixedState>,
     /// Who got further since `take_moved`.
     moved: HashSet<Addressee, foldhash::fast::FixedState>,
@@ -145,7 +146,7 @@ impl Ledger {
     /// left, unless another instance went on with the same filter meanwhile.
     fn vacancy(&self, who: &Reader) -> Option<u32> {
         let twins = || {
-            self.of(who.addressee)
+            self.near(who.addressee, &who.filters)
                 .filter(|p| p.is_twin_of(&who.filters, who.origin))
         };
         let fanout = matches!(who.addressee, Addressee::Consumer(_));
@@ -157,7 +158,7 @@ impl Ledger {
 
     /// Up to where everything `who` could ask for is finished.
     fn finished_for(&self, who: &Reader) -> u64 {
-        self.of(who.addressee)
+        self.near(who.addressee, &who.filters)
             .filter(|p| who.acks && p.def.origin <= who.origin)
             .filter(|p| covers(&p.def.filters, &who.filters))
             .map(Place::floor)
@@ -276,9 +277,9 @@ impl Ledger {
     /// Forget the places nobody will come back for. `true` when some went.
     pub(in crate::shard) fn sweep(&mut self) -> bool {
         let mut going = Vec::new();
-        for slots in self.by_addressee.values() {
+        for siblings in self.by_addressee.values() {
             let mut vacant: Vec<(u64, u32)> = Vec::new();
-            for &slot in slots {
+            for &slot in siblings.slots() {
                 let place = self.slots[slot as usize].as_mut();
                 let Some(place) = place.filter(|p| p.readers == 0) else {
                     continue;
@@ -291,7 +292,7 @@ impl Ledger {
             vacant.sort_unstable();
             let over = vacant.len().saturating_sub(VACANT_CAP);
             for (n, &(_, slot)) in vacant.iter().enumerate() {
-                if n < over || self.is_spare(slot, slots) {
+                if n < over || self.is_spare(slot) {
                     going.push(slot);
                 }
             }
@@ -304,14 +305,12 @@ impl Ledger {
 
     /// Another instance goes on with the same filter and was given itself all
     /// this one still has open.
-    fn is_spare(&self, slot: u32, siblings: &[u32]) -> bool {
+    fn is_spare(&self, slot: u32) -> bool {
         let Some(left) = self.slots[slot as usize].as_ref() else {
             return false;
         };
         let first_open = left.open.first().unwrap_or(u64::MAX);
-        siblings
-            .iter()
-            .filter_map(|&s| self.slots[s as usize].as_ref())
+        self.near(left.def.addressee, &left.def.filters)
             .filter(|p| p.is_twin_of(&left.def.filters, left.def.origin))
             .any(|p| p.readers > 0 && p.def.joined <= first_open)
     }
@@ -322,11 +321,19 @@ impl Ledger {
     }
 
     fn of(&self, addressee: Addressee) -> impl Iterator<Item = &Place> {
-        let slots = self.by_addressee.get(&addressee);
-        slots
-            .map_or(&[][..], Vec::as_slice)
+        let siblings = self.by_addressee.get(&addressee);
+        siblings
+            .map_or(&[][..], Siblings::slots)
             .iter()
             .filter_map(|&slot| self.slots[slot as usize].as_ref())
+    }
+
+    /// Of an addressee's places, every one that admits all that `filters`
+    /// does, and some that do not.
+    fn near(&self, addressee: Addressee, filters: &Filters) -> impl Iterator<Item = &Place> {
+        let siblings = self.by_addressee.get(&addressee);
+        let near = siblings.map(|siblings| siblings.near(filters)).unwrap_or_default();
+        near.into_iter().filter_map(|slot| self.slots[slot as usize].as_ref())
     }
 
     /// `def.id` is set here.
@@ -334,7 +341,7 @@ impl Ledger {
         self.births += 1;
         let slot = self.free.pop().unwrap_or(self.slots.len() as u32);
         def.id = PlaceId { slot, birth: self.births };
-        self.by_addressee.entry(def.addressee).or_default().push(slot);
+        self.by_addressee.entry(def.addressee).or_default().add(slot, &def.filters);
         let place = Place {
             top: def.start - 1,
             finished: def.start - 1,
@@ -356,9 +363,9 @@ impl Ledger {
             return;
         };
         self.free.push(slot);
-        if let Some(slots) = self.by_addressee.get_mut(&place.def.addressee) {
-            slots.retain(|&s| s != slot);
-            if slots.is_empty() {
+        if let Some(siblings) = self.by_addressee.get_mut(&place.def.addressee) {
+            siblings.remove(slot, &place.def.filters);
+            if siblings.slots().is_empty() {
                 self.by_addressee.remove(&place.def.addressee);
             }
         }
@@ -366,7 +373,8 @@ impl Ledger {
 
     fn close_all(&mut self, addressee: Addressee) {
         self.moved.remove(&addressee);
-        for slot in self.by_addressee.get(&addressee).cloned().unwrap_or_default() {
+        let going = self.by_addressee.remove(&addressee).unwrap_or_default();
+        for &slot in going.slots() {
             self.close(slot);
         }
     }

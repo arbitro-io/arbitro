@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
+use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig};
 use arbitro_engine_v2::types::*;
 use arbitro_engine_v2::ConsumerStateSnapshot;
 use tokio::sync::{mpsc, oneshot};
@@ -45,20 +45,17 @@ impl ShardHandle {
 
     // ── Subscription management ─────────────────────────────────────────
 
-    /// `false`: its consumer or the connection is gone.
+    /// Of each, in their order: `false` = its consumer or the connection is
+    /// gone.
     pub async fn subscribe(
         &self,
-        config: SubscriptionConfig,
         connection_id: ConnectionId,
-        deliver_policy: u8,
-        start_seq: u64,
-    ) -> Result<bool, SendError> {
+        entries: Vec<SubscribeEntry>,
+    ) -> Result<Vec<bool>, SendError> {
         let (tx, rx) = oneshot::channel();
         self.send(ShardCommand::Subscribe(SubscribeCmd {
-            config,
             connection_id,
-            deliver_policy,
-            start_seq,
+            entries,
             reply: tx,
         }))
         .await?;

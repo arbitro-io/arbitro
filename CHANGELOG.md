@@ -241,8 +241,10 @@ at a time.
   2.2 s. The time grew with the square of the streams.
 - A client that leaves with many subscriptions no longer stops its shard: with
   2,000 patterns the others waited 2.4 s, now 1.4 ms. Subscribing to those 2,000
-  went from 4.3 to 0.6 s, and 5,000 literal subjects no longer cut the client
+  went from 4.3 to 0.2 s, and 5,000 literal subjects no longer cut the client
   off.
+- A `SubscribeBatch` is opened in one go, not one entry after the other. 5,000
+  subscriptions in batches of 500 keep the broker busy for 14 ms.
 - Deleting a stream with 1,000 subscriptions went from 6.5 to 0.24 ms.
 
 ### Added

@@ -9,7 +9,7 @@
 //! point of a per-entry verdict — while its legal peers stay open.
 
 mod test_helper;
-use test_helper::{receive_each, TestServer, TestServerBuilder};
+use test_helper::{raw_connection, read_frame, receive_each, TestServer, TestServerBuilder};
 
 use arbitro_client_tokio::{Client, Message};
 use bytes::Bytes;
@@ -180,4 +180,50 @@ async fn a_hundred_subscriptions_in_one_frame_keep_their_own_ids() {
     for (i, got) in got.iter().enumerate() {
         assert_eq!(subjects(got), [format!("tenants.t{i}.evt").as_bytes()], "subscription {i}");
     }
+}
+
+/// Raw, because the client asks for one consumer at a time. Streams made one
+/// after the other are of different shards, and what is refused is in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_frame_for_two_shards_answers_for_each_entry() {
+    use arbitro_proto::action::Action;
+    use arbitro_proto::error::ErrorCode;
+    use arbitro_proto::v2::cold::{ColdBody, RepSubscribeBatch, Subscribe, SubscribeBatch};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut server = TestServerBuilder::new().shard_count(2).spawn().await;
+    let client = server.connect().await;
+    let left = make_stream(&client, b"left", b"left.>").await;
+    let right = make_stream(&client, b"right", b"right.>").await;
+    let on_left = make_consumer(&client, left, b"left", b"").await;
+    let on_right = make_consumer(&client, right, b"right", b"").await;
+
+    let asked = [(1, on_left), (2, u32::MAX), (3, on_right), (1, on_right), (4, on_left)];
+    let entry = |(subscription_id, consumer_id)| Subscribe {
+        consumer_id,
+        subscription_id,
+        filters: Vec::new(),
+    };
+    let entries = asked.into_iter().map(entry).collect();
+    let mut raw = raw_connection(&server.addr).await;
+    raw.write_all(&SubscribeBatch { entries }.encode(1)).await.unwrap();
+    let (action, body) = read_frame(&mut raw).await.expect("an answer");
+    assert_eq!(action, Action::RepSubscribeBatch.as_u16());
+    let answer = RepSubscribeBatch::decode_body(&body).unwrap();
+    let refused: Vec<_> = answer.errors.iter().map(|e| (e.subscription_id, e.code)).collect();
+    let not_found = ErrorCode::ConsumerNotFound.as_u16();
+    let twice = ErrorCode::InvalidSubscriptionFilter.as_u16();
+    assert_eq!((answer.ok, refused), (3, vec![(2, not_found), (1, twice)]));
+
+    client.publish_wait(left, b"left.a", Bytes::from_static(b"x")).await.expect("publish");
+    client.publish_wait(right, b"right.a", Bytes::from_static(b"x")).await.expect("publish");
+    let mut got = Vec::new();
+    let has = |got: &[u8], subject: &[u8]| got.windows(subject.len()).any(|of| of == subject);
+    let from_both = async {
+        while !(has(&got, b"left.a") && has(&got, b"right.a")) {
+            assert_ne!(raw.read_buf(&mut got).await.unwrap(), 0, "hung up on");
+        }
+    };
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(5), from_both).await;
+    waited.expect("a delivery from each shard");
+    server.shutdown().await;
 }

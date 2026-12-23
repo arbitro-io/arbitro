@@ -124,7 +124,7 @@ impl AsyncRead for ConnReader {
 
 /// A peer, and the broker's writing half of the connection to it.
 #[cfg(test)]
-pub(super) async fn connected() -> (TcpStream, ConnWriter) {
+pub(crate) async fn connected() -> (TcpStream, ConnWriter) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let connecting = TcpStream::connect(listener.local_addr().unwrap());
     let (peer, accepted) = tokio::join!(connecting, listener.accept());
