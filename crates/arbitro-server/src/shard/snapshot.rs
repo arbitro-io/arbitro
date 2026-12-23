@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use arbitro_engine_v2::catalog::match_table::BINDING_IDX_UNBOUND;
 use arbitro_engine_v2::types::StreamId;
 
 use crate::shard::shared::DrainSnapshot;
@@ -28,11 +29,17 @@ impl CommandWorker {
         let bindings = grouped(&self.bindings);
         let mut match_tables = self.engine.ctx().catalog.clone_match_tables();
         let mut streams_read = vec![false; match_tables.len()];
+        let mut indices = HashMap::<_, u32, foldhash::fast::FixedState>::default();
         for (i, b) in bindings.iter().enumerate() {
-            let stream = b.stream_id.raw() as usize;
-            if let Some(Some(table)) = match_tables.get_mut(stream) {
-                table.set_binding_idx_for(b.consumer_id, b.connection_id, b.subscription_id, i as u32);
-                streams_read[stream] = true;
+            indices.insert(b.subscription_id, i as u32);
+            if let Some(read) = streams_read.get_mut(b.stream_id.raw() as usize) {
+                *read = true;
+            }
+        }
+        let index_of = |id| indices.get(&id).copied().unwrap_or(BINDING_IDX_UNBOUND);
+        for (table, read) in match_tables.iter_mut().zip(&streams_read) {
+            if let (Some(table), true) = (table, *read) {
+                table.stamp_bindings(index_of);
             }
         }
         DrainSnapshot {

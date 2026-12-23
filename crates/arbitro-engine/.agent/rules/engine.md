@@ -38,7 +38,9 @@ and `testing.md`. How the server calls the engine: `engine-contract.md`.
 - Wire and hot types: `#[repr(C)]`, explicit `_pad`, size asserted at the
   definition. Wire enums use `TryFromBytes`. Never `repr(packed)`.
 - One struct, one concept. Parent IDs inline.
-- A subject's identity is `subject_hash: u32`. There is no subject ID type.
+- Who reads a subject goes by its bytes: two subjects can have one hash. What
+  is counted per subject goes by `subject_hash: u32`. There is no subject ID
+  type.
 
 ## Invariants
 
@@ -46,3 +48,5 @@ and `testing.md`. How the server calls the engine: `engine-contract.md`.
 - Retiring a binding returns its inflight credit. Forgetting it wedges the
   consumer.
 - Applying the same ack twice changes nothing.
+- Removing a subscription or a consumer visits its own filters and ids: it
+  rebuilds nothing. An index drops a key with its last entry.

@@ -10,7 +10,6 @@ pub mod match_table;
 
 use std::collections::HashMap;
 
-use crate::common::wire_hash_32;
 use crate::error::{EngineError, EngineResult};
 use crate::events::DeltaEvents;
 use crate::types::*;
@@ -100,6 +99,8 @@ pub struct ConsumerInfo {
     /// [`ConsumerConfig::filter`] for why it lives here and not on
     /// [`Binding`].
     pub filter: Box<[u8]>,
+    /// The patterns it has a limit for. They leave the match table with it.
+    pub limited_subjects: Vec<Box<[u8]>>,
 }
 
 /// Subscription metadata.
@@ -217,6 +218,10 @@ pub struct Catalog {
     // Demand counters: streams with ≥1 active binding.
     demand: HashMap<StreamId, u32, foldhash::fast::FixedState>,
 
+    // Who goes along when a stream or a consumer is deleted.
+    consumers_by_stream: HashMap<StreamId, Vec<ConsumerId>, foldhash::fast::FixedState>,
+    subs_by_consumer: HashMap<ConsumerId, Vec<SubscriptionId>, foldhash::fast::FixedState>,
+
     // Per-stream match tables.
     match_tables: Vec<Option<MatchTable>>,
 }
@@ -237,6 +242,8 @@ impl Catalog {
             next_binding_id: 1,
             connections: HashMap::with_hasher(foldhash::fast::FixedState::default()),
             demand: HashMap::with_hasher(foldhash::fast::FixedState::default()),
+            consumers_by_stream: HashMap::with_hasher(foldhash::fast::FixedState::default()),
+            subs_by_consumer: HashMap::with_hasher(foldhash::fast::FixedState::default()),
             match_tables: Vec::with_capacity(16),
         }
     }
@@ -384,17 +391,29 @@ impl Catalog {
             ack_wait_ms: config.ack_wait_ms,
             max_nack: config.max_nack,
             filter: config.filter,
+            limited_subjects: Vec::new(),
         });
+        self.consumers_by_stream
+            .entry(config.stream_id)
+            .or_default()
+            .push(config.id);
         Ok(true) // newly created
     }
 
-    /// Remove a consumer entity. Does NOT cascade — caller retires
-    /// bindings and subscriptions first.
+    /// Remove a consumer entity and its subject limits. Does NOT cascade —
+    /// caller retires bindings and subscriptions first.
     pub fn remove_consumer_entity(&mut self, id: ConsumerId) -> EngineResult<()> {
-        self.consumers
+        let info = self
+            .consumers
             .get_mut(id.0 as usize)
             .and_then(|s| s.take())
             .ok_or_else(EngineError::consumer_not_found)?;
+        unlist(&mut self.consumers_by_stream, &info.stream_id, id);
+        if let Some(mt) = self.match_table_mut(info.stream_id) {
+            for pattern in &info.limited_subjects {
+                mt.remove_subject_limit(id, pattern);
+            }
+        }
         Ok(())
     }
 
@@ -460,43 +479,30 @@ impl Catalog {
             return Ok(());
         }
 
+        let match_entry = MatchEntry {
+            consumer_id: config.consumer_id,
+            queue_id,
+            subscription_id: config.id,
+            binding_idx: crate::catalog::match_table::BINDING_IDX_UNBOUND,
+        };
+        self.ensure_match_table_slot(config.stream_id);
+        let mt = self.match_tables[config.stream_id.0 as usize].get_or_insert_with(MatchTable::new);
         // Whoever calls has checked them against the consumer's own.
-        let filters: Vec<Vec<u8>> = config.filters.clone();
+        mt.add_subscription(&config.filters, match_entry);
 
+        self.subs_by_consumer
+            .entry(config.consumer_id)
+            .or_default()
+            .push(config.id);
         self.subscriptions.insert(
             config.id,
             SubscriptionInfo {
                 stream_id: config.stream_id,
                 consumer_id: config.consumer_id,
                 external_id: config.external_id,
-                filters: filters.clone(),
+                filters: config.filters,
             },
         );
-
-        // Update match table.
-        // `binding_idx` means something in a snapshot of the server only.
-        let match_entry = MatchEntry {
-            consumer_id: config.consumer_id,
-            queue_id,
-            subscription_id: config.id,
-            connection_id: ConnectionId(0), // set at bind time
-            binding_idx: crate::catalog::match_table::BINDING_IDX_UNBOUND,
-        };
-
-        self.ensure_match_table_slot(config.stream_id);
-        let mt = self.match_tables[config.stream_id.0 as usize].get_or_insert_with(MatchTable::new);
-        if filters.is_empty() {
-            mt.add_catch_all(match_entry);
-        } else {
-            for filter in &filters {
-                if filter.contains(&b'*') || filter.contains(&b'>') {
-                    mt.add_pattern(filter.clone(), match_entry);
-                } else {
-                    let hash = wire_hash_32(filter);
-                    mt.add_exact(hash, filter, match_entry);
-                }
-            }
-        }
 
         Ok(())
     }
@@ -509,24 +515,20 @@ impl Catalog {
             .remove(&id)
             .ok_or_else(EngineError::subscription_not_found)?;
 
-        if let Some(mt) = self
-            .match_tables
-            .get_mut(info.stream_id.0 as usize)
-            .and_then(|s| s.as_mut())
-        {
-            mt.remove_subscription(id);
+        unlist(&mut self.subs_by_consumer, &info.consumer_id, id);
+        if let Some(mt) = self.match_table_mut(info.stream_id) {
+            mt.remove_subscription(&info.filters, id);
         }
 
         Ok(())
     }
 
     /// Subscription IDs owned by a consumer.
-    pub fn subscriptions_for_consumer(&self, consumer_id: ConsumerId) -> Vec<SubscriptionId> {
-        self.subscriptions
-            .iter()
-            .filter(|(_, s)| s.consumer_id == consumer_id)
-            .map(|(id, _)| *id)
-            .collect()
+    pub fn subscriptions_for_consumer(&self, consumer_id: ConsumerId) -> &[SubscriptionId] {
+        self.subs_by_consumer
+            .get(&consumer_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
     }
 
     // ── Connection ──────────────────────────────────────────────────────
@@ -544,8 +546,8 @@ impl Catalog {
 
     // ── Binding (subscribe/unsubscribe) ─────────────────────────────────
 
-    /// Create a binding: connect a subscription to a connection. Updates
-    /// match table with the connection_id and increments demand.
+    /// Create a binding: connect a subscription to a connection. Increments
+    /// demand.
     ///
     /// ROB-13: a subscription may have at most one active binding. If one
     /// already exists, it's retired cleanly (releasing its inflight and
@@ -617,9 +619,6 @@ impl Catalog {
             .entry((connection_id, consumer_id))
             .or_insert(0) += 1;
 
-        // Precompute connection_id in match entries.
-        self.bind_subscription_connection(stream_id, subscription_id, connection_id);
-
         // Increment demand.
         self.inc_demand(stream_id, events);
 
@@ -640,15 +639,9 @@ impl Catalog {
         let binding = self.bindings.remove(&binding_id)?;
 
         // Remove from secondary indices.
-        if let Some(v) = self.by_stream.get_mut(&binding.stream_id) {
-            v.retain(|b| *b != binding_id);
-        }
-        if let Some(v) = self.by_consumer.get_mut(&binding.consumer_id) {
-            v.retain(|b| *b != binding_id);
-        }
-        if let Some(v) = self.by_connection.get_mut(&binding.connection_id) {
-            v.retain(|b| *b != binding_id);
-        }
+        unlist(&mut self.by_stream, &binding.stream_id, binding_id);
+        unlist(&mut self.by_consumer, &binding.consumer_id, binding_id);
+        unlist(&mut self.by_connection, &binding.connection_id, binding_id);
         // Only clear the subscription index if it still points at this
         // binding — a replacement binding may have already overwritten it.
         if self.by_subscription.get(&binding.subscription_id) == Some(&binding_id) {
@@ -670,9 +663,6 @@ impl Catalog {
                 self.by_conn_consumer.remove(&conn_consumer);
             }
         }
-
-        // Unbind from match table.
-        self.unbind_subscription_connection(binding.stream_id, binding.subscription_id);
 
         // Decrement demand.
         self.dec_demand(binding.stream_id, events);
@@ -794,62 +784,25 @@ impl Catalog {
         self.match_tables.clone()
     }
 
-    /// Precompute connection_id in match entries for a subscription.
-    pub fn bind_subscription_connection(
-        &mut self,
-        stream_id: StreamId,
-        subscription_id: SubscriptionId,
-        connection_id: ConnectionId,
-    ) {
-        if let Some(mt) = self.match_table_mut(stream_id) {
-            mt.bind_subscription(subscription_id, connection_id);
-        }
-    }
-
-    /// Clear connection_id in match entries for a subscription.
-    pub fn unbind_subscription_connection(
-        &mut self,
-        stream_id: StreamId,
-        subscription_id: SubscriptionId,
-    ) {
-        if let Some(mt) = self.match_table_mut(stream_id) {
-            mt.unbind_subscription(subscription_id);
-        }
-    }
-
-    /// Set max inflight per subject by pattern on a stream.
+    /// Set how many messages of each subject that matches `pattern` a consumer
+    /// may have in flight.
     pub fn set_max_subject_inflight(
         &mut self,
-        stream_id: StreamId,
+        consumer_id: ConsumerId,
         pattern: &[u8],
         max_inflight: u32,
     ) -> EngineResult<()> {
-        if !self.stream_exists(stream_id) {
-            return Err(EngineError::stream_not_found());
-        }
-        self.ensure_match_table_slot(stream_id);
-        let mt = self.match_tables[stream_id.0 as usize].get_or_insert_with(MatchTable::new);
-        mt.add_max_subject_inflight(pattern, max_inflight);
+        let consumer = self
+            .consumers
+            .get_mut(consumer_id.0 as usize)
+            .and_then(|s| s.as_mut())
+            .ok_or_else(EngineError::consumer_not_found)?;
+        consumer.limited_subjects.push(pattern.into());
+        let stream_id = consumer.stream_id;
+        self.match_table_mut(stream_id)
+            .ok_or_else(EngineError::stream_not_found)?
+            .add_subject_limit(consumer_id, pattern, max_inflight);
         Ok(())
-    }
-
-    /// Get the max inflight for a concrete subject hash. O(1).
-    #[inline]
-    pub fn max_subject_inflight(&self, stream_id: StreamId, subject_hash: u32) -> Option<u32> {
-        self.match_tables
-            .get(stream_id.0 as usize)?
-            .as_ref()?
-            .max_subject_inflight(subject_hash)
-    }
-
-    /// Does any subject on this stream have an inflight limit?
-    #[inline(always)]
-    pub fn stream_has_subject_limits(&self, stream_id: StreamId) -> bool {
-        self.match_tables
-            .get(stream_id.0 as usize)
-            .and_then(|s| s.as_ref())
-            .map(|mt| mt.has_subject_limits())
-            .unwrap_or(false)
     }
 
     // ── Listing ─────────────────────────────────────────────────────────
@@ -908,20 +861,30 @@ impl Catalog {
     /// (and their NameRegistry mappings) leak past the stream's
     /// lifetime and a same-named recreate on a fresh stream silently
     /// aliases to a defunct id.
-    pub fn consumers_for_stream(&self, stream_id: StreamId) -> Vec<ConsumerId> {
-        self.consumers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, opt)| {
-                opt.as_ref().and_then(|info| {
-                    if info.stream_id == stream_id {
-                        Some(ConsumerId(i as u32))
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect()
+    pub fn consumers_for_stream(&self, stream_id: StreamId) -> &[ConsumerId] {
+        self.consumers_by_stream
+            .get(&stream_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
+/// Take `id` off the list of `key`, and the list out of `index` when it was
+/// the last. Who goes with all its ids takes them in the order they came: each
+/// is found at the front.
+fn unlist<K, V>(index: &mut HashMap<K, Vec<V>, foldhash::fast::FixedState>, key: &K, id: V)
+where
+    K: Eq + std::hash::Hash,
+    V: PartialEq,
+{
+    let Some(list) = index.get_mut(key) else {
+        return;
+    };
+    if let Some(at) = list.iter().position(|listed| *listed == id) {
+        list.remove(at);
+    }
+    if list.is_empty() {
+        index.remove(key);
     }
 }
 
@@ -1090,7 +1053,11 @@ mod tests {
         .unwrap();
 
         let mt = cat.match_table(StreamId(1)).unwrap();
-        assert_eq!(mt.pattern_count(), 2);
+        for (subject, readers) in [(&b"message.meta.a"[..], 1), (b"message.qr.b", 1), (b"else", 0)] {
+            let mut out = Vec::new();
+            mt.resolve_patterns(subject, &mut out);
+            assert_eq!(out.len(), readers);
+        }
     }
 
     #[test]
@@ -1124,9 +1091,7 @@ mod tests {
         .unwrap();
 
         let mt = cat.match_table(StreamId(1)).unwrap();
-        assert_eq!(mt.catch_all_count(), 1);
-        let result = mt.lookup(0xABCD);
-        assert_eq!(result.count(), 1);
+        assert_eq!(mt.lookup(b"any").catch_all.len(), 1);
     }
 
     #[test]
@@ -1216,16 +1181,49 @@ mod tests {
         assert_eq!(events.bindings_retired.len(), 1);
     }
 
+    /// Ids of consumers are reused: a limit that stayed would hold back whoever
+    /// comes next.
     #[test]
-    fn fnv1a_deterministic() {
-        assert_eq!(
-            wire_hash_32(b"orders.created"),
-            wire_hash_32(b"orders.created")
-        );
-        assert_ne!(
-            wire_hash_32(b"orders.created"),
-            wire_hash_32(b"orders.updated")
-        );
+    fn a_consumer_takes_its_limits_along() {
+        let mut cat = catalog_with_stream();
+        for id in [1, 2] {
+            cat.ensure_consumer(consumer_with_filter(id, b"")).unwrap();
+            cat.set_max_subject_inflight(ConsumerId(id), b"orders.*", id).unwrap();
+        }
+        assert!(cat.set_max_subject_inflight(ConsumerId(9), b"orders.*", 1).is_err());
+        let limits = |cat: &Catalog| {
+            cat.match_table(StreamId(1)).unwrap().resolve_subject_limits(b"orders.new")
+        };
+        assert_eq!(limits(&cat)[..], [(ConsumerId(1), 1), (ConsumerId(2), 2)]);
+        cat.remove_consumer_entity(ConsumerId(1)).unwrap();
+        assert_eq!(limits(&cat)[..], [(ConsumerId(2), 2)]);
+        cat.ensure_consumer(consumer_with_filter(1, b"")).unwrap();
+        assert_eq!(limits(&cat)[..], [(ConsumerId(2), 2)]);
+    }
+
+    /// Connections are never the same one again: what one leaves behind stays.
+    #[test]
+    fn a_connection_that_went_leaves_nothing_behind() {
+        let (mut cat, mut events) = (catalog_with_stream(), DeltaEvents::default());
+        cat.ensure_consumer(consumer_with_filter(1, b"")).unwrap();
+        for n in 1..=3 {
+            let config = SubscriptionConfig {
+                id: SubscriptionId(n),
+                external_id: 1,
+                stream_id: StreamId(1),
+                consumer_id: ConsumerId(1),
+                filters: vec![],
+            };
+            cat.ensure_subscription(config).unwrap();
+            let conn = ConnectionId(n.into());
+            let binding = cat.subscribe(conn, SubscriptionId(n), &mut events).unwrap();
+            cat.retire_binding(binding, &mut events);
+            cat.remove_subscription_entity(SubscriptionId(n)).unwrap();
+        }
+        assert!(cat.by_connection.is_empty() && cat.by_stream.is_empty());
+        assert!(cat.by_consumer.is_empty() && cat.subs_by_consumer.is_empty());
+        cat.remove_consumer_entity(ConsumerId(1)).unwrap();
+        assert!(cat.consumers_by_stream.is_empty());
     }
 
     /// Every path that drops a binding must also drop its `(conn, sub)`

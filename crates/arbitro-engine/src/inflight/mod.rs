@@ -128,16 +128,16 @@ impl InFlightCounters {
         }
     }
 
-    /// Increment consumer + queue in one call.
-    /// Hot path for `claim` — skips the per-scope match.
+    /// Add `n` to consumer + queue in one call.
+    /// Hot path of a delivery — skips the per-scope match.
     #[inline]
-    pub fn inc_pending(&mut self, consumer_id: u32, queue_id: u32) {
+    pub fn inc_pending_by(&mut self, consumer_id: u32, queue_id: u32, n: u32) {
         let ci = consumer_id as usize;
         Self::ensure_len(&mut self.consumer, ci);
-        self.consumer[ci] += 1;
+        self.consumer[ci] += n;
         let qi = queue_id as usize;
         Self::ensure_len(&mut self.queue, qi);
-        self.queue[qi] += 1;
+        self.queue[qi] += n;
     }
 }
 
@@ -189,8 +189,7 @@ mod tests {
     #[test]
     fn dec_pending_convenience() {
         let mut c = InFlightCounters::new();
-        c.inc_pending(20, 100);
-        c.inc_pending(20, 100);
+        c.inc_pending_by(20, 100, 2);
 
         assert_eq!(c.get(InFlightScope::Consumer, 20), 2);
         assert_eq!(c.get(InFlightScope::Queue, 100), 2);

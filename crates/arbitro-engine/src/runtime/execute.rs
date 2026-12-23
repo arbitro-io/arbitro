@@ -9,6 +9,7 @@
 //! - `Ordering::Relaxed` — metrics have no ordering deps.
 //! - `&mut EngineContext` respects the single-writer invariant.
 
+use std::collections::hash_map::Entry;
 use std::sync::atomic::Ordering;
 
 use crate::catalog::Pending;
@@ -81,22 +82,20 @@ fn delivered(ctx: &mut EngineContext, binding_id: BindingId, entries: &[Delivere
     if binding.fire_and_forget {
         return;
     }
-    let (consumer, queue) = (binding.consumer_id.raw(), binding.queue_id.raw());
+    let mut admitted = 0;
     for entry in entries {
         // ROB-12: a seq already in flight here is not in flight twice.
-        if binding.pending.contains_key(&entry.seq) {
-            continue;
-        }
-        binding.pending.insert(
-            entry.seq,
-            Pending {
+        if let Entry::Vacant(slot) = binding.pending.entry(entry.seq) {
+            slot.insert(Pending {
                 seq: entry.seq,
                 subject_hash: entry.subject_hash,
                 round: entry.round,
-            },
-        );
-        ctx.inflight.inc_pending(consumer, queue);
+            });
+            admitted += 1;
+        }
     }
+    let (consumer, queue) = (binding.consumer_id.raw(), binding.queue_id.raw());
+    ctx.inflight.inc_pending_by(consumer, queue, admitted);
 }
 
 /// Take `entries` out of flight. Returns how many were not in flight.

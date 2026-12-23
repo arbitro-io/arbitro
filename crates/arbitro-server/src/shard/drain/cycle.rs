@@ -154,13 +154,13 @@ impl Cycle {
             positions, counts, ..
         } = &mut self.dispatch;
         let takers = &self.takers;
-        let below = |b: u32, hash, limit| {
+        let below = |b: u32, hash| {
             let binding = scene.binding(b);
-            binding.is_some_and(|b| counts.can(b.consumer_id, hash, limit))
+            binding.is_some_and(|b| !counts.is_full(b.consumer_id, hash))
         };
         let may_go = |wait| match wait {
             Wait::Fresh => true,
-            Wait::Limited { hash, limit } => takers.iter().any(|&b| below(b, hash, limit)),
+            Wait::Limited { hash } => takers.iter().any(|&b| below(b, hash)),
             Wait::Nobody => false,
         };
         let owed = &mut positions.at_mut(slot).owed;

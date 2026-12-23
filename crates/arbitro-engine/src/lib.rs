@@ -150,7 +150,7 @@ impl ArbitroEngine {
 
         // Snapshot the consumer ids BEFORE we start removing entities —
         // the iteration runs on the catalog state at call time.
-        let consumer_ids = self.ctx.catalog.consumers_for_stream(id);
+        let consumer_ids = self.ctx.catalog.consumers_for_stream(id).to_vec();
 
         // Remove each consumer's entity + subscriptions + retire its
         // bindings. We do this via the same path that `delete_consumer`
@@ -159,7 +159,7 @@ impl ArbitroEngine {
         // explicit DeleteConsumer wire frame or a cascade.
         for cid in &consumer_ids {
             runtime::retire::retire_bindings_for_consumer(&mut self.ctx, *cid, &mut events);
-            let sub_ids = self.ctx.catalog.subscriptions_for_consumer(*cid);
+            let sub_ids = self.ctx.catalog.subscriptions_for_consumer(*cid).to_vec();
             for sid in sub_ids {
                 let _ = self.ctx.catalog.remove_subscription_entity(sid);
             }
@@ -201,7 +201,7 @@ impl ArbitroEngine {
         runtime::retire::retire_bindings_for_consumer(&mut self.ctx, id, &mut events);
 
         // Remove subscriptions for this consumer.
-        let sub_ids = self.ctx.catalog.subscriptions_for_consumer(id);
+        let sub_ids = self.ctx.catalog.subscriptions_for_consumer(id).to_vec();
         for sid in sub_ids {
             let _ = self.ctx.catalog.remove_subscription_entity(sid);
         }
@@ -223,7 +223,7 @@ impl ArbitroEngine {
     }
 
     /// Subscribe: bind a subscription to a connection. Creates a binding,
-    /// updates match table with connection_id, increments demand.
+    /// increments demand.
     pub fn subscribe(
         &mut self,
         connection_id: ConnectionId,
@@ -270,17 +270,17 @@ impl ArbitroEngine {
         self.ctx.catalog.resume_consumer(id)
     }
 
-    /// Set max inflight per subject by pattern on a stream. The engine only
+    /// Set max inflight per subject by pattern for a consumer. The engine only
     /// keeps the limit, in the match table; the drain of the server holds to it.
     pub fn set_max_subject_inflight(
         &mut self,
-        stream_id: StreamId,
+        consumer_id: ConsumerId,
         pattern: &[u8],
         max_inflight: u32,
     ) -> error::EngineResult<()> {
         self.ctx
             .catalog
-            .set_max_subject_inflight(stream_id, pattern, max_inflight)
+            .set_max_subject_inflight(consumer_id, pattern, max_inflight)
     }
 
     // ── Listing (cold path) ─────────────────────────────────────────────
@@ -525,7 +525,7 @@ mod engine_tests {
         assert_ne!(new.unwrap(), old);
         assert_eq!(engine.consumer_inflight(ConsumerId(1)), 0);
         assert_eq!(events.bindings_retired, [old]);
-        assert_eq!(engine.ctx().catalog.match_table(StreamId(1)).unwrap().lookup(0).iter().count(), 1);
+        assert_eq!(engine.ctx().catalog.match_table(StreamId(1)).unwrap().lookup(b"a").count(), 1);
     }
 
     /// Every reconnect is a new subscription: what a closed one leaves in the
@@ -534,7 +534,7 @@ mod engine_tests {
     fn a_closed_subscription_leaves_the_match_table() {
         let entries = |e: &ArbitroEngine| {
             let table = e.ctx().catalog.match_table(StreamId(1)).unwrap();
-            table.lookup(0).iter().count()
+            table.lookup(b"a").count()
         };
         let (mut engine, _) = one_in_flight();
         assert_eq!(entries(&engine), 1);

@@ -1,604 +1,160 @@
-//! Precomputed match table — subject → consumers resolved at subscription time.
+//! Who reads the subjects of a stream, worked out when somebody subscribes.
 //!
-//! Level 5 — depends on `types`.
+//! Level 5 — depends on `types` and `common`.
 //!
-//! At publish time, we need to know which consumers should receive a message
-//! for a given subject. Instead of evaluating filters at publish time (O(N)
-//! per subject × consumers), we precompute the mapping at subscription time.
+//! Adding or removing a subscription visits its own filters and nothing else:
+//! a connection may take thousands of them along when it goes.
 //!
-//! The match table maps subject_hash → Vec<MatchEntry>.
-//! Wildcard patterns (*, >) are expanded at insert time using
-//! pattern matching logic.
+//! Its size is that of the filters and limits put in, never of what is
+//! published. What a subject resolves to is remembered by the caller, if at all.
 
-use crate::common::{wire_hash_32, SubjectTrie};
+use std::collections::HashMap;
+
+use foldhash::fast::FixedState;
+use smallvec::SmallVec;
+
+use crate::common::SubjectTrie;
 use crate::types::*;
-use std::collections::{HashMap, HashSet};
 
-/// Sentinel value for `MatchEntry::binding_idx` meaning "unbound" — the
-/// subscription exists in the match table but no active binding has been
-/// stamped onto it yet (pull-model subscription, or the snapshot hasn't
-/// been rebuilt since bind). Drain must skip entries with this value.
+/// [`MatchEntry::binding_idx`] of a subscription without a binding. The drain
+/// must skip it.
 pub const BINDING_IDX_UNBOUND: u32 = u32::MAX;
 
-/// A matched consumer for a subject.
-///
-/// `connection_id` is precomputed at bind time (management path).
-/// Publish reads it directly — zero edge/graph lookups on hot path.
-/// ConnectionId(0) means no active binding (pull model).
-///
-/// `binding_idx` is a server-layer index into `DrainSnapshot.bindings`,
-/// stamped onto the match table during snapshot rebuild (NOT at engine
-/// bind time — engine catalog is server-agnostic). Drain uses this to
-/// fetch the binding with a direct Vec access instead of a HashMap
-/// lookup on `(consumer_id, connection_id)`. Sentinel
-/// `BINDING_IDX_UNBOUND` means no active binding — drain must skip.
-///
-/// **PartialEq / Eq explicitly EXCLUDE `binding_idx`** so that entries
-/// for the same (consumer, connection, queue, subscription) tuple dedup
-/// correctly even when `binding_idx` differs across snapshot rebuilds.
-/// Violating this invariant breaks `add_exact::contains(&entry)` and
-/// `resolve_patterns::contains(entry)` dedup.
-#[derive(Debug, Clone, Copy, Eq)]
+/// A subscription that reads a subject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchEntry {
     pub consumer_id: ConsumerId,
     pub queue_id: QueueId,
     pub subscription_id: SubscriptionId,
-    pub connection_id: ConnectionId,
-    /// Server-layer index into snapshot bindings. `BINDING_IDX_UNBOUND`
-    /// until the server stamps it in a snapshot.
+    /// Index of its binding in the snapshot of the server, which stamps it on
+    /// its own copy of the table. [`BINDING_IDX_UNBOUND`] in the engine.
     pub binding_idx: u32,
 }
 
-impl PartialEq for MatchEntry {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        // Intentionally excludes `binding_idx` — see struct docs. Two
-        // entries that differ only in binding_idx describe the same
-        // logical subscription and MUST dedup together.
-        self.consumer_id == other.consumer_id
-            && self.queue_id == other.queue_id
-            && self.subscription_id == other.subscription_id
-            && self.connection_id == other.connection_id
-    }
+/// Inline for a few: there is one for every subject the drain remembers.
+pub type SubjectLimits = SmallVec<[(ConsumerId, u32); 2]>;
+
+/// Ordered so that what counts for a consumer comes first: its limit for the
+/// very subject, else the lowest of its patterns.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Limit {
+    consumer_id: ConsumerId,
+    by_pattern: bool,
+    max_inflight: u32,
 }
 
-// Hash isn't used in hot paths but derive would include binding_idx.
-// If a future caller needs `MatchEntry: Hash` they MUST implement it
-// manually with the same exclusion rule.
-impl std::hash::Hash for MatchEntry {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.consumer_id.hash(state);
-        self.queue_id.hash(state);
-        self.subscription_id.hash(state);
-        self.connection_id.hash(state);
-    }
-}
-
-/// Precomputed subject → consumer mapping.
-///
-/// Built incrementally when subscriptions are added/removed.
-/// Lookup at publish time is O(1) hash + iterate matched consumers (typically 1-3).
-///
-/// **Memory bounds.** `exact` and `max_subject_inflights` are populated
-/// only by management-path calls (`add_exact`, literal-pattern
-/// `add_max_subject_inflight`), so their size is bounded by the number
-/// of literal subscriptions / limit patterns on this stream — never by
-/// publish traffic. What a subject resolves to by pattern goes through
-/// `resolve_patterns_readonly` into a bounded cache of the caller.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct MatchTable {
-    /// Exact subject_hash → matched consumers.
-    /// Populated at subscription time (literal filters). Never grows
-    /// with publish traffic — see struct docs.
-    exact: HashMap<u32, Vec<MatchEntry>, foldhash::fast::FixedState>,
-
-    /// SEC-5: literal subject bytes for each exact-hash bucket, keyed the
-    /// same as `exact`. A 32-bit hash collision between two different
-    /// literal subjects would otherwise silently deliver B's messages to
-    /// A's subscribers. `lookup_verified` uses this to confirm the actual
-    /// subject bytes match before trusting a hash hit.
-    exact_subjects: HashMap<u32, Box<[u8]>, foldhash::fast::FixedState>,
-
-    /// F32: parallel HashSet keyed by subject_hash that mirrors `exact`
-    /// for O(1) dedup on `add_exact` — the Vec is still the source of
-    /// truth for ordered iteration at lookup time.
-    exact_dedup:
-        HashMap<u32, HashSet<MatchEntry, foldhash::fast::FixedState>, foldhash::fast::FixedState>,
-
-    /// Wildcard subscriptions that match all subjects on a stream.
-    /// These are appended to every lookup result.
+    /// SEC-5: by the subject itself. Two of them can have one 32-bit hash.
+    exact: HashMap<Box<[u8]>, Vec<MatchEntry>, FixedState>,
+    /// Subscriptions without a filter.
     catch_all: Vec<MatchEntry>,
-
-    /// F32: HashSet shadowing `catch_all` for O(1) dedup.
-    catch_all_dedup: HashSet<MatchEntry, foldhash::fast::FixedState>,
-
-    /// Pattern subscriptions: (pattern_bytes, entry).
-    /// Kept for mutation tracking (add/remove). Trie is rebuilt on change.
-    patterns: Vec<(Vec<u8>, MatchEntry)>,
-
-    /// Arena trie for O(depth) pattern matching on cold resolve.
-    /// Rebuilt from `patterns` whenever patterns change.
-    pattern_trie: SubjectTrie,
-
-    /// Trie index → MatchEntry mapping.
-    pattern_entries: Vec<MatchEntry>,
-
-    /// Subject limit patterns: (pattern_bytes, max_inflight).
-    /// Resolved to concrete hashes at publish time (same as match patterns).
-    limit_patterns: Vec<(Vec<u8>, u32)>,
-
-    /// Arena trie for O(depth) limit pattern matching.
-    limit_trie: SubjectTrie,
-
-    /// Trie index → max_inflight mapping.
-    limit_values: Vec<u32>,
-
-    /// Literal-subject inflight limits, set via `add_max_subject_inflight`
-    /// when the pattern has no wildcards. Bounded by # literal limit
-    /// patterns; pattern-based limits resolve into caller-owned scratch.
-    max_subject_inflights: HashMap<u32, u32, foldhash::fast::FixedState>,
+    patterns: SubjectTrie<MatchEntry>,
+    limits: SubjectTrie<Limit>,
 }
 
 impl MatchTable {
     pub fn new() -> Self {
-        Self {
-            exact: HashMap::with_hasher(foldhash::fast::FixedState::default()),
-            exact_subjects: HashMap::with_hasher(foldhash::fast::FixedState::default()),
-            exact_dedup: HashMap::with_hasher(foldhash::fast::FixedState::default()),
-            catch_all: Vec::new(),
-            catch_all_dedup: HashSet::with_hasher(foldhash::fast::FixedState::default()),
-            patterns: Vec::new(),
-            pattern_trie: SubjectTrie::new(),
-            pattern_entries: Vec::new(),
-            limit_patterns: Vec::new(),
-            limit_trie: SubjectTrie::new(),
-            limit_values: Vec::new(),
-            max_subject_inflights: HashMap::with_hasher(foldhash::fast::FixedState::default()),
-        }
+        Self::default()
     }
 
-    /// Add a subscription with no filter (catch-all: receives everything).
-    /// F32: HashSet-backed O(1) dedup; Vec remains source of truth.
-    pub fn add_catch_all(&mut self, entry: MatchEntry) {
-        if self.catch_all_dedup.insert(entry) {
+    // ── Subscriptions ───────────────────────────────────────────────────
+
+    /// Add a subscription. No `filters`: it reads every subject.
+    pub fn add_subscription(&mut self, filters: &[Vec<u8>], entry: MatchEntry) {
+        if filters.is_empty() {
             self.catch_all.push(entry);
         }
-    }
-
-    /// Add a subscription for an exact subject hash.
-    /// F32: HashSet-backed O(1) dedup; Vec remains source of truth.
-    ///
-    /// `subject` is the literal subject the hash was computed from — kept
-    /// alongside the bucket so `lookup_verified` can detect a 32-bit hash
-    /// collision between two unrelated subjects (SEC-5).
-    pub fn add_exact(&mut self, subject_hash: u32, subject: &[u8], entry: MatchEntry) {
-        let set = self
-            .exact_dedup
-            .entry(subject_hash)
-            .or_insert_with(|| HashSet::with_hasher(foldhash::fast::FixedState::default()));
-        if set.insert(entry) {
-            self.exact.entry(subject_hash).or_default().push(entry);
-        }
-        self.exact_subjects
-            .entry(subject_hash)
-            .or_insert_with(|| Box::from(subject));
-    }
-
-    /// Add a subscription with a wildcard pattern.
-    /// The pattern will be evaluated against new subjects as they appear
-    /// via the caller-owned scratch cache in `resolve_patterns_readonly`.
-    ///
-    /// PERF-6: inserts incrementally into the existing trie rather than
-    /// rebuilding from scratch — O(depth) per insertion instead of O(N).
-    pub fn add_pattern(&mut self, pattern: Vec<u8>, entry: MatchEntry) {
-        let idx = self.pattern_entries.len() as u32;
-        self.pattern_entries.push(entry);
-        self.pattern_trie.insert(&pattern, idx);
-        self.patterns.push((pattern, entry));
-    }
-
-    /// Remove all entries for a subscription.
-    pub fn remove_subscription(&mut self, subscription_id: SubscriptionId) {
-        self.catch_all
-            .retain(|e| e.subscription_id != subscription_id);
-        self.catch_all_dedup
-            .retain(|e| e.subscription_id != subscription_id);
-
-        self.exact.retain(|_, entries| {
-            entries.retain(|e| e.subscription_id != subscription_id);
-            !entries.is_empty()
-        });
-        self.exact_dedup.retain(|_, set| {
-            set.retain(|e| e.subscription_id != subscription_id);
-            !set.is_empty()
-        });
-        // Keep exact_subjects in sync — drop the stored literal for any
-        // hash bucket that no longer has entries.
-        self.exact_subjects
-            .retain(|h, _| self.exact.contains_key(h));
-
-        let had_patterns = self
-            .patterns
-            .iter()
-            .any(|(_, e)| e.subscription_id == subscription_id);
-        self.patterns
-            .retain(|(_, e)| e.subscription_id != subscription_id);
-        if had_patterns {
-            self.rebuild_pattern_trie();
-        }
-    }
-
-    /// PERF-5: incrementally update dedup sets when a subscription's
-    /// connection_id changes (bind/unbind). Instead of rebuilding ALL
-    /// sets, we remove the old entry (pre-mutation hash) and insert the
-    /// new entry (post-mutation hash) only for the affected subscription.
-    ///
-    /// Called AFTER the Vec entries have already been mutated to the new
-    /// connection_id, so `*e` already carries the post-mutation value.
-    fn update_dedup_for_subscription(
-        &mut self,
-        subscription_id: SubscriptionId,
-        old_connection_id: ConnectionId,
-    ) {
-        // catch_all
-        for e in &self.catch_all {
-            if e.subscription_id == subscription_id {
-                // Remove old (with old connection_id)
-                let old = MatchEntry {
-                    connection_id: old_connection_id,
-                    ..*e
-                };
-                self.catch_all_dedup.remove(&old);
-                // Insert new (with current/new connection_id)
-                self.catch_all_dedup.insert(*e);
+        for filter in filters {
+            if is_pattern(filter) {
+                self.patterns.insert(filter, entry);
+                continue;
+            }
+            let readers = self.exact.entry(filter.as_slice().into()).or_default();
+            // It may name one filter twice.
+            if readers.last() != Some(&entry) {
+                readers.push(entry);
             }
         }
+    }
 
-        // exact
-        for (h, entries) in &self.exact {
-            let h = *h;
-            for e in entries {
-                if e.subscription_id == subscription_id {
-                    if let Some(set) = self.exact_dedup.get_mut(&h) {
-                        let old = MatchEntry {
-                            connection_id: old_connection_id,
-                            ..*e
-                        };
-                        set.remove(&old);
-                        set.insert(*e);
-                    }
+    /// Remove a subscription that was added with these `filters`.
+    pub fn remove_subscription(&mut self, filters: &[Vec<u8>], id: SubscriptionId) {
+        let others = |e: &MatchEntry| e.subscription_id != id;
+        if filters.is_empty() {
+            self.catch_all.retain(others);
+        }
+        for filter in filters {
+            if is_pattern(filter) {
+                self.patterns.retain(filter, others);
+            } else if let Some(readers) = self.exact.get_mut(filter.as_slice()) {
+                readers.retain(others);
+                if readers.is_empty() {
+                    self.exact.remove(filter.as_slice());
                 }
             }
         }
     }
 
-    /// Lookup matched consumers for a subject. O(1) for cached subjects.
-    ///
-    /// Returns exact matches + catch-all entries.
-    /// For new subjects with patterns, resolves and caches.
-    ///
-    /// Trusts the hash — callers that have the literal subject bytes
-    /// available should prefer `lookup_verified` (SEC-5) to guard against
-    /// a 32-bit hash collision misdelivering to the wrong subscribers.
-    #[inline]
-    pub fn lookup(&self, subject_hash: u32) -> MatchResult<'_> {
-        let exact = self
-            .exact
-            .get(&subject_hash)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[]);
+    /// Set the `binding_idx` of every entry. For the copy of the server.
+    pub fn stamp_bindings(&mut self, binding_idx: impl Fn(SubscriptionId) -> u32) {
+        let exact = self.exact.values_mut().flatten();
+        for e in exact.chain(&mut self.catch_all).chain(self.patterns.values_mut()) {
+            e.binding_idx = binding_idx(e.subscription_id);
+        }
+    }
 
+    /// Who reads `subject`, but for those who do by a pattern.
+    #[inline]
+    pub fn lookup(&self, subject: &[u8]) -> MatchResult<'_> {
         MatchResult {
-            exact,
+            exact: self.exact.get(subject).map_or(&[], Vec::as_slice),
             catch_all: &self.catch_all,
         }
     }
 
-    /// Lookup matched consumers for a subject, verifying the literal
-    /// subject bytes against the hash bucket (SEC-5).
-    ///
-    /// `exact` subscriptions are keyed by a 32-bit hash; two distinct
-    /// literal subjects can theoretically collide onto the same hash. If
-    /// the bucket's stored subject doesn't match `subject`, the exact
-    /// match is treated as a miss (the collision is "handled" by
-    /// continuing with catch-all matches instead of delivering to the
-    /// wrong subscribers) rather than trusted blindly.
     #[inline]
-    pub fn lookup_verified<'a>(&'a self, subject_hash: u32, subject: &[u8]) -> MatchResult<'a> {
-        let exact = match self.exact_subjects.get(&subject_hash) {
-            Some(stored) if &**stored == subject => self
-                .exact
-                .get(&subject_hash)
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]),
-            _ => &[],
-        };
-
-        MatchResult {
-            exact,
-            catch_all: &self.catch_all,
-        }
+    pub fn has_patterns(&self) -> bool {
+        !self.patterns.is_empty()
     }
 
-    /// Resolve patterns for a subject without mutating self.
-    /// Used by the drain thread which reads a snapshot; results are
-    /// collected into `out` — caller owns the cache.
-    ///
-    /// The match table itself never caches resolved subjects — that
-    /// would unbound-grow with publish traffic. Caller-owned scratch
-    /// (cleared per drain cycle) is the only cache.
-    ///
-    /// PERF-9: uses a HashSet for O(1) dedup when the number of
-    /// existing entries in `out` exceeds a threshold, avoiding O(N^2)
-    /// `Vec::contains` scans.
-    pub fn resolve_patterns_readonly(
-        &self,
-        _subject_hash: u32,
-        subject: &[u8],
-        out: &mut Vec<MatchEntry>,
-    ) {
-        /// Threshold above which we build a HashSet for dedup instead of
-        /// using linear `Vec::contains`. Below this, the linear scan is
-        /// typically faster due to cache locality and no hashing overhead.
-        const DEDUP_THRESHOLD: usize = 4;
-
-        let pattern_entries = &self.pattern_entries;
-
-        if out.len() >= DEDUP_THRESHOLD {
-            // Build a HashSet from existing entries for O(1) membership.
-            let mut seen: HashSet<MatchEntry, foldhash::fast::FixedState> =
-                HashSet::with_capacity_and_hasher(
-                    out.len() + 8,
-                    foldhash::fast::FixedState::default(),
-                );
-            for e in out.iter() {
-                seen.insert(*e);
-            }
-            self.pattern_trie.find_matches(subject, |idx| {
-                let entry = &pattern_entries[idx as usize];
-                if seen.insert(*entry) {
-                    out.push(*entry);
-                }
-            });
-        } else {
-            self.pattern_trie.find_matches(subject, |idx| {
-                let entry = &pattern_entries[idx as usize];
-                if !out.contains(entry) {
-                    out.push(*entry);
-                }
-            });
-        }
+    /// Put in `out` who reads `subject` by a pattern, each of them once.
+    pub fn resolve_patterns(&self, subject: &[u8], out: &mut Vec<MatchEntry>) {
+        self.patterns.find_matches(subject, |e| out.push(*e));
+        // Two patterns of one subscription may match.
+        out.sort_unstable_by_key(|e| e.subscription_id);
+        out.dedup_by_key(|e| e.subscription_id);
     }
 
-    // ── Subject limits ────────────────────────────────────────────────────
+    // ── Subject limits ──────────────────────────────────────────────────
 
-    /// Add a subject inflight limit by pattern. Management path.
-    ///
-    /// The pattern is resolved to concrete subject hashes at publish time
-    /// (same as match patterns). If the pattern is a literal (no wildcards),
-    /// it's resolved immediately.
-    pub fn add_max_subject_inflight(&mut self, pattern: &[u8], max_inflight: u32) {
-        if pattern.contains(&b'*') || pattern.contains(&b'>') {
-            self.limit_patterns.push((pattern.to_vec(), max_inflight));
-            self.rebuild_limit_trie();
-        } else {
-            // Literal — resolve immediately
-            let hash = wire_hash_32(pattern);
-            self.max_subject_inflights.insert(hash, max_inflight);
-        }
+    /// `consumer_id` may have so many messages of each subject in flight.
+    pub fn add_subject_limit(&mut self, consumer_id: ConsumerId, pattern: &[u8], max_inflight: u32) {
+        let by_pattern = is_pattern(pattern);
+        self.limits.insert(pattern, Limit { consumer_id, by_pattern, max_inflight });
     }
 
-    /// Remove a subject inflight limit pattern.
-    pub fn remove_max_subject_inflight(&mut self, pattern: &[u8]) {
-        if pattern.contains(&b'*') || pattern.contains(&b'>') {
-            self.limit_patterns.retain(|(p, _)| p != pattern);
-            self.rebuild_limit_trie();
-        } else {
-            let hash = wire_hash_32(pattern);
-            self.max_subject_inflights.remove(&hash);
-        }
+    pub fn remove_subject_limit(&mut self, consumer_id: ConsumerId, pattern: &[u8]) {
+        self.limits.retain(pattern, |l| l.consumer_id != consumer_id);
     }
 
-    /// Lookup the max inflight for a subject. O(1).
-    /// Returns None if no limit is set (unlimited).
     #[inline]
-    pub fn max_subject_inflight(&self, subject_hash: u32) -> Option<u32> {
-        self.max_subject_inflights.get(&subject_hash).copied()
-    }
-
-    /// Resolve wildcard subject limits without mutating self.
-    /// Used by drain thread on a snapshot. Returns the min limit found,
-    /// or None if no wildcard patterns match.
-    pub fn resolve_subject_limit_readonly(&self, subject_hash: u32, subject: &[u8]) -> Option<u32> {
-        // Already resolved (literal or previous resolve_patterns call)?
-        if let Some(&limit) = self.max_subject_inflights.get(&subject_hash) {
-            return Some(limit);
-        }
-        // Walk limit trie for wildcard patterns.
-        if self.limit_patterns.is_empty() {
-            return None;
-        }
-        let limit_values = &self.limit_values;
-        let mut min_limit: Option<u32> = None;
-        self.limit_trie.find_matches(subject, |idx| {
-            let max_inflight = limit_values[idx as usize];
-            let entry = min_limit.get_or_insert(u32::MAX);
-            *entry = (*entry).min(max_inflight);
-        });
-        min_limit
-    }
-
-    /// Fast-path: does ANY subject on this stream have an inflight limit?
-    /// The claim hot loop checks this once per batch and skips
-    /// `max_subject_inflight` HashMap lookups entirely when false.
-    #[inline(always)]
     pub fn has_subject_limits(&self) -> bool {
-        !self.max_subject_inflights.is_empty() || !self.limit_patterns.is_empty()
+        !self.limits.is_empty()
     }
 
-    // ── Binding precomputation (management path) ──────────────────────────
-
-    /// Set the connection_id on all match entries for a subscription.
-    /// Called at bind time. O(S + C + P) where S = subjects, C = catch_all, P = patterns.
-    ///
-    /// PERF-5: incrementally updates dedup sets instead of rebuilding all.
-    pub fn bind_subscription(
-        &mut self,
-        subscription_id: SubscriptionId,
-        connection_id: ConnectionId,
-    ) {
-        // Capture the old connection_id before mutation (needed for dedup
-        // set update — connection_id participates in Hash/Eq).
-        let old_connection_id = self
-            .catch_all
-            .iter()
-            .chain(self.exact.values().flat_map(|v| v.iter()))
-            .find(|e| e.subscription_id == subscription_id)
-            .map(|e| e.connection_id);
-
-        for entries in self.exact.values_mut() {
-            for e in entries.iter_mut() {
-                if e.subscription_id == subscription_id {
-                    e.connection_id = connection_id;
-                }
-            }
-        }
-        for e in &mut self.catch_all {
-            if e.subscription_id == subscription_id {
-                e.connection_id = connection_id;
-            }
-        }
-        for (_, e) in &mut self.patterns {
-            if e.subscription_id == subscription_id {
-                e.connection_id = connection_id;
-            }
-        }
-        // pattern_entries must stay in sync with patterns (used by resolve_patterns)
-        for e in &mut self.pattern_entries {
-            if e.subscription_id == subscription_id {
-                e.connection_id = connection_id;
-            }
-        }
-        // PERF-5: incrementally update dedup sets — only touch entries for
-        // this subscription instead of rebuilding every set.
-        if let Some(old_cid) = old_connection_id {
-            if old_cid != connection_id {
-                self.update_dedup_for_subscription(subscription_id, old_cid);
-            }
-        }
-    }
-
-    /// Clear the connection_id on all match entries for a subscription.
-    /// Called at unbind time.
-    pub fn unbind_subscription(&mut self, subscription_id: SubscriptionId) {
-        self.bind_subscription(subscription_id, ConnectionId(0));
-    }
-
-    /// Stamp `binding_idx` onto every match entry belonging to
-    /// `(consumer_id, connection_id, subscription_id)`.
-    ///
-    /// Semantics: a binding is one SUBSCRIPTION. A consumer may hold several
-    /// on one connection, each with its own filters, its own place in the
-    /// store and its own pendings — so they must NOT share a binding slot.
-    /// Keying on `(consumer, connection)` alone would let the last stamp win
-    /// and charge every subscription's deliveries to one arbitrary binding.
-    ///
-    /// Called by the server while it builds a snapshot, on the **cloned**
-    /// match table (not the engine's canonical copy) so the drain can fetch the binding with a direct `bindings[idx]` Vec
-    /// access instead of a HashMap lookup per match. O(S + C + P) per binding.
-    pub fn set_binding_idx_for(
-        &mut self,
-        consumer_id: ConsumerId,
-        connection_id: ConnectionId,
-        subscription_id: SubscriptionId,
-        binding_idx: u32,
-    ) {
-        let matches = |e: &MatchEntry| {
-            e.consumer_id == consumer_id
-                && e.connection_id == connection_id
-                && e.subscription_id == subscription_id
-        };
-        for entries in self.exact.values_mut() {
-            for e in entries.iter_mut() {
-                if matches(e) {
-                    e.binding_idx = binding_idx;
-                }
-            }
-        }
-        for e in &mut self.catch_all {
-            if matches(e) {
-                e.binding_idx = binding_idx;
-            }
-        }
-        for (_, e) in &mut self.patterns {
-            if matches(e) {
-                e.binding_idx = binding_idx;
-            }
-        }
-        for e in &mut self.pattern_entries {
-            if matches(e) {
-                e.binding_idx = binding_idx;
-            }
-        }
-    }
-
-    /// Number of exact subject mappings.
-    pub fn exact_count(&self) -> usize {
-        self.exact.len()
-    }
-
-    /// Number of catch-all subscriptions.
-    pub fn catch_all_count(&self) -> usize {
-        self.catch_all.len()
-    }
-
-    /// Number of pattern subscriptions.
-    pub fn pattern_count(&self) -> usize {
-        self.patterns.len()
-    }
-
-    // ── Trie rebuild (management path) ─────────────────────────────────────
-
-    /// Rebuild the pattern trie from the patterns vec.
-    fn rebuild_pattern_trie(&mut self) {
-        self.pattern_trie.clear();
-        self.pattern_entries.clear();
-        for (i, (pattern, entry)) in self.patterns.iter().enumerate() {
-            self.pattern_entries.push(*entry);
-            self.pattern_trie.insert(pattern, i as u32);
-        }
-    }
-
-    /// Rebuild the limit trie from the limit_patterns vec.
-    fn rebuild_limit_trie(&mut self) {
-        self.limit_trie.clear();
-        self.limit_values.clear();
-        for (i, (pattern, max_inflight)) in self.limit_patterns.iter().enumerate() {
-            self.limit_values.push(*max_inflight);
-            self.limit_trie.insert(pattern, i as u32);
-        }
-    }
-
-    /// Clear everything.
-    pub fn clear(&mut self) {
-        self.exact.clear();
-        self.exact_dedup.clear();
-        self.catch_all.clear();
-        self.catch_all_dedup.clear();
-        self.patterns.clear();
-        self.pattern_trie.clear();
-        self.pattern_entries.clear();
-        self.limit_patterns.clear();
-        self.limit_trie.clear();
-        self.limit_values.clear();
-        self.max_subject_inflights.clear();
+    /// The consumers with a limit for `subject`, in order, and which.
+    pub fn resolve_subject_limits(&self, subject: &[u8]) -> SubjectLimits {
+        let mut found = SmallVec::<[Limit; 4]>::new();
+        self.limits.find_matches(subject, |l| found.push(*l));
+        found.sort_unstable();
+        found.dedup_by_key(|l| l.consumer_id);
+        found.iter().map(|l| (l.consumer_id, l.max_inflight)).collect()
     }
 }
 
-impl Default for MatchTable {
-    fn default() -> Self {
-        Self::new()
-    }
+fn is_pattern(filter: &[u8]) -> bool {
+    filter.contains(&b'*') || filter.contains(&b'>')
 }
 
 /// Result of a match table lookup. Combines exact + catch-all.
@@ -630,218 +186,119 @@ impl MatchResult<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::subject_matches;
+    use crate::common::{subject_matches, wire_hash_32};
 
-    fn entry(consumer: u32, queue: u32, sub: u32) -> MatchEntry {
+    /// A table with these subscriptions: `(id, filters)`.
+    fn table(subscriptions: &[(u32, &[&str])]) -> MatchTable {
+        let mut mt = MatchTable::new();
+        for &(id, filters) in subscriptions {
+            mt.add_subscription(&owned(filters), entry(id));
+        }
+        mt
+    }
+
+    fn owned(filters: &[&str]) -> Vec<Vec<u8>> {
+        filters.iter().map(|f| f.as_bytes().to_vec()).collect()
+    }
+
+    fn entry(id: u32) -> MatchEntry {
         MatchEntry {
-            consumer_id: ConsumerId(consumer),
-            queue_id: QueueId(queue),
-            subscription_id: SubscriptionId(sub),
-            connection_id: ConnectionId(0),
+            consumer_id: ConsumerId(id),
+            queue_id: QueueId(0),
+            subscription_id: SubscriptionId(id),
             binding_idx: BINDING_IDX_UNBOUND,
         }
     }
 
-    #[test]
-    fn partial_eq_excludes_binding_idx() {
-        // CRITICAL INVARIANT: two entries differing only in binding_idx
-        // must compare equal, otherwise `add_exact`'s dedup breaks and
-        // rebuilds that re-stamp binding_idx would duplicate entries.
-        let a = MatchEntry {
-            consumer_id: ConsumerId(1),
-            queue_id: QueueId(10),
-            subscription_id: SubscriptionId(100),
-            connection_id: ConnectionId(42),
-            binding_idx: BINDING_IDX_UNBOUND,
-        };
-        let b = MatchEntry {
-            binding_idx: 7,
-            ..a
-        };
-        let c = MatchEntry {
-            binding_idx: 99,
-            ..a
-        };
-        assert_eq!(a, b, "binding_idx must NOT participate in PartialEq");
-        assert_eq!(b, c, "binding_idx must NOT participate in PartialEq");
-
-        // Other fields DO participate
-        let d = MatchEntry {
-            consumer_id: ConsumerId(2),
-            ..a
-        };
-        assert_ne!(a, d);
+    fn ids(found: &[MatchEntry]) -> Vec<u32> {
+        found.iter().map(|e| e.subscription_id.0).collect()
     }
 
-    #[test]
-    fn add_exact_dedup_survives_binding_idx_restamping() {
-        // Simulates the snapshot rebuild: same subscription inserted
-        // twice with different binding_idx stamps must not duplicate.
-        let mut mt = MatchTable::new();
-        let e0 = MatchEntry {
-            binding_idx: BINDING_IDX_UNBOUND,
-            ..entry(1, 10, 100)
-        };
-        mt.add_exact(0xBEEF, b"beef", e0);
-        let e1 = MatchEntry {
-            binding_idx: 42,
-            ..entry(1, 10, 100)
-        };
-        mt.add_exact(0xBEEF, b"beef", e1);
-
-        let r = mt.lookup(0xBEEF);
-        assert_eq!(
-            r.count(),
-            1,
-            "re-insert with different binding_idx must dedup"
-        );
-    }
-
-    #[test]
-    fn set_binding_idx_for_stamps_all_locations() {
-        let mut mt = MatchTable::new();
-        let e_exact = MatchEntry {
-            connection_id: ConnectionId(5),
-            ..entry(1, 10, 100)
-        };
-        let e_catch = MatchEntry {
-            connection_id: ConnectionId(5),
-            ..entry(1, 10, 100)
-        };
-        mt.add_exact(0xBEEF, b"beef", e_exact);
-        mt.add_catch_all(e_catch);
-
-        mt.set_binding_idx_for(ConsumerId(1), ConnectionId(5), SubscriptionId(100), 777);
-
-        let r = mt.lookup(0xBEEF);
-        assert!(r.exact.iter().all(|e| e.binding_idx == 777));
-        assert!(r.catch_all.iter().all(|e| e.binding_idx == 777));
-    }
-
-    #[test]
-    fn set_binding_idx_only_stamps_matching_pair() {
-        let mut mt = MatchTable::new();
-        // Two different (consumer, connection) pairs on the same subject.
-        let e1 = MatchEntry {
-            connection_id: ConnectionId(5),
-            ..entry(1, 10, 100)
-        };
-        let e2 = MatchEntry {
-            connection_id: ConnectionId(6),
-            ..entry(2, 20, 200)
-        };
-        mt.add_exact(0xBEEF, b"beef", e1);
-        mt.add_exact(0xBEEF, b"beef", e2);
-
-        // Stamp only (consumer 1, conn 5, sub 100)
-        mt.set_binding_idx_for(ConsumerId(1), ConnectionId(5), SubscriptionId(100), 777);
-
-        let r = mt.lookup(0xBEEF);
-        let mut seen_777 = 0;
-        let mut seen_unbound = 0;
-        for e in r.exact {
-            if e.binding_idx == 777 {
-                seen_777 += 1;
-            } else if e.binding_idx == BINDING_IDX_UNBOUND {
-                seen_unbound += 1;
-            }
-        }
-        assert_eq!(seen_777, 1, "only (consumer 1, conn 5) gets stamped");
-        assert_eq!(seen_unbound, 1, "other pair stays unbound");
-    }
-
-    #[test]
-    fn each_subscription_of_a_pair_keeps_its_own_binding() {
-        // One consumer on one connection, two subscriptions with different
-        // patterns. Each is its OWN binding — sharing a slot would charge
-        // both to one deliver_floor and one max_inflight.
-        let mut mt = MatchTable::new();
-        let mut e_sub_a = entry(1, 10, 100);
-        let mut e_sub_b = entry(1, 10, 101);
-        e_sub_a.connection_id = ConnectionId(5);
-        e_sub_b.connection_id = ConnectionId(5);
-        mt.add_exact(0xBEEF, b"beef", e_sub_a);
-        mt.add_exact(0xDEAD, b"dead", e_sub_b);
-
-        mt.set_binding_idx_for(ConsumerId(1), ConnectionId(5), SubscriptionId(100), 42);
-        mt.set_binding_idx_for(ConsumerId(1), ConnectionId(5), SubscriptionId(101), 43);
-
-        assert!(mt.lookup(0xBEEF).exact.iter().all(|e| e.binding_idx == 42));
-        assert!(mt.lookup(0xDEAD).exact.iter().all(|e| e.binding_idx == 43));
-    }
-
-    #[test]
-    fn exact_match() {
-        let mut mt = MatchTable::new();
-        mt.add_exact(0xBEEF, b"beef", entry(1, 10, 100));
-        mt.add_exact(0xDEAD, b"dead", entry(2, 20, 200));
-
-        let r = mt.lookup(0xBEEF);
-        assert_eq!(r.count(), 1);
-        assert_eq!(r.exact[0].consumer_id, ConsumerId(1));
-
-        let r = mt.lookup(0x0000);
-        assert!(r.is_empty());
-    }
-
-    #[test]
-    fn catch_all() {
-        let mut mt = MatchTable::new();
-        mt.add_catch_all(entry(1, 10, 100));
-        mt.add_exact(0xBEEF, b"beef", entry(2, 20, 200));
-
-        let r = mt.lookup(0xBEEF);
-        assert_eq!(r.count(), 2); // exact + catch-all
-
-        let r = mt.lookup(0xDEAD);
-        assert_eq!(r.count(), 1); // catch-all only
-    }
-
-    #[test]
-    fn pattern_resolution_readonly() {
-        let mut mt = MatchTable::new();
-        mt.add_pattern(b"orders.*".to_vec(), entry(1, 10, 100));
-
-        // Exact lookup finds nothing — patterns never auto-populate `exact`.
-        let r = mt.lookup(0xBEEF);
-        assert!(r.exact.is_empty());
-
-        // Resolve into caller-owned buffer (drain's scratch path).
+    fn by_pattern(mt: &MatchTable, subject: &[u8]) -> Vec<u32> {
         let mut out = Vec::new();
-        mt.resolve_patterns_readonly(0xBEEF, b"orders.created", &mut out);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].consumer_id, ConsumerId(1));
-
-        // Non-matching subject.
-        out.clear();
-        mt.resolve_patterns_readonly(0xDEAD, b"users.created", &mut out);
-        assert!(out.is_empty());
+        mt.resolve_patterns(subject, &mut out);
+        ids(&out)
     }
 
     #[test]
-    fn remove_subscription() {
-        let mut mt = MatchTable::new();
-        let sub_id = SubscriptionId(100);
-        mt.add_exact(0xBEEF, b"beef", entry(1, 10, 100));
-        mt.add_exact(0xBEEF, b"beef", entry(2, 20, 200));
-        mt.add_catch_all(entry(3, 30, 100));
+    fn a_literal_and_no_filter_at_all() {
+        let mt = table(&[(1, &["beef"]), (2, &["dead"]), (3, &[])]);
+        let found = mt.lookup(b"beef");
+        assert_eq!((ids(found.exact), ids(found.catch_all)), (vec![1], vec![3]));
+        let found = mt.lookup(b"else");
+        assert_eq!((ids(found.exact), ids(found.catch_all)), (vec![], vec![3]));
+    }
 
-        mt.remove_subscription(sub_id);
-
-        let r = mt.lookup(0xBEEF);
-        assert_eq!(r.exact.len(), 1);
-        assert_eq!(r.exact[0].subscription_id, SubscriptionId(200));
-        assert!(r.catch_all.is_empty());
+    /// The first who subscribed used to be the only one who got anything.
+    #[test]
+    fn two_subjects_with_one_hash_keep_their_readers() {
+        let (a, b) = ("user.84610", "user.199137");
+        assert_eq!(wire_hash_32(a.as_bytes()), wire_hash_32(b.as_bytes()));
+        let mut mt = table(&[(1, &[a]), (2, &[b])]);
+        assert_eq!(ids(mt.lookup(a.as_bytes()).exact), [1]);
+        assert_eq!(ids(mt.lookup(b.as_bytes()).exact), [2]);
+        mt.remove_subscription(&owned(&[a]), SubscriptionId(1));
+        assert_eq!(ids(mt.lookup(b.as_bytes()).exact), [2]);
     }
 
     #[test]
-    fn no_duplicate_entries() {
-        let mut mt = MatchTable::new();
-        let e = entry(1, 10, 100);
-        mt.add_exact(0xBEEF, b"beef", e);
-        mt.add_exact(0xBEEF, b"beef", e); // duplicate
+    fn who_matches_by_two_patterns_is_there_once() {
+        let mt = table(&[(2, &["orders.*", "orders.>"]), (1, &[">"])]);
+        assert_eq!(by_pattern(&mt, b"orders.new"), [1, 2]);
+        assert_eq!(by_pattern(&mt, b"users.new"), [1]);
+        assert!(mt.lookup(b"orders.new").is_empty());
+    }
 
-        assert_eq!(mt.lookup(0xBEEF).exact.len(), 1);
+    #[test]
+    fn one_filter_named_twice_counts_once() {
+        let mt = table(&[(1, &["beef", "beef"])]);
+        assert_eq!(ids(mt.lookup(b"beef").exact), [1]);
+    }
+
+    #[test]
+    fn a_subscription_is_removed_from_everywhere_and_the_others_stay() {
+        let mixed: &[&str] = &["beef", "beef", "a.*", "a.>"];
+        let mut mt = table(&[(1, mixed), (2, mixed), (3, &[])]);
+        mt.remove_subscription(&owned(mixed), SubscriptionId(1));
+        mt.remove_subscription(&[], SubscriptionId(3));
+        assert_eq!(ids(mt.lookup(b"beef").exact), [2]);
+        assert!(mt.lookup(b"beef").catch_all.is_empty());
+        assert_eq!(by_pattern(&mt, b"a.b"), [2]);
+        mt.remove_subscription(&owned(mixed), SubscriptionId(2));
+        assert!(mt.exact.is_empty() && !mt.has_patterns());
+    }
+
+    /// Two subscriptions of one consumer on one connection are two bindings.
+    #[test]
+    fn every_entry_gets_the_index_of_its_own_binding() {
+        let mut mt = table(&[(1, &["beef", "a.*"]), (2, &["beef"]), (3, &[])]);
+        mt.stamp_bindings(|id| if id.0 == 2 { BINDING_IDX_UNBOUND } else { id.0 * 10 });
+        let places = |found: &[MatchEntry]| found.iter().map(|e| e.binding_idx).collect::<Vec<_>>();
+        assert_eq!(places(mt.lookup(b"beef").exact), [10, BINDING_IDX_UNBOUND]);
+        assert_eq!(places(mt.lookup(b"beef").catch_all), [30]);
+        let mut out = Vec::new();
+        mt.resolve_patterns(b"a.b", &mut out);
+        assert_eq!(places(&out), [10]);
+    }
+
+    #[test]
+    fn a_limit_is_of_its_consumer_alone_and_goes_with_it() {
+        let mut mt = MatchTable::new();
+        let (one, two) = (ConsumerId(1), ConsumerId(2));
+        mt.add_subject_limit(two, b"a.>", 5);
+        mt.add_subject_limit(one, b"a.>", 9);
+        mt.add_subject_limit(one, b"a.*", 3);
+        mt.add_subject_limit(one, b"a.hot", 7);
+        assert_eq!(mt.resolve_subject_limits(b"a.b")[..], [(one, 3), (two, 5)]);
+        // The one for the very subject goes before those of the patterns.
+        assert_eq!(mt.resolve_subject_limits(b"a.hot")[..], [(one, 7), (two, 5)]);
+        assert!(mt.resolve_subject_limits(b"b").is_empty());
+        for pattern in [&b"a.>"[..], b"a.*", b"a.hot"] {
+            mt.remove_subject_limit(one, pattern);
+        }
+        assert_eq!(mt.resolve_subject_limits(b"a.hot")[..], [(two, 5)]);
+        mt.remove_subject_limit(two, b"a.>");
+        assert!(!mt.has_subject_limits());
     }
 
     // ── subject_matches tests ────────────────────────────────────────────

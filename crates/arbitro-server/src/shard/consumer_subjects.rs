@@ -21,8 +21,15 @@ use std::collections::HashMap;
 ///    every inc/dec/clear for O(1) reads).
 #[derive(Default)]
 pub struct ConsumerSubjects {
-    inflight: HashMap<u32, u32, RandomState>,
+    inflight: HashMap<u32, InFlight, RandomState>,
     total: u32,
+}
+
+/// Of one subject.
+struct InFlight {
+    count: u32,
+    /// How many this consumer may have. `u32::MAX` = as many as it wants.
+    max: u32,
 }
 
 impl ConsumerSubjects {
@@ -37,10 +44,16 @@ impl ConsumerSubjects {
         self.get(hash) < max
     }
 
+    /// Has it as many of this subject as it may?
+    #[inline]
+    pub fn is_full(&self, hash: u32) -> bool {
+        self.inflight.get(&hash).is_some_and(|s| s.count >= s.max)
+    }
+
     /// Current inflight count for `hash`. 0 if not tracked.
     #[inline]
     pub fn get(&self, hash: u32) -> u32 {
-        self.inflight.get(&hash).copied().unwrap_or(0)
+        self.inflight.get(&hash).map_or(0, |s| s.count)
     }
 
     /// Total inflight across all subjects for this consumer.
@@ -55,28 +68,29 @@ impl ConsumerSubjects {
         self.inflight.len()
     }
 
-    /// Increment subject count by 1. Returns the new count.
+    /// Increment the count of a subject it may have `max` of. Returns the new
+    /// count.
     #[inline]
-    pub fn inc(&mut self, hash: u32) -> u32 {
-        let entry = self.inflight.entry(hash).or_insert(0);
-        *entry += 1;
+    pub fn inc(&mut self, hash: u32, max: u32) -> u32 {
+        let entry = self.inflight.entry(hash).or_insert(InFlight { count: 0, max });
+        entry.count += 1;
         self.total += 1;
-        *entry
+        entry.count
     }
 
     /// Decrement subject count by 1. Removes the entry on 0. Returns the
     /// new count (0 if the entry was missing).
     #[inline]
     pub fn dec(&mut self, hash: u32) -> u32 {
-        let Some(c) = self.inflight.get_mut(&hash) else {
+        let Some(entry) = self.inflight.get_mut(&hash) else {
             return 0;
         };
-        if *c == 0 {
+        if entry.count == 0 {
             return 0;
         }
-        *c -= 1;
+        entry.count -= 1;
         self.total -= 1;
-        let new = *c;
+        let new = entry.count;
         if new == 0 {
             self.inflight.remove(&hash);
         }
@@ -107,14 +121,20 @@ impl SubjectCounts {
     }
 
     #[inline]
-    pub(in crate::shard) fn inc(&mut self, consumer: ConsumerId, hash: u32) {
+    pub(in crate::shard) fn is_full(&self, consumer: ConsumerId, hash: u32) -> bool {
+        let subjects = self.by_consumer.get(consumer.raw() as usize);
+        subjects.is_some_and(|s| s.as_ref().is_some_and(|s| s.is_full(hash)))
+    }
+
+    #[inline]
+    pub(in crate::shard) fn inc(&mut self, consumer: ConsumerId, hash: u32, max: u32) {
         let i = consumer.raw() as usize;
         if i >= self.by_consumer.len() {
             self.by_consumer.resize_with(i + 1, || None);
         }
         self.by_consumer[i]
             .get_or_insert_with(ConsumerSubjects::new)
-            .inc(hash);
+            .inc(hash, max);
     }
 
     #[inline]
@@ -147,9 +167,9 @@ mod tests {
     #[test]
     fn inc_increments_and_totals() {
         let mut s = ConsumerSubjects::new();
-        assert_eq!(s.inc(0xBEEF), 1);
-        assert_eq!(s.inc(0xBEEF), 2);
-        assert_eq!(s.inc(0xDEAD), 1);
+        assert_eq!(s.inc(0xBEEF, u32::MAX), 1);
+        assert_eq!(s.inc(0xBEEF, u32::MAX), 2);
+        assert_eq!(s.inc(0xDEAD, u32::MAX), 1);
         assert_eq!(s.get(0xBEEF), 2);
         assert_eq!(s.get(0xDEAD), 1);
         assert_eq!(s.total(), 3);
@@ -159,8 +179,8 @@ mod tests {
     #[test]
     fn dec_decrements_and_removes_on_zero() {
         let mut s = ConsumerSubjects::new();
-        s.inc(0xBEEF);
-        s.inc(0xBEEF);
+        s.inc(0xBEEF, u32::MAX);
+        s.inc(0xBEEF, u32::MAX);
         assert_eq!(s.dec(0xBEEF), 1);
         assert_eq!(s.total(), 1);
         assert_eq!(s.distinct_subjects(), 1);
@@ -180,16 +200,18 @@ mod tests {
     fn can_respects_max() {
         let mut s = ConsumerSubjects::new();
         assert!(s.can(0xBEEF, 1));
-        s.inc(0xBEEF);
+        s.inc(0xBEEF, 2);
         assert!(!s.can(0xBEEF, 1));
-        assert!(s.can(0xBEEF, 2));
+        assert!(s.can(0xBEEF, 2) && !s.is_full(0xBEEF));
+        s.inc(0xBEEF, 2);
+        assert!(s.is_full(0xBEEF) && !s.is_full(0xDEAD));
     }
 
     #[test]
     fn clear_resets_state() {
         let mut s = ConsumerSubjects::new();
-        s.inc(0x1);
-        s.inc(0x2);
+        s.inc(0x1, u32::MAX);
+        s.inc(0x2, u32::MAX);
         s.clear();
         assert_eq!(s.total(), 0);
         assert_eq!(s.distinct_subjects(), 0);
@@ -199,10 +221,11 @@ mod tests {
     fn a_recycled_consumer_id_starts_from_zero() {
         let mut counts = SubjectCounts::default();
         let id = ConsumerId(3);
-        counts.inc(id, 7);
+        counts.inc(id, 7, 1);
         assert!(!counts.can(id, 7, 1) && counts.can(ConsumerId(9), 7, 1));
+        assert!(counts.is_full(id, 7) && !counts.is_full(ConsumerId(9), 7));
         counts.forget(id);
-        assert!(counts.can(id, 7, 1));
+        assert!(counts.can(id, 7, 1) && !counts.is_full(id, 7));
         counts.dec(id, 7);
     }
 }

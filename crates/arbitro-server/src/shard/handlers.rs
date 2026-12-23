@@ -78,17 +78,17 @@ impl CommandWorker {
     // ── Consumers ───────────────────────────────────────────────────────
 
     pub(super) fn handle_create_consumer(&mut self, cmd: CreateConsumerCmd) {
-        let stream_id = cmd.config.stream_id;
+        let id = cmd.config.id;
         // Read before the consumer exists: a message published meanwhile is
         // then one too many for a `New` consumer, never one it does not get.
         let journal_tail = self.store.lock().info().last_seq;
         let code = match self.engine.create_consumer(cmd.config) {
             Ok(true) => {
                 for (pattern, limit) in &cmd.max_subject_inflights {
-                    let set = self.engine.set_max_subject_inflight(stream_id, pattern, *limit);
+                    let set = self.engine.set_max_subject_inflight(id, pattern, *limit);
                     if let Err(e) = set {
-                        let stream_id = stream_id.0;
-                        tracing::error!(stream_id, limit, error = %e, "a subject limit is not kept");
+                        let consumer_id = id.0;
+                        tracing::error!(consumer_id, limit, error = %e, "a subject limit is not kept");
                     }
                 }
                 1

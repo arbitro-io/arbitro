@@ -3,7 +3,7 @@
 use arbitro_engine_v2::catalog::match_table::MatchEntry;
 use arbitro_engine_v2::command::DeliveredEntry;
 use arbitro_engine_v2::common::wire_hash_32;
-use arbitro_engine_v2::types::{QueueId, StreamId};
+use arbitro_engine_v2::types::{ConsumerId, QueueId, StreamId};
 use arbitro_store::Entry;
 
 use super::notices::Notices;
@@ -11,7 +11,7 @@ use super::owed::Wait;
 use super::payload;
 use super::position::{Positions, Walk};
 use super::scene::Scene;
-use super::subjects::{StreamCaches, Subject};
+use super::subjects::{limit_of, StreamCaches, Subject};
 use super::turns::Turns;
 use super::writers::Writers;
 use crate::shard::accumulator::{Accumulator, DeliveryEntry};
@@ -45,8 +45,6 @@ struct Message<'a> {
     stream: StreamId,
     subject: &'a [u8],
     hash: u32,
-    /// How many of its subject a consumer may have in flight.
-    limit: Option<u32>,
     reply_to: &'a [u8],
     payload: &'a [u8],
 }
@@ -69,6 +67,8 @@ pub(in crate::shard) struct Dispatch {
     pub notices: Notices,
     turns: Turns,
     matches: Vec<MatchEntry>,
+    /// Who has a limit for the subject of the message at hand, in order.
+    limits: Vec<(ConsumerId, u32)>,
     served: Vec<QueueId>,
     turned: Vec<Turned>,
     /// `copied[group_idx] == entry_no`: that `(connection, consumer)` has its
@@ -88,6 +88,7 @@ impl Dispatch {
             notices: Notices::default(),
             turns: Turns::default(),
             matches: Vec::with_capacity(16),
+            limits: Vec::new(),
             served: Vec::with_capacity(8),
             turned: Vec::with_capacity(8),
             copied: Vec::new(),
@@ -99,6 +100,7 @@ impl Dispatch {
     fn resolve<'e>(&mut self, scene: Scene<'_>, entry: &Entry<'e>) -> Option<Message<'e>> {
         let stream = entry.stream_id as usize;
         self.matches.clear();
+        self.limits.clear();
         if !scene.snap.streams_read.get(stream).copied().unwrap_or(false) {
             return None;
         }
@@ -109,14 +111,12 @@ impl Dispatch {
             hash: wire_hash_32(entry.subject),
             bytes: entry.subject,
         };
-        // SEC-5: verify the literal bytes — a 32-bit hash collision misdelivers.
-        let literal = mt.lookup_verified(subject.hash, subject.bytes);
+        let literal = mt.lookup(subject.bytes);
         self.matches.extend_from_slice(literal.exact);
         self.matches.extend_from_slice(literal.catch_all);
-        let mut limit = None;
-        if mt.pattern_count() > 0 || mt.has_subject_limits() {
+        if mt.has_patterns() || mt.has_subject_limits() {
             let resolved = self.caches.resolve(subject, mt);
-            limit = resolved.limit;
+            self.limits.extend_from_slice(&resolved.limits);
             let literals = self.matches.len();
             for e in &resolved.patterns {
                 // One subscription can match by a literal and by a pattern.
@@ -134,7 +134,6 @@ impl Dispatch {
             stream: StreamId(entry.stream_id),
             subject: entry.subject,
             hash: subject.hash,
-            limit,
             reply_to,
             payload,
         })
@@ -343,9 +342,9 @@ impl Dispatch {
             return Err(Refusal::NoRoom);
         }
         let hash = msg.hash;
-        match msg.limit {
-            Some(limit) if !b.fire_and_forget && !self.counts.can(b.consumer_id, hash, limit) => {
-                Err(Refusal::Limited(Wait::Limited { hash, limit }))
+        match limit_of(&self.limits, b.consumer_id) {
+            Some(max) if !b.fire_and_forget && !self.counts.can(b.consumer_id, hash, max) => {
+                Err(Refusal::Limited(Wait::Limited { hash }))
             }
             _ => Ok(()),
         }
@@ -389,7 +388,8 @@ impl Dispatch {
         let binding = &scene.snap.bindings[b as usize];
         let (consumer, queue) = (binding.consumer_id, binding.queue_id);
         scene.counters.inc_inflight(consumer.0, queue.0);
-        self.counts.inc(consumer, msg.hash);
+        let max = limit_of(&self.limits, consumer).unwrap_or(u32::MAX);
+        self.counts.inc(consumer, msg.hash, max);
         let entry = DeliveredEntry {
             seq: msg.seq,
             subject_hash: msg.hash,

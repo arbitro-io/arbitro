@@ -11,3 +11,10 @@ foldhash = "0.1"
 bytes = "1"
 zerocopy = { version = "0.8", features = ["derive"] }
 smallvec = "1.13"
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "catalog"
+harness = false

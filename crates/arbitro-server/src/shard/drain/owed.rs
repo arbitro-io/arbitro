@@ -16,7 +16,7 @@ pub(in crate::shard) enum Wait {
     /// Nobody was asked yet, or whoever was had no room.
     Fresh,
     /// Everybody who could take it is at its limit for that subject.
-    Limited { hash: u32, limit: u32 },
+    Limited { hash: u32 },
     /// No reader admits it. Another subscription may.
     Nobody,
 }
@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn a_hot_subject_can_only_hold_back_so_much() {
         let mut owed = Owed::new();
-        let wait = Wait::Limited { hash: 7, limit: 1 };
+        let wait = Wait::Limited { hash: 7 };
         assert!((0..HELD_MAX as u64).all(|seq| owed.hold(seq, wait)));
         assert!(!owed.hold(HELD_MAX as u64, wait));
     }

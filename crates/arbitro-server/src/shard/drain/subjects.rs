@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use arbitro_engine_v2::catalog::match_table::{MatchEntry, MatchTable};
+use arbitro_engine_v2::catalog::match_table::{MatchEntry, MatchTable, SubjectLimits};
+use arbitro_engine_v2::types::ConsumerId;
 
 /// Subjects remembered per stream. Past it all are forgotten and looked up
 /// again: a stream may have a new subject for every message.
@@ -23,20 +24,28 @@ pub(super) struct Resolved {
     /// The subscriptions whose patterns match. Literals come straight from
     /// the match table.
     pub patterns: Vec<MatchEntry>,
-    /// How many messages of it a consumer may have in flight.
-    pub limit: Option<u32>,
+    /// How many messages of it a consumer may have in flight, for those that
+    /// have a limit.
+    pub limits: SubjectLimits,
 }
 
 impl Resolved {
     fn new(subject: Subject<'_>, mt: &MatchTable) -> Self {
         let mut patterns = Vec::new();
-        mt.resolve_patterns_readonly(subject.hash, subject.bytes, &mut patterns);
+        mt.resolve_patterns(subject.bytes, &mut patterns);
         Self {
             subject: subject.bytes.into(),
             patterns,
-            limit: mt.resolve_subject_limit_readonly(subject.hash, subject.bytes),
+            limits: mt.resolve_subject_limits(subject.bytes),
         }
     }
+}
+
+/// The limit of `consumer` among those of a subject.
+#[inline]
+pub(super) fn limit_of(limits: &[(ConsumerId, u32)], consumer: ConsumerId) -> Option<u32> {
+    let at = limits.binary_search_by_key(&consumer, |(id, _)| *id).ok()?;
+    Some(limits[at].1)
 }
 
 #[derive(Default)]
@@ -79,7 +88,7 @@ impl StreamCaches {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arbitro_engine_v2::types::{ConnectionId, ConsumerId, QueueId, SubscriptionId};
+    use arbitro_engine_v2::types::{QueueId, SubscriptionId};
 
     fn table(pattern: &[u8]) -> MatchTable {
         let mut mt = MatchTable::new();
@@ -87,10 +96,9 @@ mod tests {
             consumer_id: ConsumerId(1),
             queue_id: QueueId(0),
             subscription_id: SubscriptionId(1),
-            connection_id: ConnectionId(1),
             binding_idx: 0,
         };
-        mt.add_pattern(pattern.to_vec(), entry);
+        mt.add_subscription(&[pattern.to_vec()], entry);
         mt
     }
 

@@ -158,6 +158,12 @@ at a time.
 - Nacks that a client sent in one frame all waited as long as the longest one.
 - One member of a queue group could get every message and the others none: two
   workers of a service that answers each call did. They now take turns.
+- `max_subject_inflight` held back every consumer of the stream, not only the
+  one that asked for it, and stayed when that one was deleted. It is now of its
+  consumer alone, also inside a queue group.
+- A subscriber of one literal subject got nothing when somebody else was
+  subscribed to another one with the same 32-bit hash.
+- The broker kept about 85 bytes for every connection that had ever subscribed.
 - A health probe that was being answered while the broker stopped could panic.
 - A damaged index of a segment was believed, and hid messages that were there. It
   now has a checksum: a segment whose index does not match is read again. The
@@ -233,6 +239,11 @@ at a time.
   message: batches of 256 went from 770 to 33,000 messages a second.
 - A broker with 4,000 streams and 4,000 consumers starts in 81 ms instead of
   2.2 s. The time grew with the square of the streams.
+- A client that leaves with many subscriptions no longer stops its shard: with
+  2,000 patterns the others waited 2.4 s, now 1.4 ms. Subscribing to those 2,000
+  went from 4.3 to 0.6 s, and 5,000 literal subjects no longer cut the client
+  off.
+- Deleting a stream with 1,000 subscriptions went from 6.5 to 0.24 ms.
 
 ### Added
 

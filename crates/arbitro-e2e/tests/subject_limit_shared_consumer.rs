@@ -168,3 +168,76 @@ async fn subject_cap_holds_across_connections_fanout_mode() {
          distinct messages than the cap is not."
     );
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Several consumers: a cap is of its consumer alone, and goes with it.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Subscribe a new consumer, `group` empty for one that gets everything.
+async fn join(
+    client: &Client,
+    stream_id: u32,
+    name: &[u8],
+    group: &[u8],
+    cap: Option<u32>,
+) -> (u32, SubscriptionHandle) {
+    let mode = if group.is_empty() { DeliverMode::Fanout } else { DeliverMode::Queue };
+    let mut consumer = ConsumerBuilder::new(name)
+        .group(group)
+        .ack_policy(AckPolicy::Explicit)
+        .deliver_mode(mode)
+        .ack_wait_ms(60_000);
+    if let Some(cap) = cap {
+        consumer = consumer.max_subject_inflight(b"orders.premium.>", cap);
+    }
+    let id = consumer.create(client, stream_id).await.expect("consumer");
+    let sub = client.subscribe(stream_id, id, b"").await.expect("subscribe");
+    (id, sub)
+}
+
+async fn publish_all(client: &Client, stream_id: u32) {
+    for i in 0..PUBLISHED {
+        client
+            .publish_wait(stream_id, SUBJECT, Bytes::from(format!("m-{i}")))
+            .await
+            .expect("publish");
+    }
+}
+
+async fn received(sub: &mut SubscriptionHandle) -> usize {
+    collect_without_acking(std::slice::from_mut(sub), Duration::from_millis(400)).await.0
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subject_cap_is_no_business_of_other_consumers() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let stream_id = create_stream(&client).await;
+    let (capped, mut of_capped) = join(&client, stream_id, b"capped", b"", Some(CAP)).await;
+    let (_, mut of_free) = join(&client, stream_id, b"free", b"", None).await;
+    publish_all(&client, stream_id).await;
+
+    assert_eq!(received(&mut of_capped).await, CAP as usize);
+    assert_eq!(received(&mut of_free).await, PUBLISHED as usize);
+
+    drop(of_capped);
+    client.delete_consumer(capped).await.expect("delete");
+    let (_, mut of_later) = join(&client, stream_id, b"later", b"", None).await;
+    assert_eq!(received(&mut of_later).await, PUBLISHED as usize, "the cap outlived its consumer");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_without_a_cap_takes_what_a_capped_one_may_not() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let stream_id = create_stream(&client).await;
+    let (_, mut of_capped) = join(&client, stream_id, b"capped", b"workers", Some(CAP)).await;
+    let (_, mut of_free) = join(&client, stream_id, b"free", b"workers", None).await;
+    publish_all(&client, stream_id).await;
+
+    let (capped, free) = (received(&mut of_capped).await, received(&mut of_free).await);
+    assert!(capped <= CAP as usize, "{capped} for the one that may have {CAP}");
+    assert_eq!(capped + free, PUBLISHED as usize);
+    server.shutdown().await;
+}

@@ -6,7 +6,7 @@ mod subject;
 mod trie;
 
 pub use subject::{next_token, strictly_nested, subject_covers, subject_matches, subjects_overlap};
-pub use trie::{validate_pattern, PatternError, SubjectTrie, TrieNode};
+pub use trie::{validate_pattern, PatternError, SubjectTrie};
 
 /// 32-bit wire hash. Foldhash with fixed seed → deterministic across
 /// processes and versions (within a given foldhash release).
