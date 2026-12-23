@@ -29,18 +29,17 @@ systemctl start arbitro
 
 ## With the broker running
 
-The same `tar` works on a live broker. The copy is what a power cut at that
-moment would leave, and the broker starts from it the same way:
+Take a snapshot of the volume (LVM, ZFS, a cloud disk). It is what a power cut at
+that moment would leave, and the broker starts from it the same way:
 
 - The last messages, and a record cut in half, may be missing.
 - Consumers get again what they acked shortly before the copy. A consumer
   position that is ahead of the copied messages does no harm: the broker goes
   on numbering after it.
-- `tar` may report that a file was removed or changed while it was read, and
-  exit with 1. A removed segment held only messages nobody needed any more.
 
-A snapshot of the volume (LVM, ZFS, a cloud disk) copies everything at the same
-moment and avoids the last point.
+`tar` on a live broker is not safe. It reads one file after the other, so they are
+from different moments: a stream that is created or deleted meanwhile can be in
+one of them and not in the next.
 
 ## Restore
 

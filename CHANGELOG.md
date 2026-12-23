@@ -85,7 +85,8 @@ at a time.
   get the reply to the request of the other.
 - All instances use one consumer for the requests and one for the replies. Every
   instance left two of its own in the broker for ever. **Delete the old ones,**
-  `_svc-<name>-worker-<n>` and `_svc-<name>-reply-<n>`, with `arbitroctl`, when
+  `_svc-<name>-worker-<n>` and `_svc-<name>-reply-<n>`, with
+  `arbitroctl delete-consumer _svc-<name> <consumer>`, when
   the last old instance is gone and a new one has started. Without either, the new
   one handles the requests of the last hour again.
 - Replies come in below `_svc.<name>._re.`; it was `_r.`. The reply address in a
@@ -155,6 +156,13 @@ at a time.
 - One member of a queue group could get every message and the others none: two
   workers of a service that answers each call did. They now take turns.
 - A health probe that was being answered while the broker stopped could panic.
+- A damaged index of a segment was believed, and hid messages that were there. It
+  now has a checksum: a segment whose index does not match is read again. The
+  index files of older brokers are still read. An older broker does not take the
+  new ones, and reads those segments whole.
+- `arbitroctl create-stream` was always refused: it asked for every subject. It
+  now takes `NAME.>`, or what `--filter` says. A number it cannot read is an
+  error, it was no limit. New: `delete-message` and `delete-consumer`.
 
 ### Fixed — deployment
 
@@ -211,7 +219,11 @@ at a time.
 - Purging 5,000 messages on disk went from 10.8 s to 1.3 ms.
 - A full segment is synced and indexed in the background. Publishers waited for
   it, 50 ms for every 64 MB: batches to disk went from 2.4 to 3.4 million
-  messages a second with one connection, from 4.2 to 7.7 with four.
+  messages a second with one connection, from 4.2 to 7.7 with four. Nor do they
+  wait for the segment before it: on a slow disk that took up to 200 ms.
+- Nothing is allocated for a message, neither when it is published (1 allocation,
+  3 or 4 with a `msg_id`) nor when it is delivered and acked (4). While its
+  `msg_id` is remembered, a message takes 227 bytes of memory, not 331.
 - With `ARBITRO_FSYNC_POLICY=every` a batch costs one disk sync, not one for each
   message: batches of 256 went from 770 to 33,000 messages a second.
 - A broker with 4,000 streams and 4,000 consumers starts in 81 ms instead of

@@ -142,8 +142,8 @@ number of streams, and an append needs one lock.
   byte, its lengths, time, seq, stream and a CRC32. When a segment is full it is
   synced in a thread of its own, and gets an index so that a start does not have
   to read it all.
-- **Deleting** marks a message dead. The segment goes when nothing in it lives,
-  and one that is mostly dead is rewritten.
+- **Deleting** marks a message dead. The segment goes when nothing in it lives.
+  Of one that is mostly dead, the index in memory keeps only what lives.
 - **Metadata**: `metadata.log`, records with a CRC32 for streams, consumers and
   their progress. It is rewritten when it gets long.
 - **In memory** when there is no data directory: the same store on anonymous

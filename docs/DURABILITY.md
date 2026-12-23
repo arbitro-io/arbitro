@@ -1,13 +1,15 @@
 # Durability Guarantees
 
-What survives depends on two settings: `ARBITRO_DATA_DIR` and
-`ARBITRO_FSYNC_POLICY`.
+The broker writes to `ARBITRO_DATA_DIR`, `./data` if it is not set. What survives
+depends on `ARBITRO_FSYNC_POLICY`.
 
-| `ARBITRO_DATA_DIR` | `ARBITRO_FSYNC_POLICY` | Broker restart or crash | Power loss or kernel crash |
-|---|---|---|---|
-| unset | — | everything is lost | everything is lost |
-| set | `none` (default) | everything the broker confirmed is kept | the last writes may be lost |
-| set | `every` | everything the broker confirmed is kept | everything the broker confirmed is kept |
+| `ARBITRO_FSYNC_POLICY` | Broker restart or crash | Power loss or kernel crash |
+|---|---|---|
+| `none` (default) | everything the broker confirmed is kept | the last writes may be lost |
+| `every` | everything the broker confirmed is kept | everything the broker confirmed is kept |
+
+Only a program that embeds the broker can run it without a directory
+(`Config::data_dir`). Everything is in memory then, and gone when it ends.
 
 With `none` the broker answers once the write reached the operating system;
 with `every`, once it reached the disk. `every` costs one disk sync per

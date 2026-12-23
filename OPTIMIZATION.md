@@ -18,6 +18,8 @@ loopback are not a network. The difference counts, not the number.
 | A reply goes to its session, not through the list of all of them | 3.76M msg/s, single publishes, 4 connections | 8.40M |
 | Nobody waits for the answer to an ack that gets none, and a shard takes all commands that are queued | 0.94M acks/s in batches | 4.47M |
 | A full segment goes to the disk on a thread of its own | Its shard stood still for 49 ms | It goes on |
+| And a full segment does not wait for the one before it | 640 MB from each of 4 clients: 5.3 s, the longest wait 202 ms | 3.2 s, 39 ms |
+| Every connection keeps a buffer for answers and one for messages with an id, and short lists lie in their command | 1 to 4 allocations for each message | 0.02 |
 | With `fsync = every`, a batch is synced once | 770 msg/s, batches of 256 | 33,000 |
 | A start makes one snapshot, not one for each stream | 2,181 ms, 4,000 streams | 81 ms |
 | A purge reads what belongs to its stream, not the shard | 10.8 s, 5,000 messages | 1.3 ms |
@@ -32,7 +34,7 @@ loopback are not a network. The difference counts, not the number.
 | Every dependency at its newest, tokio 1.55 included | The same numbers as with only the fixes |
 | Joining writes in the client only | 0.42M msg/s, where 1.23M was: the broker still answered one by one |
 | A ring between the connections and a shard | One more hop: about 80 ns, for a lock that takes 30 when it is free |
-| Mirrors of the engine's counters | They save less than a nanosecond (`crates/arbitro-engine/benches/catalog.rs`) |
+| Mirrors of the engine's counters | They save less than a nanosecond (the bench is in commit `6723aef`) |
 
 ## Rejected without a measurement
 
