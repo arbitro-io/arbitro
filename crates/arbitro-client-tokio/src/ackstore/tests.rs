@@ -298,6 +298,66 @@ fn snapshot_restore() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn an_ack_during_a_snapshot_survives_a_restart() {
+    const SLOTS: u64 = 8;
+    const ACKS: u64 = 5_000;
+    for _ in 0..10 {
+        let dir = tmp_dir();
+        let w = open(&dir, false);
+        // Several, so that they get in each other's way at the file.
+        let acking: Vec<_> = (0..SLOTS)
+            .map(|c| w.slot("s", &c.to_string()).unwrap())
+            .map(|slot| std::thread::spawn(move || (1..=ACKS).try_for_each(|q| slot.record(q))))
+            .collect();
+        while acking.iter().any(|t| !t.is_finished()) {
+            w.snapshot().unwrap();
+        }
+        for t in acking {
+            t.join().unwrap().unwrap();
+        }
+        w.close().unwrap();
+
+        let w = open(&dir, false);
+        let live: usize = w.list_slots().iter().map(|s| s.live).sum();
+        assert_eq!(live as u64, SLOTS * ACKS);
+        w.close().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+// --- the cap ---
+
+#[test]
+fn a_full_slot_is_still_full_after_a_restart() {
+    const CAP: usize = 100;
+    let dir = tmp_dir();
+    let cfg = || {
+        let mut cfg = WalConfig::new(&dir);
+        cfg.max_cap = CAP;
+        cfg
+    };
+    let w = Wal::open(cfg()).unwrap();
+    let s = w.slot("s", "c").unwrap();
+    for seq in 1..=10_000 {
+        s.record(seq).unwrap();
+    }
+    assert_eq!(s.info().live, CAP);
+    w.close().unwrap();
+
+    let w = Wal::open(cfg()).unwrap();
+    let s = w.slot("s", "c").unwrap();
+    assert_eq!((s.info().live, s.info().min_seq), (CAP, 9_901));
+    w.compact().unwrap();
+    let left = w.metrics().file_size;
+    assert!(left < 1024, "{CAP} seqs are live, and the log has {left} bytes");
+    // And the oldest one makes room for the next.
+    s.record(10_001).unwrap();
+    assert_eq!((s.info().live, s.info().min_seq), (CAP, 9_902));
+    w.close().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // --- ConfirmUpTo ---
 
 #[test]

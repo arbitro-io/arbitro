@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::live_set::{Bounds, LiveSet};
 use super::store::{Metrics, SlotInfo, SlotRef, Store, StoreError};
 
 const MAX_NAME_LEN: usize = 65535;
@@ -47,19 +48,9 @@ struct MemSlot {
     stream: String,
     consumer: String,
     registered_at: SystemTime,
-    cap: usize,
     counters: Arc<Counters>,
-    min_seq: AtomicU64,
-    max_seq: AtomicU64,
-    inner: Mutex<Inner>,
-}
-
-#[derive(Default)]
-struct Inner {
-    set: HashMap<u64, i64>, // seq → ts_ms
-    fifo: Vec<u64>,
-    oldest_ts: i64,
-    tombed: bool,
+    bounds: Bounds,
+    live: Mutex<LiveSet>,
 }
 
 impl MemoryStore {
@@ -100,11 +91,9 @@ impl Store for MemoryStore {
             stream: stream.to_string(),
             consumer: consumer.to_string(),
             registered_at: SystemTime::now(),
-            cap: self.cap,
             counters: self.counters.clone(),
-            min_seq: AtomicU64::new(0),
-            max_seq: AtomicU64::new(0),
-            inner: Mutex::new(Inner::default()),
+            bounds: Bounds::default(),
+            live: Mutex::new(LiveSet::new(self.cap)),
         });
         w.insert(key, slot.clone());
         self.counters.registered.fetch_add(1, Ordering::Relaxed);
@@ -147,13 +136,8 @@ impl Store for MemoryStore {
         match slot {
             None => Err(StoreError::UnknownSlot),
             Some(s) => {
-                let mut g = s.inner.lock().unwrap();
-                g.tombed = true;
-                g.set.clear();
-                g.fifo.clear();
-                g.oldest_ts = 0;
-                s.min_seq.store(0, Ordering::Relaxed);
-                s.max_seq.store(0, Ordering::Relaxed);
+                s.live.lock().unwrap().delete();
+                s.bounds.clear();
                 self.counters.tombstoned.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
@@ -164,7 +148,7 @@ impl Store for MemoryStore {
         let by = self.by_name.read().unwrap();
         let mut live = 0u64;
         for s in by.values() {
-            live += s.inner.lock().unwrap().set.len() as u64;
+            live += s.live.lock().unwrap().len() as u64;
         }
         Metrics {
             slots: by.len(),
@@ -180,18 +164,11 @@ impl Store for MemoryStore {
 
 impl SlotRef for MemSlot {
     fn fresh(&self, seq: u64) -> bool {
-        let max = self.max_seq.load(Ordering::Relaxed);
-        if max == 0 || seq > max {
-            return true;
-        }
-        seq < self.min_seq.load(Ordering::Relaxed)
+        self.bounds.fresh(seq)
     }
 
     fn seen(&self, seq: u64) -> bool {
-        if self.fresh(seq) {
-            return false;
-        }
-        self.inner.lock().unwrap().set.contains_key(&seq)
+        !self.bounds.fresh(seq) && self.live.lock().unwrap().contains(seq)
     }
 
     fn record(&self, seq: u64) -> Result<(), StoreError> {
@@ -199,65 +176,30 @@ impl SlotRef for MemSlot {
     }
 
     fn check_record(&self, seq: u64) -> Result<bool, StoreError> {
-        let mut g = self.inner.lock().unwrap();
-        if g.tombed {
+        let mut live = self.live.lock().unwrap();
+        if live.deleted {
             return Ok(true);
         }
-        if g.set.contains_key(&seq) {
+        if !live.insert(seq, now_ms) {
             return Ok(false);
         }
-        let now = now_ms();
-        g.set.insert(seq, now);
-        g.fifo.push(seq);
-        if g.oldest_ts == 0 {
-            g.oldest_ts = now;
-        }
-        while g.fifo.len() > self.cap {
-            let old = g.fifo.remove(0);
-            g.set.remove(&old);
-        }
-        if seq > self.max_seq.load(Ordering::Relaxed) {
-            self.max_seq.store(seq, Ordering::Relaxed);
-        }
-        // True minimum, not the FIFO front — async acks arrive out of order, so
-        // `fifo.first()` (insertion order) can exceed the smallest live seq and
-        // make `fresh()` skip the exact-set check for a recorded seq. Only lower
-        // it here; removal paths recompute via `compact_fifo`.
-        let cur_min = self.min_seq.load(Ordering::Relaxed);
-        if cur_min == 0 || seq < cur_min {
-            self.min_seq.store(seq, Ordering::Relaxed);
-        }
+        self.bounds.include(seq);
         self.counters.recorded.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 
     fn confirm(&self, seq: u64) -> Result<(), StoreError> {
-        let mut g = self.inner.lock().unwrap();
-        if g.set.remove(&seq).is_some() {
-            if g.set.is_empty() {
-                g.oldest_ts = 0;
-            }
+        if self.live.lock().unwrap().remove(seq) {
             self.counters.confirmed.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
 
     fn confirm_up_to(&self, cursor: u64) -> Result<usize, StoreError> {
-        let mut g = self.inner.lock().unwrap();
-        let before = g.set.len();
-        g.set.retain(|&seq, _| seq > cursor);
-        let removed = before - g.set.len();
+        let mut live = self.live.lock().unwrap();
+        let removed = live.retain(|seq, _| seq > cursor);
         if removed > 0 {
-            let mut min = 0u64;
-            for &seq in g.set.keys() {
-                if min == 0 || seq < min {
-                    min = seq;
-                }
-            }
-            self.min_seq.store(min, Ordering::Relaxed);
-            if g.set.is_empty() {
-                g.oldest_ts = 0;
-            }
+            self.bounds.shrink_to(&live);
             self.counters
                 .confirmed
                 .fetch_add(removed as u64, Ordering::Relaxed);
@@ -266,24 +208,16 @@ impl SlotRef for MemSlot {
     }
 
     fn info(&self) -> SlotInfo {
-        let g = self.inner.lock().unwrap();
-        let (mut min, mut max) = (0u64, 0u64);
-        for &seq in g.set.keys() {
-            if min == 0 || seq < min {
-                min = seq;
-            }
-            if seq > max {
-                max = seq;
-            }
-        }
+        let live = self.live.lock().unwrap();
+        let (min_seq, max_seq) = live.bounds();
         SlotInfo {
             slot_id: self.slot_id,
             stream: self.stream.clone(),
             consumer: self.consumer.clone(),
-            live: g.set.len(),
-            min_seq: min,
-            max_seq: max,
-            oldest_ts_ms: g.oldest_ts as u64,
+            live: live.len(),
+            min_seq,
+            max_seq,
+            oldest_ts_ms: live.oldest_ts_ms() as u64,
             registered_at: self.registered_at,
         }
     }

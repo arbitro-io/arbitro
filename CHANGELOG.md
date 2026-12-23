@@ -183,6 +183,10 @@ The stream, the subjects and the reply address keep their format.
   them while it is connected.
 - The log of the ackstore grew for ever, 29 bytes for each ack. It is now
   rewritten at 8 MiB (`WalConfig::compact_at_bytes`).
+- With a full ackstore, a million acks, each ack took 0.35 ms: it now takes
+  0.35 µs. And a restart no longer brings back more than `WalConfig::max_cap`.
+- An ack during a snapshot of the ackstore (`WalConfig::snapshot_every_n`, off
+  by default) could be forgotten at the next start.
 
 ### Performance
 

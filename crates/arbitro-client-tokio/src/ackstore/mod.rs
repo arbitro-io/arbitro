@@ -14,6 +14,7 @@ pub(crate) mod broker;
 mod compact;
 pub mod dir;
 mod format;
+mod live_set;
 pub(crate) mod lock;
 pub mod memory;
 pub mod store;

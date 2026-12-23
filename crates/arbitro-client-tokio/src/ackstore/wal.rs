@@ -21,6 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::format::*;
+use super::live_set::{keep_newest, Bounds, LiveSet};
 use super::store::{Metrics, SlotInfo, SlotRef, Store, StoreError};
 
 const MAX_NAME_LEN: usize = 65535;
@@ -191,17 +192,9 @@ pub(crate) struct WalSlot {
     pub consumer: String,
     pub registered_at: SystemTime,
     pub core: Arc<WalCore>,
-    pub min_seq: AtomicU64,
-    pub max_seq: AtomicU64,
-    pub inner: Mutex<SlotInner>,
-}
-
-#[derive(Default)]
-pub(crate) struct SlotInner {
-    pub set: HashMap<u64, i64>, // seq → ts_ms
-    pub fifo: Vec<u64>,
-    pub oldest_ts: i64,
-    pub tombed: bool,
+    pub bounds: Bounds,
+    /// Held while a change is written: the log has the order of the memory.
+    pub live: Mutex<LiveSet>,
 }
 
 pub(crate) fn slot_key(stream: &str, consumer: &str) -> String {
@@ -419,9 +412,8 @@ impl Store for Wal {
                 consumer: consumer.to_string(),
                 registered_at: SystemTime::now(),
                 core: self.core.clone(),
-                min_seq: AtomicU64::new(0),
-                max_seq: AtomicU64::new(0),
-                inner: Mutex::new(SlotInner::default()),
+                bounds: Bounds::default(),
+                live: Mutex::new(LiveSet::new(self.core.cfg.max_cap)),
             });
             sym.by_name.insert(key, slot.clone());
             while sym.by_id.len() <= id as usize {
@@ -548,13 +540,9 @@ impl Store for Wal {
         };
         let slot = slot.ok_or(StoreError::UnknownSlot)?;
         {
-            let mut g = slot.inner.lock().unwrap();
-            g.tombed = true;
-            g.set.clear();
-            g.fifo.clear();
-            g.oldest_ts = 0;
-            slot.min_seq.store(0, Ordering::Relaxed);
-            slot.max_seq.store(0, Ordering::Relaxed);
+            let mut live = slot.live.lock().unwrap();
+            live.delete();
+            slot.bounds.clear();
             let now = (self.core.cfg.now)();
             self.core.append_tombstone(slot.slot_id, now)?;
         }
@@ -569,7 +557,7 @@ impl Store for Wal {
         let slots: Vec<Arc<WalSlot>> = self.sym.read().unwrap().by_name.values().cloned().collect();
         let mut live = 0u64;
         for s in &slots {
-            live += s.inner.lock().unwrap().set.len() as u64;
+            live += s.live.lock().unwrap().len() as u64;
         }
         let size = self.core.writer.lock().unwrap().size;
         let c = &self.core.counters;
@@ -593,18 +581,11 @@ impl Store for Wal {
 
 impl SlotRef for WalSlot {
     fn fresh(&self, seq: u64) -> bool {
-        let max = self.max_seq.load(Ordering::Relaxed);
-        if max == 0 || seq > max {
-            return true;
-        }
-        seq < self.min_seq.load(Ordering::Relaxed)
+        self.bounds.fresh(seq)
     }
 
     fn seen(&self, seq: u64) -> bool {
-        if self.fresh(seq) {
-            return false;
-        }
-        self.inner.lock().unwrap().set.contains_key(&seq)
+        !self.bounds.fresh(seq) && self.live.lock().unwrap().contains(seq)
     }
 
     fn record(&self, seq: u64) -> Result<(), StoreError> {
@@ -612,39 +593,19 @@ impl SlotRef for WalSlot {
     }
 
     fn check_record(&self, seq: u64) -> Result<bool, StoreError> {
-        let mut g = self.inner.lock().unwrap();
-        if g.tombed {
+        let mut live = self.live.lock().unwrap();
+        if live.deleted {
             return Ok(true);
         }
-        if g.set.contains_key(&seq) {
+        let mut now = 0;
+        let is_new = live.insert(seq, || {
+            now = (self.core.cfg.now)();
+            now
+        });
+        if !is_new {
             return Ok(false);
         }
-        let now = (self.core.cfg.now)();
-        g.set.insert(seq, now);
-        g.fifo.push(seq);
-        if g.oldest_ts == 0 {
-            g.oldest_ts = now;
-        }
-        let cap = self.core.cfg.max_cap;
-        while g.fifo.len() > cap {
-            let old = g.fifo.remove(0);
-            g.set.remove(&old);
-        }
-        if seq > self.max_seq.load(Ordering::Relaxed) {
-            self.max_seq.store(seq, Ordering::Relaxed);
-        }
-        // `min_seq` must be the true minimum live seq, NOT the FIFO front:
-        // async handlers ack out of order (e.g. seq 101 before 100), so the
-        // insertion-ordered `fifo.first()` is not the smallest seq. A `min_seq`
-        // above the true minimum makes `fresh()` skip the exact-set check for a
-        // recorded seq (`seq < min_seq`), returning a false "not seen" — a dedup
-        // miss. Only ever lower it here; the removal paths (`confirm_up_to`) call
-        // `compact_fifo`, which recomputes the true min from the set.
-        let cur_min = self.min_seq.load(Ordering::Relaxed);
-        if cur_min == 0 || seq < cur_min {
-            self.min_seq.store(seq, Ordering::Relaxed);
-        }
-        // Append while holding slot lock → disk order == memory order.
+        self.bounds.include(seq);
         self.core.append_seq_op(OP_RECORD, self.slot_id, now, seq)?;
         self.core.counters.recorded.fetch_add(1, Ordering::Relaxed);
         self.core
@@ -655,10 +616,8 @@ impl SlotRef for WalSlot {
     }
 
     fn confirm(&self, seq: u64) -> Result<(), StoreError> {
-        let mut g = self.inner.lock().unwrap();
-        if g.set.remove(&seq).is_some() && g.set.is_empty() {
-            g.oldest_ts = 0;
-        }
+        let mut live = self.live.lock().unwrap();
+        live.remove(seq);
         let now = (self.core.cfg.now)();
         self.core
             .append_seq_op(OP_CONFIRM, self.slot_id, now, seq)?;
@@ -667,16 +626,13 @@ impl SlotRef for WalSlot {
     }
 
     fn confirm_up_to(&self, cursor: u64) -> Result<usize, StoreError> {
-        let mut g = self.inner.lock().unwrap();
-        let before = g.set.len();
-        g.set.retain(|&seq, _| seq > cursor);
-        let removed = before - g.set.len();
+        let mut live = self.live.lock().unwrap();
+        let removed = live.retain(|seq, _| seq > cursor);
         // Most answers of the broker bring nothing new: they must not grow the log.
         if removed == 0 {
             return Ok(0);
         }
-        recompute_oldest(&mut g);
-        compact_fifo(&mut g, &self.min_seq);
+        self.bounds.shrink_to(&live);
         let now = (self.core.cfg.now)();
         self.core
             .append_seq_op(OP_CONFIRM_UP_TO, self.slot_id, now, cursor)?;
@@ -688,59 +644,19 @@ impl SlotRef for WalSlot {
     }
 
     fn info(&self) -> SlotInfo {
-        let g = self.inner.lock().unwrap();
-        let (mut min, mut max) = (0u64, 0u64);
-        for &seq in g.set.keys() {
-            if min == 0 || seq < min {
-                min = seq;
-            }
-            if seq > max {
-                max = seq;
-            }
-        }
+        let live = self.live.lock().unwrap();
+        let (min_seq, max_seq) = live.bounds();
         SlotInfo {
             slot_id: self.slot_id,
             stream: self.stream.clone(),
             consumer: self.consumer.clone(),
-            live: g.set.len(),
-            min_seq: min,
-            max_seq: max,
-            oldest_ts_ms: g.oldest_ts as u64,
+            live: live.len(),
+            min_seq,
+            max_seq,
+            oldest_ts_ms: live.oldest_ts_ms() as u64,
             registered_at: self.registered_at,
         }
     }
-}
-
-pub(crate) fn recompute_oldest(g: &mut SlotInner) {
-    if g.set.is_empty() {
-        g.oldest_ts = 0;
-        return;
-    }
-    let mut oldest = 0i64;
-    for &ts in g.set.values() {
-        if oldest == 0 || ts < oldest {
-            oldest = ts;
-        }
-    }
-    g.oldest_ts = oldest;
-}
-
-pub(crate) fn compact_fifo(g: &mut SlotInner, min_seq: &AtomicU64) {
-    if g.fifo.is_empty() {
-        return;
-    }
-    let mut kept = Vec::with_capacity(g.set.len());
-    let mut min = 0u64;
-    for &seq in &g.fifo {
-        if g.set.contains_key(&seq) {
-            kept.push(seq);
-            if min == 0 || seq < min {
-                min = seq;
-            }
-        }
-    }
-    g.fifo = kept;
-    min_seq.store(min, Ordering::Relaxed); // maxSeq stays monotonic
 }
 
 // ── TTL sweep ──────────────────────────────────────────────────────────────
@@ -771,18 +687,9 @@ fn sweep_loop(
         let cutoff = (core.cfg.now)() - ttl.as_millis() as i64;
         let slots: Vec<Arc<WalSlot>> = sym.read().unwrap().by_name.values().cloned().collect();
         for slot in slots {
-            let mut g = slot.inner.lock().unwrap();
-            if g.set.is_empty() {
-                continue;
-            }
-            let expired: Vec<u64> = g
-                .set
-                .iter()
-                .filter(|(_, &ts)| ts < cutoff)
-                .map(|(&seq, _)| seq)
-                .collect();
+            let mut live = slot.live.lock().unwrap();
+            let expired = live.older_than(cutoff);
             for &seq in &expired {
-                g.set.remove(&seq);
                 let now = (core.cfg.now)();
                 let _ = core.append_seq_op(OP_EXPIRE, slot.slot_id, now, seq);
             }
@@ -790,8 +697,8 @@ fn sweep_loop(
                 core.counters
                     .expired
                     .fetch_add(expired.len() as u64, Ordering::Relaxed);
-                recompute_oldest(&mut g);
-                compact_fifo(&mut g, &slot.min_seq);
+                live.retain(|_, ts| ts >= cutoff);
+                slot.bounds.shrink_to(&live);
             }
         }
     }
@@ -807,12 +714,12 @@ impl Wal {
         let slots: Vec<Arc<WalSlot>> = self.sym.read().unwrap().by_name.values().cloned().collect();
         let now = (self.core.cfg.now)() as u64;
         for slot in slots {
-            let g = slot.inner.lock().unwrap();
-            if g.set.is_empty() {
+            // Until it is written: a replay takes nothing of what came before.
+            let live = slot.live.lock().unwrap();
+            let seqs = live.sorted();
+            if seqs.is_empty() {
                 continue;
             }
-            let mut seqs: Vec<u64> = g.set.keys().copied().collect();
-            seqs.sort_unstable();
             let mut buf = vec![0u8; snapshot_frame_size(seqs.len())];
             let n = encode_snapshot(
                 &mut buf,
@@ -822,7 +729,6 @@ impl Wal {
                 seqs[seqs.len() - 1],
                 &seqs,
             );
-            drop(g);
             self.core.append_frame(&buf[..n])?;
         }
         self.core
@@ -862,7 +768,8 @@ impl Wal {
             .map(|t| (self.core.cfg.now)() - t.as_millis() as i64)
             .unwrap_or(0);
 
-        let (slots, names, good_offset) = scan_bytes(&data, ttl_cutoff)?;
+        let cap = self.core.cfg.max_cap;
+        let (mut slots, names, good_offset) = scan_bytes(&data, ttl_cutoff, cap)?;
 
         // Materialize into the sym table.
         let mut sym = self.sym.write().unwrap();
@@ -878,38 +785,19 @@ impl Wal {
         let mut ids: Vec<u32> = slots.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
-            let live = &slots[&id];
             let (stream, consumer) = match names.get(&id) {
                 Some(n) => n.clone(),
                 None => continue,
             };
-            let mut seqs: Vec<u64> = live.keys().copied().collect();
-            seqs.sort_unstable();
-            let mut set = HashMap::with_capacity(seqs.len());
-            let mut fifo = Vec::with_capacity(seqs.len());
-            let mut oldest = 0i64;
-            for &seq in &seqs {
-                let ts = live[&seq];
-                set.insert(seq, ts);
-                fifo.push(seq);
-                if oldest == 0 || ts < oldest {
-                    oldest = ts;
-                }
-            }
+            let live = LiveSet::restored(cap, slots.remove(&id).unwrap_or_default());
             let slot = Arc::new(WalSlot {
                 slot_id: id,
                 stream: stream.clone(),
                 consumer: consumer.clone(),
                 registered_at: SystemTime::now(),
                 core: self.core.clone(),
-                min_seq: AtomicU64::new(seqs.first().copied().unwrap_or(0)),
-                max_seq: AtomicU64::new(seqs.last().copied().unwrap_or(0)),
-                inner: Mutex::new(SlotInner {
-                    set,
-                    fifo,
-                    oldest_ts: oldest,
-                    tombed: false,
-                }),
+                bounds: Bounds::of(&live),
+                live: Mutex::new(live),
             });
             sym.by_name
                 .insert(slot_key(&stream, &consumer), slot.clone());
@@ -942,6 +830,7 @@ pub(crate) type LiveMap = HashMap<u64, i64>;
 pub(crate) fn scan_bytes(
     data: &[u8],
     ttl_cutoff: i64,
+    cap: usize,
 ) -> Result<(HashMap<u32, LiveMap>, HashMap<u32, (String, String)>, i64), StoreError> {
     let mut slots: HashMap<u32, LiveMap> = HashMap::new();
     let mut names: HashMap<u32, (String, String)> = HashMap::new();
@@ -977,6 +866,9 @@ pub(crate) fn scan_bytes(
         apply_replay(&mut slots, &mut names, &d, ttl_cutoff);
         pos = frame_end;
         good = pos as i64;
+    }
+    for live in slots.values_mut() {
+        keep_newest(live, cap);
     }
     Ok((slots, names, good))
 }

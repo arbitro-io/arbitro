@@ -41,7 +41,7 @@ impl Wal {
             .filter(|t| !t.is_zero())
             .map(|t| (self.core.cfg.now)() - t.as_millis() as i64)
             .unwrap_or(0);
-        let (slots, names, _good) = scan_bytes(&data, ttl_cutoff)?;
+        let (slots, names, _good) = scan_bytes(&data, ttl_cutoff, self.core.cfg.max_cap)?;
 
         // Write compacted content to a temp file in the same dir.
         let tmp_path = self.core.dir.join("ackstore.log.compact");
