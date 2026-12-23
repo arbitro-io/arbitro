@@ -1,5 +1,5 @@
 /target
-*.txt
+/*.txt
 *.log
 .claude/
 .private/

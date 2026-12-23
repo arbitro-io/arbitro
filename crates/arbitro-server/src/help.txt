@@ -1,0 +1,60 @@
+High-performance message broker.
+
+USAGE: arbitro-server [OPTIONS]
+
+OPTIONS:
+  -V, --version      Print version and exit
+  -h, --help         Print this help and exit
+      --healthcheck  Ask the broker at ARBITRO_HEALTH_LISTEN: exits 0 if it is alive
+
+Everything is set by environment variables. An empty one is not set, and one
+that cannot be understood stops the start.
+
+NETWORK
+  ARBITRO_LISTEN                      Listen address (default: 0.0.0.0:9898)
+  ARBITRO_TLS_CERT, ARBITRO_TLS_KEY   PEM paths; both or none (default: plain TCP)
+  ARBITRO_HEALTH_LISTEN               HTTP address of /health and /ready (default: off)
+  ARBITRO_METRICS_LISTEN              HTTP address of /metrics (default: off)
+  ARBITRO_MAX_CONNECTIONS             Connections at once (default: 10000)
+  ARBITRO_MAX_FRAME_SIZE              Bytes of a frame (default: 67108864 = 64 MiB)
+  ARBITRO_MAX_OPS_PER_SEC             Frames per second per connection (default: 0 = unlimited)
+  ARBITRO_WRITE_BUFFER_CAP            Frames queued per connection (default: 8192)
+  ARBITRO_IDLE_TIMEOUT                Seconds (default: 300)
+  ARBITRO_KEEPALIVE_INTERVAL          Seconds between pings (default: 30, 0 = never)
+  ARBITRO_DRAIN_STALL_EVICT_MS        Give up on a client that reads nothing (default: 5000, 0 = never)
+  ARBITRO_SHUTDOWN_TIMEOUT            Seconds a stop may take (default: 10)
+
+WHO MAY CONNECT
+  ARBITRO_AUTH_TOKEN                  One token for everybody (default: none)
+  ARBITRO_AUTH_USERS                  user:token:permissions;... of publish, consume, admin
+
+STORAGE
+  ARBITRO_DATA_DIR                    Directory (default: ./data)
+  ARBITRO_FSYNC_POLICY                none (default) or every: nothing is confirmed before it is on disk
+  ARBITRO_SHARDS                      (default: as the data has, or one per CPU)
+  ARBITRO_CHANNEL_CAPACITY            Commands queued per shard (default: 4096)
+  ARBITRO_MAX_FEED_PER_CYCLE          Messages read before they are sent (default: 256)
+
+PER CONNECTION, 0 = unlimited
+  ARBITRO_MAX_STREAMS_PER_CONN        Streams it may create (default: 1000)
+  ARBITRO_MAX_CONSUMERS_PER_CONN      Consumers it may create (default: 1000)
+  ARBITRO_MAX_CRONS_PER_CONN          Crons it may create (default: 1000)
+  ARBITRO_MAX_SUBSCRIPTIONS_PER_CONN  Subscriptions it may hold (default: 10000)
+
+LOG
+  ARBITRO_LOG                         Filter, as RUST_LOG (default: info). SIGHUP: details on and off
+  ARBITRO_LOG_FORMAT                  text (default) or json
+  ARBITRO_METRICS_INTERVAL            Seconds between summaries (default: 5, 0 = never)
+
+CLUSTER, in a build with the 'cluster' feature
+  ARBITRO_CLUSTER_PEERS               1@ip:port,2@ip:port,3@ip:port (default: none, no cluster)
+  ARBITRO_CLUSTER_NODE_ID             Which of them this node is (default: 1)
+  ARBITRO_CLUSTER_LISTEN              Address for the other nodes (default: 0.0.0.0:9900)
+  ARBITRO_CLUSTER_TLS_CERT, _KEY, _CA PEM paths; all or none (default: plain TCP)
+  ARBITRO_CLUSTER_TLS_PEER_MAP        name-in-the-certificate=id,... (default: peer-<id>)
+  ARBITRO_CLUSTER_STRICT_FROM         0: without TLS, take frames from any address
+  ARBITRO_CLUSTER_MAX_FRAME_SIZE      Bytes (default: 67108864)
+  ARBITRO_CLUSTER_MAX_INBOUND_CONNS   (default: 256)
+  ARBITRO_CLUSTER_MAX_FRAMES_PER_SEC  Per connection (default: 0 = unlimited)
+  ARBITRO_CLUSTER_JAIL_COOLDOWN_MS    How long an offender is refused (default: 2000)
+  ARBITRO_CLUSTER_IDLE_TIMEOUT_MS     (default: 30000)
