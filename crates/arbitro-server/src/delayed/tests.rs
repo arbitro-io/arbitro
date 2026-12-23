@@ -52,6 +52,14 @@ fn one_stream_cannot_take_the_room_of_the_others() {
     journal.append(NOW, &entry(2, b"p")).expect("stream 1 took the room of stream 2");
 }
 
+/// A workflow has one waiting for each instance with a timeout.
+#[test]
+fn a_stream_has_room_for_many() {
+    let mut journal = DelayedJournal::default();
+    let refused = (0..100_000).position(|_| journal.append(NOW, &entry(1, b"p")).is_err());
+    assert_eq!(refused, None);
+}
+
 /// AUDIT P2-4. What waits is in memory.
 #[test]
 fn there_is_a_byte_budget() {

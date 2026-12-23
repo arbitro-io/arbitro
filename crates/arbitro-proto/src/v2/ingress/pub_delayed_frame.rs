@@ -35,6 +35,9 @@ pub struct PubDelayedBody {
 pub const PUB_DELAYED_BODY_FIXED: usize = core::mem::size_of::<PubDelayedBody>();
 const _: () = assert!(PUB_DELAYED_BODY_FIXED == 16);
 
+/// Seven days. The broker refuses a message for later than that.
+pub const MAX_DELAY_MS: u64 = 604_800_000;
+
 /// DST view over an entire PUB-DELAYED frame (header + body + tail).
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]

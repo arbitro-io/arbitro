@@ -13,17 +13,19 @@ use tokio::sync::Notify;
 use super::log::{DelayedLog, Record};
 use crate::config::FsyncPolicy;
 
-/// Seven days. A message for later than that is a mistake of its publisher.
-pub const MAX_DELAY_MS: u64 = 604_800_000;
+pub use arbitro_proto::v2::ingress::pub_delayed_frame::MAX_DELAY_MS;
 
 /// Messages that may wait at once, of all streams.
-pub const MAX_PENDING_DELAYED: usize = 100_000;
+pub const MAX_PENDING_DELAYED: usize = 500_000;
 
 /// And of one stream, so that it cannot take the room of the others.
-pub const MAX_PENDING_DELAYED_PER_STREAM: usize = MAX_PENDING_DELAYED / 16;
+pub const MAX_PENDING_DELAYED_PER_STREAM: usize = MAX_PENDING_DELAYED / 4;
 
-/// Subject and payload bytes that may wait: they are held in memory.
+/// Memory for the messages that wait.
 pub const MAX_PENDING_DELAYED_BYTES: usize = 256 << 20;
+
+/// What one takes besides its subject and payload.
+const OVERHEAD: usize = 128;
 
 /// Why a message may not wait.
 #[derive(Debug)]
@@ -69,6 +71,10 @@ impl Waiting {
 
     pub fn size(&self) -> usize {
         self.bytes.len()
+    }
+
+    fn held(&self) -> usize {
+        self.size() + OVERHEAD
     }
 }
 
@@ -122,7 +128,7 @@ impl DelayedJournal {
             return Err(DelayedAppendError::DelayTooLarge);
         }
         let of_stream = self.by_stream.get(&entry.stream_id).copied().unwrap_or(0);
-        let bytes = self.bytes + entry.subject.len() + entry.payload.len();
+        let bytes = self.bytes + entry.subject.len() + entry.payload.len() + OVERHEAD;
         if self.waiting.len() >= MAX_PENDING_DELAYED
             || of_stream >= MAX_PENDING_DELAYED_PER_STREAM
             || bytes > MAX_PENDING_DELAYED_BYTES
@@ -189,13 +195,13 @@ impl DelayedJournal {
     fn hold(&mut self, entry: &EntryRef<'_>, record: Record) {
         let message = Waiting::new(entry, record);
         *self.by_stream.entry(message.stream_id).or_default() += 1;
-        self.bytes += message.size();
+        self.bytes += message.held();
         self.waiting.insert((message.deliver_at_ms, self.came), message);
         self.came += 1;
     }
 
     fn uncount(&mut self, message: &Waiting) {
-        self.bytes -= message.size();
+        self.bytes -= message.held();
         if let Some(of_stream) = self.by_stream.get_mut(&message.stream_id) {
             *of_stream -= 1;
             if *of_stream == 0 {
