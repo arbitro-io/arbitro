@@ -140,6 +140,22 @@ fn an_emptied_store_goes_on_numbering() {
     });
 }
 
+#[test]
+fn seqs_can_be_skipped_but_not_given_out_twice() {
+    each_store(|store| {
+        fill(store, BIG, &[(7, 1); 4]);
+        store.skip_to(9);
+        assert_eq!(store.info().last_seq, 8);
+        fill(store, BIG, &[(7, 1); 4]);
+        store.skip_to(3);
+        fill(store, BIG, &[(7, 1)]);
+        assert_eq!(live(store), [1, 2, 3, 4, 9, 10, 11, 12, 13]);
+        assert_eq!(store.seek(5), Some(9));
+        assert!(store.tombstone_at(10));
+        assert!(!store.tombstone_at(6));
+    });
+}
+
 /// Seqs of messages that died behind one that lives on are forgotten too.
 #[test]
 fn one_old_message_does_not_keep_every_later_seq() {

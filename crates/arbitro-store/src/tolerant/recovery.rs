@@ -44,6 +44,9 @@ impl TolerantStore {
             offset = record.end();
             records.push(record);
         }
+        if map.get(offset) == Some(&MAGIC) {
+            tracing::warn!(segment = first_seq, offset, "tolerant store: a record is damaged — it and what follows it in its segment are lost");
+        }
         if records.is_empty() {
             return Ok(());
         }

@@ -369,6 +369,10 @@ impl Store for TolerantStore {
         self.seal_active()
     }
 
+    fn skip_to(&mut self, seq: u64) {
+        self.index.advance_next_seq(seq);
+    }
+
     fn info(&self) -> StoreInfo {
         self.index.info()
     }

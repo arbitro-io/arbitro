@@ -20,12 +20,27 @@ impl CommandWorker {
         let loaded = self.load_stream_lifecycle();
         if loaded.is_ok() {
             self.replay_mode = false;
+            self.skip_lost_seqs();
             // Trims are not persisted: apply them before anyone subscribes.
             while self.sweep_retention() != SWEEP_INTERVAL {}
             self.outbox.snapshot_due();
             self.tell_drain();
         }
         let _ = reply.send(loaded);
+    }
+
+    /// A power cut can take messages and leave what is on record about them. A
+    /// seq given out twice would count as acked, or as from before its stream.
+    fn skip_lost_seqs(&self) {
+        let births = self.stream_retention.values().map(|r| r.created_at_seq);
+        let progress = self.names.progress_snapshot();
+        let acked = progress.iter().filter(|(consumer, ..)| {
+            let stream = self.names.consumer_stream(*consumer);
+            stream.is_some_and(|s| self.stream_retention.contains_key(&s))
+        });
+        let ends = acked.flat_map(|(_, _, slices)| slices.values().map(|done| done + 1));
+        let next = births.chain(ends).max().unwrap_or(0);
+        self.store.lock().skip_to(next);
     }
 
     pub(super) fn save_stream_lifecycle(&self) {

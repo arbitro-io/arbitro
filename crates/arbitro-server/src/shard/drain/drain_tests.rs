@@ -80,6 +80,9 @@ impl Store for Watched {
     fn reclaim(&mut self) -> u64 {
         self.0.reclaim()
     }
+    fn skip_to(&mut self, seq: u64) {
+        self.0.skip_to(seq)
+    }
     fn info(&self) -> StoreInfo {
         self.1.looks.fetch_add(1, Ordering::Relaxed);
         self.0.info()

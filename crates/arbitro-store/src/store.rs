@@ -222,6 +222,9 @@ pub trait Store: Send + Sync {
     /// how many messages were forgotten: call again until it is 0.
     fn reclaim(&mut self) -> u64;
 
+    /// Give out no seq below `seq` from now on.
+    fn skip_to(&mut self, seq: u64);
+
     /// Current stats. Messages and bytes count what is live.
     fn info(&self) -> StoreInfo;
 
