@@ -67,6 +67,11 @@ pub enum ErrorCode {
     /// "I know it but won't service it in this build". Used for protocol
     /// surface that is reserved but not implemented. L2.
     Unimplemented = 0x0503,
+
+    // 0x06xx — Cron
+    /// The cron's expression or time zone cannot be read, or names a time
+    /// that never comes. Nothing was created.
+    InvalidSchedule = 0x0601,
 }
 
 impl ErrorCode {
@@ -101,6 +106,8 @@ impl ErrorCode {
             0x0501 => Some(Self::ServerShuttingDown),
             0x0502 => Some(Self::InternalError),
             0x0503 => Some(Self::Unimplemented),
+
+            0x0601 => Some(Self::InvalidSchedule),
 
             _ => None,
         }

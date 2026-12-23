@@ -1,175 +1,145 @@
+//! Crons against a live broker: who gets a fire, when, and until when.
+
 mod test_helper;
-use test_helper::TestServerBuilder;
+use test_helper::{TestServer, TestServerBuilder};
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use arbitro_client_tokio::{ClientConfig, ReconnectPolicy};
+use arbitro_client_tokio::cron::{CronBuilder, CronContext, CronHandle};
+use arbitro_client_tokio::{Client, ClientConfig, ClientError, ReconnectPolicy};
+use arbitro_proto::error::ErrorCode;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::time::timeout;
 
-// ══════════════════════════════════════════════════════════════════════════════
-// 1. Basic cron — register, receive fire, verify
-// ══════════════════════════════════════════════════════════════════════════════
+const EVERY_SECOND: &[u8] = b"* * * * * *";
 
-#[tokio::test(flavor = "multi_thread")]
-async fn cron_basic_fire() {
-    let mut server = TestServerBuilder::new().spawn().await;
+type Fires = UnboundedReceiver<CronContext>;
+
+/// Run `cron` with a handler that reports each fire and ends at once.
+async fn report(cron: CronBuilder<'_>, to: UnboundedSender<CronContext>) -> CronHandle {
+    let handler = move |fire| {
+        to.send(fire).unwrap();
+        async {}
+    };
+    cron.run(handler).await.expect("create cron")
+}
+
+/// The same with a handler that never ends.
+async fn report_and_hang(cron: CronBuilder<'_>) -> (Fires, CronHandle) {
+    let (to, fires) = unbounded_channel();
+    let handler = move |fire| {
+        to.send(fire).unwrap();
+        std::future::pending()
+    };
+    (fires, cron.run(handler).await.expect("create cron"))
+}
+
+async fn next(fires: &mut Fires) -> CronContext {
+    timeout(Duration::from_secs(10), fires.recv()).await.expect("no fire").unwrap()
+}
+
+async fn broker() -> (TestServer, Client) {
+    let server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
-
-    let fire_count = Arc::new(AtomicU64::new(0));
-    let fc = fire_count.clone();
-
-    let cron = client
-        .cron(b"test-basic")
-        .every(b"* * * * * *") // every second
-        .run(move |_ctx| {
-            let fc = fc.clone();
-            async move {
-                fc.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-        .await
-        .expect("create cron");
-
-    // Wait 4 seconds — should fire at least 2 times (1s cron, 4s window)
-    tokio::time::sleep(Duration::from_secs(4)).await;
-
-    let fires = fire_count.load(Ordering::Relaxed);
-    assert!(fires >= 2, "expected ≥2 fires, got {fires}");
-
-    cron.stop().await.unwrap();
-    server.shutdown().await;
+    (server, client)
 }
 
-// ══════════════════════════════════════════════════════════════════════════════
-// 2. Queue semantics — 10 workers, only 1 receives each fire
-// ══════════════════════════════════════════════════════════════════════════════
-
 #[tokio::test(flavor = "multi_thread")]
-async fn cron_10_workers_single_delivery() {
-    let mut server = TestServerBuilder::new().spawn().await;
-
-    // 10 workers all register the same cron name
-    let total_fires = Arc::new(AtomicU64::new(0));
-    let mut handles = Vec::new();
-    let mut clients = Vec::new();
-
-    for _i in 0..10 {
+async fn each_fire_goes_to_one_of_the_workers() {
+    let server = TestServerBuilder::new().spawn().await;
+    let (to, mut fires) = unbounded_channel();
+    let mut workers = Vec::new();
+    for _ in 0..10 {
         let client = server.connect().await;
-        let tf = total_fires.clone();
-
-        let cron = client
-            .cron(b"shared-job")
-            .every(b"* * * * * *") // every second
-            .run(move |_ctx| {
-                let tf = tf.clone();
-                async move {
-                    tf.fetch_add(1, Ordering::Relaxed);
-                }
-            })
-            .await
-            .expect("create cron");
-
-        handles.push(cron);
-        clients.push(client);
+        let cron = client.cron(b"shared").every(EVERY_SECOND);
+        let handle = report(cron, to.clone()).await;
+        workers.push((client, handle));
     }
-
-    // Wait 5 seconds — cron should fire ~5 times
-    tokio::time::sleep(Duration::from_secs(5)).await;
-
-    let fires = total_fires.load(Ordering::Relaxed);
-
-    // Key invariant: each fire goes to exactly ONE worker.
-    // With 5 seconds and 1 fire/sec, we expect ~5 total fires across
-    // all 10 workers combined (NOT 50 — that would mean all 10 got each fire).
-    assert!(
-        (3..=7).contains(&fires),
-        "expected 3-7 total fires (one worker per fire), got {fires}. \
-         If {fires} ≈ 50, the broker is delivering to ALL workers (fanout bug)."
-    );
-
-    for h in &handles {
-        h.stop().await.unwrap();
+    // Were it sent to all of them, a count would come more than once.
+    for count in 1..=3 {
+        let fire = next(&mut fires).await;
+        assert_eq!((fire.name.as_str(), fire.fire_count), ("shared", count));
     }
-    server.shutdown().await;
+    for (_, handle) in &workers {
+        handle.stop().await.unwrap();
+    }
 }
 
-// ══════════════════════════════════════════════════════════════════════════════
-// 3. Reconnect — server dies, restarts on same port, crons resume firing
-// ══════════════════════════════════════════════════════════════════════════════
-
 #[tokio::test(flavor = "multi_thread")]
-async fn cron_survives_server_restart() {
-    // Phase 1: start server, register cron, verify it fires. `spawn()`
-    // binds `:0` and hands the live listener to the server (no
-    // drop-and-rebind TOCTOU); the restart reuses the reported address.
+async fn a_cron_goes_on_after_the_broker_restarts() {
     let mut server = TestServerBuilder::new().spawn().await;
     let addr = server.addr.clone();
-
-    let fire_count = Arc::new(AtomicU64::new(0));
-    let fc = fire_count.clone();
-
-    let client = {
-        let cfg = ClientConfig {
-            addr: addr.clone(),
-            reconnect: ReconnectPolicy {
-                base: Duration::from_millis(100),
-                cap: Duration::from_millis(500),
-                max_attempts: Some(30),
-            },
-            ..ClientConfig::default()
-        };
-        let mut c = None;
-        for _ in 0..100 {
-            if let Ok(cl) = arbitro_client_tokio::Client::connect(cfg.clone()).await {
-                c = Some(cl);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        c.expect("initial connect")
+    let reconnect = ReconnectPolicy {
+        base: Duration::from_millis(100),
+        cap: Duration::from_millis(500),
+        max_attempts: Some(30),
     };
+    let client =
+        server.connect_with_config(ClientConfig { reconnect, ..ClientConfig::default() }).await;
+    let (to, mut fires) = unbounded_channel();
+    let _cron = report(client.cron(b"restarted").every(EVERY_SECOND), to).await;
+    next(&mut fires).await;
 
-    let _cron = client
-        .cron(b"reconnect-test")
-        .every(b"*/2 * * * * *")
-        .run(move |_ctx| {
-            let fc = fc.clone();
-            async move {
-                fc.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-        .await
-        .expect("create cron");
-
-    // Let it fire at least once (every 2s, wait 5s for margin).
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let before_restart = fire_count.load(Ordering::Relaxed);
-    assert!(
-        before_restart >= 1,
-        "expected ≥1 fires before restart, got {before_restart}"
-    );
-
-    // Phase 2: kill server.
     server.shutdown().await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    while fires.try_recv().is_ok() {}
+    let _server = TestServerBuilder::new().spawn_on(&addr).await;
+    assert_eq!(next(&mut fires).await.fire_count, 1, "the new broker counts from the start");
+}
 
-    // Phase 3: restart server on same port.
-    let mut server2 = TestServerBuilder::new().spawn_on(&addr).await;
+/// `tz` was stored and listed, and the schedule was read as UTC.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cron_follows_the_clock_of_its_zone() {
+    let (_server, client) = broker().await;
+    let hours = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() / 3600;
+    // Five hours ahead of UTC all year; the next hour too, should this one end.
+    let every = format!("* * {},{} * * *", (hours + 5) % 24, (hours + 6) % 24);
+    let (to, mut fires) = unbounded_channel();
+    let cron = client.cron(b"abroad").every(every.as_bytes()).tz(b"Etc/GMT-5");
+    let _cron = report(cron, to).await;
+    next(&mut fires).await;
+}
 
-    // Wait for client to reconnect + re-register cron + fires to resume.
-    // Reconnect + handshake + CreateCron round-trip can take 1-2s.
-    // Cron fires every 2s, so 8s gives 3-4 chances.
-    tokio::time::sleep(Duration::from_secs(8)).await;
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_nobody_can_follow_is_refused() {
+    let (_server, client) = broker().await;
+    for (every, tz) in [("* * * * * *", "Mars/Olympus"), ("never", "UTC"), ("61 * * * *", "UTC")] {
+        let cron = client.cron(b"odd").every(every.as_bytes()).tz(tz.as_bytes());
+        let answer = cron.run(|_| async {}).await;
+        let refused = matches!(answer, Err(ClientError::Broker { code: ErrorCode::InvalidSchedule }));
+        assert!(refused, "{every} in {tz}: {answer:?}");
+    }
+}
 
-    let after_restart = fire_count.load(Ordering::Relaxed);
-    let new_fires = after_restart - before_restart;
-    assert!(
-        new_fires >= 1,
-        "expected ≥1 new fires after server restart, got {new_fires} \
-         (total: {after_restart}, before: {before_restart}). \
-         Cron did not resume after reconnect."
-    );
+/// It was let go after one interval, while the handler was still at work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fire_waits_until_the_one_before_it_ended() {
+    let (_server, client) = broker().await;
+    let (mut fires, _cron) = report_and_hang(client.cron(b"alone").every(EVERY_SECOND)).await;
+    next(&mut fires).await;
+    let second = timeout(Duration::from_millis(3500), fires.recv()).await;
+    assert!(second.is_err(), "two handlers at once");
+}
 
-    server2.shutdown().await;
+#[tokio::test(flavor = "multi_thread")]
+async fn fires_overlap_when_they_may_and_a_late_handler_is_given_up() {
+    let (_server, client) = broker().await;
+    let overlapping = client.cron(b"crowd").every(EVERY_SECOND).overlap(true);
+    let late = client.cron(b"late").every(EVERY_SECOND).timeout_ms(1000);
+    let ((mut crowd, _one), (mut again, _two)) =
+        tokio::join!(report_and_hang(overlapping), report_and_hang(late));
+    for fires in [&mut crowd, &mut again] {
+        next(fires).await;
+        assert_eq!(next(fires).await.fire_count, 2);
+    }
+}
+
+/// The default limit is 1000 for one connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cron_that_was_stopped_does_not_count() {
+    let (_server, client) = broker().await;
+    for i in 0..1001 {
+        let cron = client.cron(b"again").every(b"0 0 1 1 *").run(|_| async {}).await;
+        let cron = cron.unwrap_or_else(|e| panic!("cron {i}: {e}"));
+        cron.stop().await.unwrap();
+    }
 }

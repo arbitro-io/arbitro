@@ -8,7 +8,7 @@ description = "Pure-tokio Arbitro client built on arbitro-kit primitives (Mpsc, 
 
 [features]
 default = []
-tls = ["tokio-rustls", "rustls", "webpki-roots"]
+tls = ["tokio-rustls", "webpki-roots"]
 # JSON helpers on StepContext (json_or_default / json_merge / json_replace).
 # Off by default: the workflow context is opaque bytes and JSON is only one
 # way to use it, so serde stays out of the graph unless asked for.
@@ -16,7 +16,6 @@ json = ["serde", "serde_json"]
 
 [dependencies]
 arbitro-proto      = { path = "../arbitro-proto" }
-arbitro-engine-v2  = { workspace = true }
 arbitro-kit        = { path = "../../../arbitro-kit", features = ["tokio"] }
 tokio         = { workspace = true }
 tokio-util    = { version = "0.7", features = ["rt"] }
@@ -28,9 +27,8 @@ foldhash      = "0.1"
 thiserror     = "1"
 
 # TLS (optional — enable with `features = ["tls"]`)
-tokio-rustls  = { version = "0.26", optional = true }
-rustls        = { version = "0.23", optional = true, default-features = false, features = ["std", "tls12", "ring"] }
-webpki-roots  = { version = "0.26", optional = true }
+tokio-rustls  = { workspace = true, optional = true }
+webpki-roots  = { version = "1", optional = true }
 
 # JSON step helpers (optional — enable with `features = ["json"]`)
 serde         = { version = "1", optional = true }

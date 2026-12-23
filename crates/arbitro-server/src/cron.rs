@@ -2,29 +2,31 @@
 //!
 //! Cron jobs live entirely in memory. When a client calls `CreateCron`,
 //! the broker registers the schedule and the originating connection.
-//! A background task (`cron_loop`) ticks every second, fires mature
+//! A background task (`cron_loop`) looks every second, fires mature
 //! jobs by sending a `CronFire` frame to exactly one registered worker
-//! (round-robin), and waits for a `CronAck` before allowing the next
-//! fire.
+//! (round-robin), and unless the job allows overlaps waits for a `CronAck`
+//! before the next fire.
 //!
 //! Multiple connections can register the same cron name — the name is
 //! the dedup key. The broker picks one worker per fire (queue semantics).
 //! On disconnect, the connection is removed from the worker list. If
 //! the list empties, the slot is removed.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use arbitro_proto::wire::cron::{encode_cron_fire, CreateCronBody, CronInfo};
 use bytes::Bytes;
 use croner::Cron;
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::transport::registry::ConnectionRegistry;
-use arbitro_proto::wire::cron::{encode_cron_fire, CronInfo};
-
-use chrono::Utc;
 
 /// SEC-7: hard cap on distinct cron names in the registry, to bound
 /// memory in the face of a client hammering CreateCron with unique names.
@@ -33,101 +35,78 @@ const MAX_CRON_SLOTS: usize = 10_000;
 /// cron slot.
 const MAX_WORKERS_PER_SLOT: usize = 1_000;
 
-/// ROB-20: default handler timeout applied when the client requests
-/// `timeout_ms == 0` (no timeout). Without this, a stuck worker holds
-/// `running = true` forever and starves the slot's fire cycle.
+/// ROB-20: for a client that asks for no timeout. A worker that hangs would
+/// hold the job forever.
 const DEFAULT_TIMEOUT_MS: u32 = 3_600_000; // 1 hour
+
+/// Why a cron was not created.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CronRefused {
+    /// Nobody can follow it. The text says why.
+    Schedule(String),
+    /// SEC-7: the broker has all the crons, or this one all the workers, that
+    /// it may have.
+    Full,
+}
+
+// ── Schedule ────────────────────────────────────────────────────────────────
+
+/// When a job runs, by the clock of its zone.
+struct Schedule {
+    cron: Cron,
+    zone: TimeZone,
+}
+
+impl Schedule {
+    fn parse(every: &str, tz: Option<&str>) -> Result<Self, String> {
+        let cron = every.parse().map_err(|e| format!("schedule '{every}': {e}"))?;
+        let zone = match tz {
+            None | Some("") => TimeZone::UTC,
+            Some(name) => TimeZone::get(name).map_err(|e| e.to_string())?,
+        };
+        Ok(Self { cron, zone })
+    }
+
+    /// `None`: never again.
+    fn after(&self, time: Timestamp) -> Option<Timestamp> {
+        let time = time.to_zoned_datetime(self.zone.clone());
+        let next = self.cron.find_next_occurrence(&time, false).ok()?;
+        Some(next.timestamp())
+    }
+}
 
 // ── CronSlot ────────────────────────────────────────────────────────────────
 
+/// A fire whose handler did not answer yet.
+struct Running {
+    conn_id: u64,
+    since: Instant,
+}
+
 /// A single cron schedule with its worker pool.
 struct CronSlot {
-    /// Parsed cron expression.
-    cron: Cron,
-    /// Original cron expression string (for ListCrons).
+    schedule: Schedule,
+    /// As the client wrote them, for ListCrons.
     every: String,
-    /// Optional timezone string.
     tz: Option<String>,
-    /// Handler timeout (0 = no timeout).
-    timeout_ms: u32,
+    timeout: Duration,
     /// Whether concurrent fires are allowed.
     overlap: bool,
     /// Registered worker connections.
     connections: Vec<u64>,
     /// Round-robin cursor.
     cursor: usize,
-    /// Whether a fire is currently in-flight (awaiting CronAck).
-    running: bool,
-    /// When the running fire was sent (for timeout).
-    running_since: Option<Instant>,
-    /// Connection that received the current in-flight fire.
-    running_conn: Option<u64>,
-    /// Next scheduled fire time.
-    next_fire: Option<Instant>,
+    /// The last fire.
+    running: Option<Running>,
+    next_fire: Option<Timestamp>,
     /// Monotonic fire counter.
     fire_count: u64,
-    /// Whether the cron is paused.
-    paused: bool,
 }
 
 impl CronSlot {
-    fn new(
-        cron: Cron,
-        every: String,
-        tz: Option<String>,
-        timeout_ms: u32,
-        overlap: bool,
-        conn_id: u64,
-    ) -> Self {
-        // ROB-20: timeout_ms == 0 means "no timeout" on the wire, but
-        // that lets a stuck worker wedge the slot forever. Enforce a
-        // sane default instead.
-        let timeout_ms = if timeout_ms == 0 {
-            DEFAULT_TIMEOUT_MS
-        } else {
-            timeout_ms
-        };
-        let mut slot = Self {
-            cron,
-            every,
-            tz,
-            timeout_ms,
-            overlap,
-            connections: vec![conn_id],
-            cursor: 0,
-            running: false,
-            running_since: None,
-            running_conn: None,
-            next_fire: None,
-            fire_count: 0,
-            paused: false,
-        };
-        slot.schedule_next();
-        slot
-    }
-
-    /// Compute the next fire instant from now.
-    fn schedule_next(&mut self) {
-        let now_chrono = Utc::now();
-        match self.cron.find_next_occurrence(&now_chrono, false) {
-            Ok(next) => {
-                let delta = next.signed_duration_since(now_chrono);
-                let dur_ms = delta.num_milliseconds().max(100) as u64;
-                self.next_fire = Some(Instant::now() + Duration::from_millis(dur_ms));
-            }
-            Err(_) => {
-                self.next_fire = None;
-            }
-        }
-    }
-
     /// Pick the next worker connection (round-robin).
     fn next_worker(&mut self) -> Option<u64> {
-        if self.connections.is_empty() {
-            return None;
-        }
-        self.cursor %= self.connections.len();
-        let conn = self.connections[self.cursor];
+        let conn = *self.connections.get(self.cursor).or(self.connections.first())?;
         self.cursor = (self.cursor + 1) % self.connections.len();
         Some(conn)
     }
@@ -135,52 +114,42 @@ impl CronSlot {
     /// Remove a connection from the worker list.
     fn remove_connection(&mut self, conn_id: u64) {
         self.connections.retain(|&c| c != conn_id);
-        if self.cursor > 0 && self.cursor >= self.connections.len() {
-            self.cursor = 0;
-        }
-        // If the running fire was assigned to this connection, clear running.
-        if self.running_conn == Some(conn_id) {
-            self.running = false;
-            self.running_since = None;
-            self.running_conn = None;
-        }
+        self.answered(conn_id);
     }
 
-    /// Check if the running fire has timed out.
-    fn check_timeout(&mut self) -> bool {
-        if !self.running || self.timeout_ms == 0 {
-            return false;
+    /// `conn_id` is not at work anymore. Another one may be: whoever was given
+    /// up on can still answer.
+    fn answered(&mut self, conn_id: u64) {
+        self.running.take_if(|running| running.conn_id == conn_id);
+    }
+
+    /// Who runs the job now, if it is time and nobody else is at it.
+    fn fire(&mut self, name: &Bytes, now: Timestamp) -> Option<(u64, Bytes)> {
+        let due = self.next_fire.filter(|due| *due <= now)?;
+        self.next_fire = self.schedule.after(now);
+        if self.running.take_if(|running| running.since.elapsed() >= self.timeout).is_some() {
+            warn!(?name, "cron handler timed out");
         }
-        if let Some(since) = self.running_since {
-            if since.elapsed() > Duration::from_millis(self.timeout_ms as u64) {
-                warn!(
-                    name = %self.every,
-                    conn = ?self.running_conn,
-                    "cron fire timed out, clearing running state"
-                );
-                self.running = false;
-                self.running_since = None;
-                self.running_conn = None;
-                return true;
-            }
+        if self.running.is_some() && !self.overlap {
+            debug!(?name, "cron fire skipped, the one before it runs");
+            return None;
         }
-        false
+        let conn_id = self.next_worker()?;
+        self.fire_count += 1;
+        self.running = Some(Running { conn_id, since: Instant::now() });
+        let due_ms = due.as_millisecond().max(0) as u64;
+        debug!(?name, conn_id, fire_count = self.fire_count, "cron fired");
+        // Seq 0: nobody asked for it.
+        Some((conn_id, encode_cron_fire(0, name, due_ms, self.fire_count)))
     }
 }
 
 // ── CronRegistry ────────────────────────────────────────────────────────────
 
 /// Thread-safe registry of all active cron jobs.
+#[derive(Default)]
 pub struct CronRegistry {
     inner: Mutex<HashMap<Bytes, CronSlot>>,
-}
-
-impl Default for CronRegistry {
-    fn default() -> Self {
-        Self {
-            inner: Mutex::new(HashMap::new()),
-        }
-    }
 }
 
 impl CronRegistry {
@@ -189,60 +158,55 @@ impl CronRegistry {
     }
 
     /// Register a cron job. If the name already exists, just add the
-    /// connection to the worker pool.
-    pub fn create(
-        &self,
-        name: Bytes,
-        every: &str,
-        tz: Option<String>,
-        timeout_ms: u32,
-        overlap: bool,
-        conn_id: u64,
-    ) -> Result<(), String> {
-        let cron = Cron::new(every)
-            .with_seconds_optional()
-            .parse()
-            .map_err(|e| format!("invalid cron expression: {e}"))?;
+    /// connection to the worker pool. `false`: it was in it.
+    pub fn create(&self, asked: CreateCronBody, conn_id: u64) -> Result<bool, CronRefused> {
+        let CreateCronBody { name, every, tz, timeout_ms, overlap } = asked;
+        let schedule = Schedule::parse(&every, tz.as_deref()).map_err(CronRefused::Schedule)?;
+        let Some(next_fire) = schedule.after(Timestamp::now()) else {
+            return Err(CronRefused::Schedule(format!("schedule '{every}' never comes")));
+        };
 
         let mut map = self.inner.lock();
-        if let Some(slot) = map.get_mut(&name) {
-            // Name exists — add connection as another worker.
-            if !slot.connections.contains(&conn_id) {
-                // SEC-7: bound the worker pool per slot.
-                if slot.connections.len() >= MAX_WORKERS_PER_SLOT {
-                    return Err(format!(
-                        "cron '{}' already has the maximum of {} workers",
-                        String::from_utf8_lossy(&name),
-                        MAX_WORKERS_PER_SLOT
-                    ));
+        let slots = map.len();
+        match map.entry(Bytes::from(name)) {
+            Entry::Occupied(mut slot) => {
+                let workers = &mut slot.get_mut().connections;
+                if workers.contains(&conn_id) {
+                    return Ok(false);
                 }
-                slot.connections.push(conn_id);
-                debug!(name = %String::from_utf8_lossy(&name), conn_id, "cron worker added");
+                if workers.len() >= MAX_WORKERS_PER_SLOT {
+                    return Err(CronRefused::Full);
+                }
+                workers.push(conn_id);
+                debug!(name = ?slot.key(), conn_id, "cron worker added");
             }
-        } else {
-            // SEC-7: bound the total number of distinct cron slots.
-            if map.len() >= MAX_CRON_SLOTS {
-                return Err(format!(
-                    "cron registry is at the maximum of {MAX_CRON_SLOTS} slots"
-                ));
+            Entry::Vacant(_) if slots >= MAX_CRON_SLOTS => return Err(CronRefused::Full),
+            Entry::Vacant(free) => {
+                info!(name = ?free.key(), every, tz, "cron created");
+                let timeout_ms = if timeout_ms == 0 { DEFAULT_TIMEOUT_MS } else { timeout_ms };
+                free.insert(CronSlot {
+                    schedule,
+                    every,
+                    tz,
+                    timeout: Duration::from_millis(timeout_ms.into()),
+                    overlap,
+                    connections: vec![conn_id],
+                    cursor: 0,
+                    running: None,
+                    next_fire: Some(next_fire),
+                    fire_count: 0,
+                });
             }
-            info!(name = %String::from_utf8_lossy(&name), every, "cron created");
-            map.insert(
-                name,
-                CronSlot::new(cron, every.to_string(), tz, timeout_ms, overlap, conn_id),
-            );
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Delete a cron job entirely (not just remove a worker).
-    pub fn delete(&self, name: &[u8]) -> bool {
-        let mut map = self.inner.lock();
-        let existed = map.remove(name).is_some();
-        if existed {
-            info!(name = %String::from_utf8_lossy(name), "cron deleted");
-        }
-        existed
+    /// Delete a cron job entirely (not just remove a worker). Returns the
+    /// workers it had, or `None` if there is no such cron.
+    pub fn delete(&self, name: &[u8]) -> Option<Vec<u64>> {
+        let slot = self.inner.lock().remove(name)?;
+        info!(name = %String::from_utf8_lossy(name), "cron deleted");
+        Some(slot.connections)
     }
 
     /// List all active cron jobs.
@@ -254,136 +218,124 @@ impl CronRegistry {
                 every: slot.every.clone(),
                 tz: slot.tz.clone(),
                 workers: slot.connections.len() as u32,
-                paused: slot.paused,
+                paused: false,
             })
             .collect()
     }
 
     /// Remove a connection from ALL cron slots. Called on disconnect.
     pub fn remove_connection(&self, conn_id: u64) {
-        let mut map = self.inner.lock();
-        // Remove conn from all slots; remove empty slots.
-        map.retain(|name, slot| {
+        self.inner.lock().retain(|name, slot| {
             slot.remove_connection(conn_id);
             if slot.connections.is_empty() {
-                debug!(name = %String::from_utf8_lossy(name), "cron removed (no workers)");
-                false
-            } else {
-                true
+                debug!(?name, "cron removed (no workers)");
             }
+            !slot.connections.is_empty()
         });
     }
 
-    /// Acknowledge a cron fire. Called when CronAck arrives.
-    pub fn ack(&self, name: &[u8], _ok: bool) {
-        let mut map = self.inner.lock();
-        if let Some(slot) = map.get_mut(name) {
-            slot.running = false;
-            slot.running_since = None;
-            slot.running_conn = None;
+    /// The handler of `conn_id` ended, well or not. Called when CronAck
+    /// arrives.
+    pub fn ack(&self, name: &[u8], conn_id: u64) {
+        if let Some(slot) = self.inner.lock().get_mut(name) {
+            slot.answered(conn_id);
         }
     }
 
-    /// Tick — called every second. Returns list of (conn_id, fire_frame)
-    /// for fires that should be sent.
-    pub fn tick(&self) -> Vec<(u64, Bytes)> {
-        let now = Instant::now();
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        let mut fires = Vec::new();
+    /// The fires that are due, each with the connection it goes to.
+    pub fn tick(&self, now: Timestamp) -> Vec<(u64, Bytes)> {
         let mut map = self.inner.lock();
-
-        for (name, slot) in map.iter_mut() {
-            // Check timeout on running fires.
-            slot.check_timeout();
-
-            // Skip paused.
-            if slot.paused {
-                continue;
-            }
-
-            // Check if it's time to fire.
-            let should_fire = match slot.next_fire {
-                Some(next) => now >= next,
-                None => false,
-            };
-
-            if !should_fire {
-                continue;
-            }
-
-            // Overlap guard. ROB-20: a full interval has now elapsed
-            // without an ack for the in-flight fire — force-clear
-            // `running` so the slot can't wedge forever regardless of
-            // what the worker does with the earlier fire.
-            if slot.running && !slot.overlap {
-                warn!(
-                    name = %String::from_utf8_lossy(name),
-                    "cron fire skipped (overlap) — next interval elapsed, clearing running state"
-                );
-                slot.running = false;
-                slot.running_since = None;
-                slot.running_conn = None;
-                slot.schedule_next();
-                continue;
-            }
-
-            // Pick a worker.
-            if let Some(conn_id) = slot.next_worker() {
-                slot.fire_count += 1;
-                slot.running = true;
-                slot.running_since = Some(now);
-                slot.running_conn = Some(conn_id);
-
-                let frame = encode_cron_fire(
-                    0, // seq — server-originated
-                    name,
-                    now_ms,
-                    slot.fire_count,
-                );
-                fires.push((conn_id, frame));
-
-                debug!(
-                    name = %String::from_utf8_lossy(name),
-                    conn_id,
-                    fire_count = slot.fire_count,
-                    "cron fired"
-                );
-            }
-
-            slot.schedule_next();
-        }
-
-        fires
+        map.iter_mut().filter_map(|(name, slot)| slot.fire(name, now)).collect()
     }
 }
 
 // ── cron_loop ───────────────────────────────────────────────────────────────
 
-/// Background task that ticks the cron registry every second and sends
-/// CronFire frames to the chosen worker connections.
+/// Background task that looks at the cron registry as each second begins and
+/// sends CronFire frames to the chosen worker connections.
 pub async fn cron_loop(
-    registry: std::sync::Arc<CronRegistry>,
+    registry: Arc<CronRegistry>,
     connections: ConnectionRegistry,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
-
     loop {
+        let gone = Duration::from_nanos(Timestamp::now().subsec_nanosecond().unsigned_abs().into());
         tokio::select! {
-            _ = interval.tick() => {}
+            _ = tokio::time::sleep(Duration::from_secs(1).saturating_sub(gone)) => {}
             _ = shutdown.changed() => {
                 info!("cron_loop shutting down");
                 return;
             }
         }
-
-        let fires = registry.tick();
-        for (conn_id, frame) in fires {
-            connections.send_bytes(conn_id, frame);
+        for (conn_id, frame) in registry.tick(Timestamp::now()) {
+            if !connections.send_bytes(conn_id, frame) {
+                warn!(conn_id, "cron fire lost, its worker is gone");
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next(every: &str, tz: &str, after: &str) -> String {
+        let schedule = Schedule::parse(every, Some(tz)).unwrap();
+        schedule.after(after.parse().unwrap()).unwrap().to_string()
+    }
+
+    #[test]
+    fn a_schedule_is_read_by_the_clock_of_its_zone() {
+        let noon = |tz, day: &str| next("0 12 * * *", tz, &format!("{day}T00:00:00Z"));
+        assert_eq!(noon("", "2026-01-10"), "2026-01-10T12:00:00Z");
+        // Winter and summer time.
+        assert_eq!(noon("America/New_York", "2026-01-10"), "2026-01-10T17:00:00Z");
+        assert_eq!(noon("America/New_York", "2026-07-10"), "2026-07-10T16:00:00Z");
+    }
+
+    /// 02:30 does not exist on 2026-03-08 in New York, and 01:30 comes twice
+    /// on 2026-11-01.
+    #[test]
+    fn a_daily_job_runs_once_on_the_days_the_clocks_change() {
+        let every = |time, after| next(time, "America/New_York", after);
+        assert_eq!(every("30 2 * * *", "2026-03-08T05:00:00Z"), "2026-03-08T07:00:00Z");
+        assert_eq!(every("30 2 * * *", "2026-03-08T07:00:00Z"), "2026-03-09T06:30:00Z");
+        assert_eq!(every("30 1 * * *", "2026-11-01T04:00:00Z"), "2026-11-01T05:30:00Z");
+        assert_eq!(every("30 1 * * *", "2026-11-01T05:30:00Z"), "2026-11-02T06:30:00Z");
+    }
+
+    fn body(every: &str) -> CreateCronBody {
+        let (name, every) = ("job".to_string(), every.to_string());
+        CreateCronBody { name, every, tz: None, timeout_ms: 0, overlap: false }
+    }
+
+    #[test]
+    fn a_schedule_that_never_comes_is_refused() {
+        let refused = CronRegistry::new().create(body("0 0 30 2 *"), 1);
+        assert!(matches!(refused, Err(CronRefused::Schedule(_))), "{refused:?}");
+    }
+
+    #[test]
+    fn a_fire_says_when_it_was_due_and_who_may_answer_it() {
+        let crons = CronRegistry::new();
+        assert_eq!(crons.create(body("* * * * *"), 1), Ok(true));
+        assert_eq!(crons.create(body("* * * * *"), 2), Ok(true));
+        assert_eq!(crons.create(body("* * * * *"), 2), Ok(false));
+        let later = |minutes: i64| Timestamp::now() + jiff::SignedDuration::from_mins(minutes);
+
+        let fires = crons.tick(later(2));
+        let (conn_id, frame) = &fires[0];
+        let fire = arbitro_proto::wire::cron::decode_cron_fire(
+            &frame[arbitro_proto::v2::header::HEADER_SIZE..],
+        );
+        assert_eq!((fires.len(), *conn_id), (1, 1));
+        assert_eq!(fire.unwrap().fire_time_ms % 60_000, 0);
+
+        crons.ack(b"job", 2);
+        assert!(crons.tick(later(4)).is_empty(), "worker 1 is still at it");
+        crons.ack(b"job", 1);
+        assert_eq!(crons.tick(later(6)).len(), 1);
+        assert_eq!(crons.delete(b"job"), Some(vec![1, 2]));
+        assert_eq!(crons.delete(b"job"), None);
     }
 }

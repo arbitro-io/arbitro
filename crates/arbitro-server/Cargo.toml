@@ -26,14 +26,14 @@ default = []
 # profile end-to-end timings of a single message through the server.
 lifecycle_trace = []
 # TLS support via rustls. Requires ARBITRO_TLS_CERT and ARBITRO_TLS_KEY env vars.
-tls = ["dep:tokio-rustls", "dep:rustls-pemfile", "dep:thiserror"]
+tls = ["dep:tokio-rustls"]
 cluster = ["dep:arbitro-raft"]
 # Mutual TLS for inter-node Raft traffic (D1) + certificate-derived peer
 # identity binding (D2). Opt-in: activated at runtime only when
 # ARBITRO_CLUSTER_TLS_CERT / _KEY / _CA are all set. Without this feature
 # (or without the env vars) the cluster transport runs the original
 # plaintext path unchanged.
-cluster-tls = ["cluster", "dep:tokio-rustls", "dep:rustls-pemfile", "dep:x509-parser"]
+cluster-tls = ["cluster", "dep:tokio-rustls", "dep:x509-parser"]
 
 [dependencies]
 arbitro-engine-v2 = { workspace = true }
@@ -55,12 +55,11 @@ smallvec          = { workspace = true }
 arc-swap          = { workspace = true }
 serde             = { workspace = true }
 serde_json        = { workspace = true }
-croner            = "2"
-chrono            = { version = "0.4", default-features = false, features = ["clock"] }
+croner            = { version = "5", default-features = false, features = ["std", "jiff"] }
+# The time zones too: the image is empty, there is no /usr/share/zoneinfo.
+jiff              = { version = "1", default-features = false, features = ["std", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 # TLS (optional)
-tokio-rustls      = { version = "0.26", optional = true }
-rustls-pemfile    = { version = "2", optional = true }
-thiserror         = { version = "1", optional = true }
+tokio-rustls      = { workspace = true, optional = true }
 # Cluster (optional)
 arbitro-raft      = { path = "../../../arbitro-raft", optional = true }
 # cluster-tls only: parse peer-cert SAN/CN to derive the authenticated PeerId (D2)

@@ -20,6 +20,7 @@ pub struct TestServerBuilder {
     max_connections: Option<u32>,
     auth_token: Option<String>,
     auth_users: Vec<AuthUser>,
+    tls: Option<(String, String)>,
     max_consumers_per_conn: Option<u32>,
     max_subscriptions_per_conn: Option<u32>,
     metrics_listen: Option<String>,
@@ -99,6 +100,7 @@ impl TestServerBuilder {
             max_connections: None,
             auth_token: None,
             auth_users: Vec::new(),
+            tls: None,
             max_consumers_per_conn: None,
             max_subscriptions_per_conn: None,
             metrics_listen: None,
@@ -137,6 +139,12 @@ impl TestServerBuilder {
     pub fn auth_user(mut self, token: &str, may: &[Permission]) -> Self {
         let (username, token) = (format!("user-of-{token}"), token.to_string());
         self.auth_users.push(AuthUser { username, token, permissions: may.to_vec() });
+        self
+    }
+
+    /// Serve TLS with these PEM files.
+    pub fn tls(mut self, cert: &str, key: &str) -> Self {
+        self.tls = Some((cert.to_string(), key.to_string()));
         self
     }
 
@@ -258,6 +266,7 @@ impl TestServerBuilder {
         if let Some(ref token) = self.auth_token {
             config.auth_token = Some(token.clone());
         }
+        (config.tls_cert, config.tls_key) = self.tls.unzip();
         config.auth_users = self.auth_users;
         config.metrics_listen = self.metrics_listen;
 

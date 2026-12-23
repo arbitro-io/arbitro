@@ -3,10 +3,10 @@
 use arbitro_proto::action::Action;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::validate::{validate_name, MAX_NAME_LEN};
-use arbitro_proto::wire::cron::{decode_create_cron, decode_cron_ack, CreateCronBody};
-use bytes::Bytes;
+use arbitro_proto::wire::cron::{decode_create_cron, decode_cron_ack};
 
 use super::{Answer, Request};
+use crate::cron::CronRefused;
 use crate::transport::registry::QuotaKind;
 
 pub(super) fn create(request: &Request<'_>) -> Answer {
@@ -22,22 +22,30 @@ pub(super) fn create(request: &Request<'_>) -> Answer {
     if !registry.check_and_incr_quota(conn_id, QuotaKind::Cron) {
         return Err(ErrorCode::InternalError);
     }
-    let CreateCronBody { name, every, tz, timeout_ms, overlap } = asked;
-    let key = Bytes::copy_from_slice(name.as_bytes());
-    let created = request.service.crons.create(key, &every, tz, timeout_ms, overlap, conn_id);
-    if let Err(why) = created {
+    let created = request.service.crons.create(asked, conn_id);
+    if created != Ok(true) {
         registry.release_quota(conn_id, QuotaKind::Cron);
-        tracing::warn!(conn_id, name, why, "create_cron failed");
-        return Err(ErrorCode::InternalError);
     }
-    Ok(Some(0))
+    match created {
+        Ok(_) => Ok(Some(0)),
+        Err(why) => {
+            tracing::warn!(conn_id, ?why, "create_cron failed");
+            Err(match why {
+                CronRefused::Schedule(_) => ErrorCode::InvalidSchedule,
+                CronRefused::Full => ErrorCode::InternalError,
+            })
+        }
+    }
 }
 
 /// Workers share a cron by name, so each one that stops it after the first
 /// finds it gone. Like DeleteMessage, that is an answer and not an error.
 pub(super) fn delete(request: &Request<'_>) -> Answer {
-    let existed = request.service.crons.delete(request.body());
-    Ok(Some(u64::from(existed)))
+    let workers = request.service.crons.delete(request.body());
+    for &conn_id in workers.iter().flatten() {
+        request.service.registry.release_quota(conn_id, QuotaKind::Cron);
+    }
+    Ok(Some(u64::from(workers.is_some())))
 }
 
 pub(super) fn list(request: &Request<'_>) -> Answer {
@@ -48,6 +56,9 @@ pub(super) fn list(request: &Request<'_>) -> Answer {
 
 pub(super) fn ack(request: &Request<'_>) -> Answer {
     let ack = decode_cron_ack(request.body()).ok_or(ErrorCode::BufferTooShort)?;
-    request.service.crons.ack(ack.name, ack.ok);
+    if !ack.ok {
+        tracing::warn!(conn_id = request.session.id, name = ?ack.name.escape_ascii(), "cron handler failed");
+    }
+    request.service.crons.ack(ack.name, request.session.id);
     Ok(None)
 }

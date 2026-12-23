@@ -2,7 +2,7 @@
 
 Date: 2026-12-12. Branch at writing: `test/audit-red-tests` (`f7c2ce0`).
 
-This plan merges two read-only audits (dependencies, and proven performance techniques) and records what was re-checked before writing it. Nothing in here has been implemented. Every performance gain is a hypothesis until its experiment runs.
+This plan merges two read-only audits (dependencies, and proven performance techniques) and records what was re-checked before writing it. The table says what was done since; the sections below keep the problem as it was found. Every performance gain is a hypothesis until its experiment runs.
 
 Labels used below:
 
@@ -11,17 +11,20 @@ Labels used below:
 
 ## 1. Priority summary
 
-| Prio | ID | Item | Really needed? | Benefit | Cost and risk |
-|---|---|---|---|---|---|
-| P0 | D1 | arc-swap 1.9.1 → 1.9.5 | **Yes** | Removes possible undefined behaviour on the publish and drain paths | Lockfile only; hot path, so bench |
-| P0 | D2 | tokio 1.51.0 → 1.51.7 | **Yes** | Drops a scheduler change upstream reverted for its performance cost, plus mpsc and runtime fixes | Lockfile only, same minor |
-| P0 | D3 | rustls 0.23.47, rustls-webpki 0.103.17, webpki-roots 1.0.12 | **Yes, if TLS is deployed** | Client stops trusting compromised emSign intermediates; handshake fixes | Lockfile only; do not go past 0.23.47 yet (§2) |
-| P0 | D4 | serde_json 1.0.149 → 1.0.157 | Not for safety (unreachable) | CI audit job goes green | Lockfile only, cold path |
-| P1 | D5 | Dual crypto provider in TLS builds | **Unproven**: test first | If real, TLS builds panic at first handshake | One test; fix is a manifest line |
-| P1 | D6 | CI never builds `tls`; `deny.toml` only fits the no-TLS graph | Yes | TLS regressions and advisories become visible | CI and `deny.toml` only |
-| P1 | D7 | rustls-pemfile is unmaintained | Yes, not urgent | Removes an archived crate | 4 call sites, startup path |
-| P2 | E1–E9 | Performance experiments (§4) | Each one decides itself | See each experiment | Separate worktree per experiment |
-| P3 | D8–D12 | Planned upgrades (§5) | Later | Hygiene and future speed-ups | API or behaviour changes |
+| ID | Item | State |
+|---|---|---|
+| D1 | arc-swap 1.9.1 → 1.9.5 | Done |
+| D2 | tokio 1.51.0 → 1.51.7 | Done. With the broker in its own process there is no difference. With broker and client in one runtime, as in our benches, `publish_batch` on one connection is 25% slower: the reverted scheduler change favoured exactly that |
+| D3 | rustls 0.23.47, rustls-webpki 0.103.17, webpki-roots 1.0.12 | Done |
+| D4 | serde_json 1.0.149 → 1.0.157 | Done |
+| D5 | Dual crypto provider in TLS builds | It was real: the first handshake panicked. Fixed with one provider that is named, and tested in `arbitro-e2e/tests/tls.rs` |
+| D6 | CI never builds `tls`; `deny.toml` only fits the no-TLS graph | `deny.toml` done; CI open |
+| D7 | rustls-pemfile is unmaintained | Done |
+| E1–E9 | Performance experiments (§4) | The result is in each one |
+| D8 | croner 5 with jiff, no chrono | Done. Crons are not stored, so there was nothing to migrate |
+| D9 | rustls past 0.23.47 | The code names its provider already. Open: `ring::default_provider()` is deprecated there |
+| D10–D11 | parking_lot 0.13, foldhash 0.2 (§5) | Open |
+| D12 | Dev hygiene | Done: tokio-uring and flume are gone, one criterion. The lock of arbitro-raft is open |
 
 ## 2. P0 — security and soundness (lockfile only)
 
@@ -235,6 +238,7 @@ The first four need **no code change**. They decide whether the code-changing ca
   - accepted sockets start readable and writable, which saves a readiness round trip.
 - **Measure.** The same three benches against the D2 baseline (1.51.7).
 - **Decision.** Keep it only if it is no worse anywhere and better somewhere.
+- **Result: not taken.** Every dependency at its newest, tokio 1.55.0 and the bumps of E8 included, gave the same numbers as the lock with only the fixes.
 
 ### 4.3 Order
 

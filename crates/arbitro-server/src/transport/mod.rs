@@ -14,7 +14,7 @@ pub(crate) mod listener;
 pub mod registry;
 pub(crate) mod socket;
 #[cfg(feature = "tls")]
-pub mod tls;
+mod tls;
 mod writer;
 
 pub use registry::ConnectionRegistry;

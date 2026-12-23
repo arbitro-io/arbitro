@@ -187,35 +187,18 @@ fn peer_id_for_identity(cfg: &ClusterTlsConfig, ident: &str) -> Option<u64> {
 #[cfg(feature = "cluster-tls")]
 pub(crate) mod tls {
     use super::{peer_id_for_identity, ClusterTlsConfig};
-    use std::io::BufReader;
+    use crate::common::pem;
     use std::sync::Arc;
-    use tokio_rustls::rustls;
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::server::WebPkiClientVerifier;
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-    fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("open cert {path}: {e}"))?;
-        rustls_pemfile::certs(&mut BufReader::new(file))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("parse cert PEM {path}: {e}"))
-    }
-
-    fn load_key(path: &str) -> Result<PrivateKeyDer<'static>, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("open key {path}: {e}"))?;
-        rustls_pemfile::private_key(&mut BufReader::new(file))
-            .map_err(|e| format!("parse key PEM {path}: {e}"))?
-            .ok_or_else(|| format!("no private key in {path}"))
-    }
-
-    fn load_roots(path: &str) -> Result<rustls::RootCertStore, String> {
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in load_certs(path)? {
+    fn load_roots(path: &str) -> Result<RootCertStore, String> {
+        let mut roots = RootCertStore::empty();
+        for cert in pem::certs(path)? {
             roots
                 .add(cert)
                 .map_err(|e| format!("bad CA cert in {path}: {e}"))?;
-        }
-        if roots.is_empty() {
-            return Err(format!("no CA certificates found in {path}"));
         }
         Ok(roots)
     }
@@ -224,13 +207,15 @@ pub(crate) mod tls {
     /// chaining to the cluster CA (mutual TLS). Reads the PEM files fresh —
     /// see the module docs for the rotation story.
     pub(crate) fn build_acceptor(cfg: &ClusterTlsConfig) -> Result<TlsAcceptor, String> {
-        let roots = load_roots(&cfg.ca_path)?;
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        let roots = Arc::new(load_roots(&cfg.ca_path)?);
+        let verifier = WebPkiClientVerifier::builder_with_provider(roots, pem::provider())
             .build()
             .map_err(|e| format!("client-cert verifier: {e}"))?;
-        let config = rustls::ServerConfig::builder()
+        let config = ServerConfig::builder_with_provider(pem::provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("server TLS config: {e}"))?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(load_certs(&cfg.cert_path)?, load_key(&cfg.key_path)?)
+            .with_single_cert(pem::certs(&cfg.cert_path)?, pem::key(&cfg.key_path)?)
             .map_err(|e| format!("server TLS config: {e}"))?;
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
@@ -240,9 +225,11 @@ pub(crate) mod tls {
     /// fresh — see the module docs for the rotation story.
     pub(crate) fn build_connector(cfg: &ClusterTlsConfig) -> Result<TlsConnector, String> {
         let roots = load_roots(&cfg.ca_path)?;
-        let config = rustls::ClientConfig::builder()
+        let config = ClientConfig::builder_with_provider(pem::provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("client TLS config: {e}"))?
             .with_root_certificates(roots)
-            .with_client_auth_cert(load_certs(&cfg.cert_path)?, load_key(&cfg.key_path)?)
+            .with_client_auth_cert(pem::certs(&cfg.cert_path)?, pem::key(&cfg.key_path)?)
             .map_err(|e| format!("client TLS config: {e}"))?;
         Ok(TlsConnector::from(Arc::new(config)))
     }

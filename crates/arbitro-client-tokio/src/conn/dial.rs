@@ -3,6 +3,8 @@
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+#[cfg(feature = "tls")]
+use tokio_rustls::rustls;
 
 use crate::config::ClientConfig;
 use crate::error::ClientError;
@@ -40,10 +42,12 @@ async fn handshake(
     cfg: &crate::config::TlsConfig,
     tcp: TcpStream,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ClientError> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
+    // Named and not guessed: rustls panics when a dependency brings a second one.
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(tls_error)?
+        .with_root_certificates(trusted(cfg)?)
         .with_no_client_auth();
     if cfg.danger_accept_invalid_certs {
         config
@@ -56,12 +60,36 @@ async fn handshake(
     tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
         .connect(name, tcp)
         .await
-        .map_err(|e| ClientError::Tls(e.to_string()))
+        .map_err(tls_error)
+}
+
+#[cfg(feature = "tls")]
+fn trusted(cfg: &crate::config::TlsConfig) -> Result<rustls::RootCertStore, ClientError> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let mut roots = rustls::RootCertStore::empty();
+    let Some(pem) = &cfg.root_ca_pem else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        return Ok(roots);
+    };
+    for cert in CertificateDer::pem_slice_iter(pem) {
+        roots.add(cert.map_err(tls_error)?).map_err(tls_error)?;
+    }
+    match roots.is_empty() {
+        true => Err(ClientError::Tls("no certificate in root_ca_pem".into())),
+        false => Ok(roots),
+    }
+}
+
+#[cfg(feature = "tls")]
+fn tls_error(e: impl std::fmt::Display) -> ClientError {
+    ClientError::Tls(e.to_string())
 }
 
 // ── TLS: danger_accept_invalid_certs verifier ─────────────────────────
 #[cfg(feature = "tls")]
 mod danger {
+    use super::rustls;
+
     /// Certificate verifier that accepts **any** server certificate.
     ///
     /// Only enabled when `TlsConfig::danger_accept_invalid_certs` is `true`

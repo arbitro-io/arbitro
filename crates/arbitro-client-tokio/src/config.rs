@@ -160,10 +160,13 @@ impl Default for ClientConfig {
 /// TLS layer using `tokio-rustls`. The server name is used for SNI
 /// and certificate verification.
 #[cfg(feature = "tls")]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TlsConfig {
     /// Server name for SNI + cert verification (e.g. "broker.example.com").
     pub server_name: String,
+    /// PEM certificates to trust, and no others: your own CA, or the broker's
+    /// self-signed certificate. `None` = the public CAs.
+    pub root_ca_pem: Option<Vec<u8>>,
     /// Accept invalid/self-signed certs. **Dangerous** — only for dev.
     pub danger_accept_invalid_certs: bool,
 }

@@ -175,7 +175,7 @@ All server-only items implemented. 324/324 tests pass, workspace compiles clean.
 | FEAT-9 | DONE | Command log compaction |
 | FEAT-10 | DONE | Multi-credential auth system |
 | FEAT-12 | DONE | Deep health check with shard ping |
-| FEAT-13 | OPEN | Client crate |
+| FEAT-13 | PARTIAL | `TlsConfig::root_ca_pem` done; client certificates open |
 | FEAT-14 | OPEN | Client crate |
 | FEAT-15 | OPEN | Client crate |
 | FEAT-17 | OPEN | K8s — out of scope |

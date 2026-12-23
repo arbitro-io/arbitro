@@ -1,7 +1,8 @@
 # cargo-deny configuration for arbitro
 # https://embarkstudios.github.io/cargo-deny/
 #
-# Updated for cargo-deny 0.19.x (breaking config changes from 0.16+).
+# Run it as CI does, or TLS and the cluster go unchecked:
+#   cargo deny --all-features check
 
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
@@ -11,8 +12,12 @@ allow = [
     "MIT",
     "Apache-2.0",
     "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
     "Unicode-3.0",
     "Zlib",
+    # The list of public CAs (webpki-roots). It is data, not code.
+    "CDLA-Permissive-2.0",
 ]
 
 # Workspace crates have publish = false → cargo-deny treats them as private.
@@ -20,14 +25,13 @@ allow = [
 ignore = true
 registries = []
 
-[[licenses.clarify]]
-name = "ring"
-expression = "MIT AND ISC AND OpenSSL"
-license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
-
 [bans]
 multiple-versions = "deny"
 wildcards = "allow"
+skip = [
+    { crate = "getrandom@0.2", reason = "ring 0.17, only with TLS" },
+    { crate = "windows-sys@0.52", reason = "ring 0.17, only with TLS" },
+]
 
 [sources]
 unknown-registry = "deny"
