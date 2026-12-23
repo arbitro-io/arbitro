@@ -58,8 +58,8 @@ cargo build --workspace --release
 # Lib tests
 cargo test --workspace --lib
 
-# E2E (TCP) tests — must run serially because each test binds a port
-cargo test -p arbitro-e2e -- --test-threads=1
+# E2E (TCP) tests — they run in parallel: every test takes a free port
+cargo test -p arbitro-e2e
 
 # Bench (per testing.md)
 wsl bash -lc "cargo bench --bench <name> --no-run"
