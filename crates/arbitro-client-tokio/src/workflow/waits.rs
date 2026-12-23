@@ -8,8 +8,9 @@ use arbitro_proto::v2::ingress::pub_delayed_frame::MAX_DELAY_MS;
 use super::builder::StepKind;
 use super::codec::{encode_park, Due, Task};
 use super::suspended::Parked;
-use super::worker::{call, once, Fault, Handled, Worker};
+use super::worker::{once, Fault, Handled, Worker};
 use super::{ResumeContext, StepResult, TimeoutContext};
+use crate::workers::call;
 
 impl Worker {
     pub(super) async fn park(

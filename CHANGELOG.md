@@ -74,6 +74,26 @@ or was restarted. It is rebuilt, and its messages keep their format:
 - A source is enough to start a workflow; `trigger` is no longer required.
 - `WorkflowHandle::stopped()` waits for the handlers that still run.
 
+### Behaviour change — services of the Rust client
+
+The stream, the subjects and the reply address keep their format.
+
+- Two processes gave their first service the same instance number, and one could
+  get the reply to the request of the other.
+- All instances use one consumer for the requests and one for the replies. Every
+  instance left two of its own in the broker for ever. **Delete the old ones,**
+  `_svc-<name>-worker-<n>` and `_svc-<name>-reply-<n>`, with `arbitroctl`.
+- `max_inflight` is now for all instances together. Over 65,535 it is refused:
+  65,536 meant no limit.
+- A handler for `get` was also called for `get_all`. It now gets `get` and
+  `get.<anything>`, and of two that match the longer name counts.
+- A handler that panics is called again like one that returns an error, after
+  250 ms. A request that nobody could handle came back at once, thousands of
+  times a second.
+- `ServiceHandle::stop()` takes its handler away. It did nothing.
+- `Service::close()` ends the requests that wait for a reply, and
+  `Service::stopped()` waits for the handlers that still run.
+
 ### Behaviour change — acks of the Rust client
 
 - Acks, nacks and all other frames leave in the order of the calls. An
@@ -121,6 +141,7 @@ or was restarted. It is rebuilt, and its messages keep their format:
   it had sent by then was lost. It now has to wait, and is not cut off.
 - A stream could have 6,250 delayed messages waiting, now 125,000. The whole
   broker could have 100,000, now 500,000. Together they take up to 256 MB.
+- Nacks that a client sent in one frame all waited as long as the longest one.
 
 ### Fixed — clusters
 
@@ -141,6 +162,10 @@ or was restarted. It is rebuilt, and its messages keep their format:
 - A reconnect lost the subscriptions past the 64th, and the crons.
 - `publish_batch_wait` returned after the first chunk of a large batch.
 - Requests and dials have deadlines.
+- `upsert_stream` said that every stream was new. `upsert_consumer` said "it was
+  there" about one that the broker had refused to create.
+- The ackstore remembered every ack until the next reconnect. It now forgets
+  them while it is connected.
 
 ### Performance
 

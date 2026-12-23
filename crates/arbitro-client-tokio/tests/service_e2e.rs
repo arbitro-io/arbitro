@@ -70,9 +70,6 @@ async fn service_basic_request_reply() {
         Ok(reply)
     });
 
-    // Give dispatch loop time to register
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
     // Make a request from the same service (it has its own inbox)
     let resp = svc
         .request("echo", b"ping", Bytes::from_static(b"hello"), 5000)
@@ -96,8 +93,6 @@ async fn service_request_timeout() {
         // so the requester will time out waiting for a reply.
         Ok(vec![])
     });
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Requester service
     let requester = client
@@ -148,8 +143,6 @@ async fn service_multiple_handlers_concurrent() {
         Ok(req.data().iter().map(|b| b.to_ascii_uppercase()).collect())
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
     // Send concurrent requests
     let (r1, r2, r3) = tokio::join!(
         svc.request(
@@ -180,30 +173,6 @@ async fn service_multiple_handlers_concurrent() {
 
 /// Two instances of the SAME service must SHARE the request load, not
 /// each receive every request.
-///
-/// Regression test for two independent defects in `ServiceBuilder::build`,
-/// each of which alone breaks multi-instance services:
-///
-///   1. `deliver_mode` was hardcoded to 0 (Fanout) on the worker consumer.
-///      The broker treats that byte as the sole determinant of fan-out and
-///      discards the group under Fanout, so every instance ran every
-///      handler and published every reply — `a + b == 2 * N`.
-///   2. The worker consumer NAME was service-wide, so every instance
-///      resolved to the same consumer id and therefore the same
-///      subscription id. The broker's binding table is keyed by
-///      subscription id, so each new instance's `subscribe` retired the
-///      previous one's binding: only the last instance to start received
-///      anything — `a == 0, b == N`.
-///
-/// Both failure modes are visible in the two assertions below, so this
-/// test pins the fix rather than one half of it:
-///   * `a + b == N` — no request handled twice (catches defect 1),
-///   * `a > 0 && b > 0` — work actually spread (catches defect 2).
-///
-/// The reply consumer is deliberately NOT changed: it stays per-instance
-/// and Fanout (`_svc-<service>-reply-<instance_id>`, filtered to that
-/// instance's own subjects), which is why every request below still gets
-/// exactly one reply back on the instance that issued it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn service_two_instances_share_requests() {
     const N: usize = 20;
@@ -248,9 +217,6 @@ async fn service_two_instances_share_requests() {
             }
         });
     }
-
-    // Let both dispatch loops register their handlers.
-    tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Requester on a third connection.
     let client_c = connect(&addr).await;
@@ -321,8 +287,6 @@ async fn service_cross_connection() {
         Ok((val * 2).to_le_bytes().to_vec())
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
     // Client B makes a request to "processor" from its own service
     let client_b = connect(&addr).await;
     let requester = client_b
@@ -364,8 +328,6 @@ async fn service_requester_disconnect_graceful() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         Ok(b"done".to_vec())
     });
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Requester on a separate connection — we'll drop it mid-request
     {
@@ -419,8 +381,6 @@ async fn service_crash_requester_timeout() {
         .await
         .expect("crashable build");
     svc.handle(b"work", |_req| async move { Ok(b"ok".to_vec()) });
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Requester on client B
     let client_b = connect(&addr).await;

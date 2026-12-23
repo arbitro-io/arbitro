@@ -4,76 +4,80 @@ Rust client for the [Arbitro](https://github.com/arbitro-io/arbitro) message bro
 
 ## Publish
 
-```rust
-use arbitro_client_tokio::Client;
+```rust,no_run
+use arbitro_client_tokio::{BatchEntry, Client, ClientConfig, ClientError, StreamBuilder};
 use bytes::Bytes;
 
-let client = Client::connect(b"127.0.0.1:9898").await?;
+async fn publish() -> Result<(), ClientError> {
+    let cfg = ClientConfig { addr: "127.0.0.1:9898".into(), ..ClientConfig::default() };
+    let client = Client::connect(cfg).await?;
+    let payload = Bytes::from_static(b"payload");
 
-let stream_id = client
-    .create_stream(b"ORDERS", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
-    .await?;
+    let stream_id = StreamBuilder::new(b"ORDERS")
+        .filter(b"orders.>")
+        .idempotency_window_ms(60_000)
+        .create(&client)
+        .await?;
 
-// Fire-and-forget
-client.publish(stream_id, b"orders.new", Bytes::from_static(b"payload"))?;
+    // Does not wait. A message the broker refuses is only counted
+    client.publish(stream_id, b"orders.new", payload.clone())?;
 
-// Sync — waits for broker confirmation (RepOk with first_seq)
-let reply = client.publish_sync(stream_id, b"orders.new", payload.into()).await?;
+    // Waits until the broker has it. The reply is its seq, a little-endian u64
+    client.publish_wait(stream_id, b"orders.new", payload.clone()).await?;
 
-// With dedup (idempotency)
-client.publish_with_id(stream_id, b"orders.new", b"order-abc-123", payload.into())?;
+    // The same id again within the window is refused as a duplicate
+    client.publish_with_id(stream_id, b"orders.new", b"order-abc-123", payload.clone())?;
 
-// Batch
-client.publish_batch(stream_id, &[
-    BatchEntry { subject: b"orders.a", payload: &payload, msg_id: b"" },
-    BatchEntry { subject: b"orders.b", payload: &payload, msg_id: b"dedup-key" },
-])?;
+    let batch = [
+        BatchEntry::new(b"orders.a", payload.clone()),
+        BatchEntry::with_msg_id(b"orders.b", b"dedup-key", payload.clone()),
+    ];
+    client.publish_batch_wait(stream_id, &batch).await?;
 
-// Delayed — delivered after N ms
-let reply = client.publish_delayed(stream_id, b"orders.reminder", payload.into(), 5000).await?;
-
+    // Delivered after 5 seconds. At most 7 days
+    client.publish_delayed(stream_id, b"orders.reminder", payload, 5_000).await?;
+    Ok(())
+}
 ```
 
 ## Publish with Headers
 
 Attach arbitrary key-value metadata to messages. Headers are persisted alongside the payload and stripped on delivery -- consumers always receive only the user payload.
 
-```rust
-// Custom headers (tracing, routing metadata)
-client.publish_with_headers(
-    stream_id,
-    b"orders.created",
-    &[(b"trace-id", b"abc-123"), (b"source", b"checkout-svc")],
-    payload.into(),
-).await?;
+```rust,no_run
+use arbitro_client_tokio::{Client, ClientError};
+use bytes::Bytes;
 
-// Headers with dedup (msg-id is a well-known header key)
-client.publish_with_headers(
-    stream_id,
-    b"orders.created",
-    &[(b"msg-id", b"order-abc-123"), (b"priority", b"high")],
-    payload.into(),
-).await?;
+async fn publish(client: &Client, stream_id: u32, payload: Bytes) -> Result<(), ClientError> {
+    // `msg-id` is a well-known key: it dedups like `publish_with_id`
+    let headers: &[(&[u8], &[u8])] = &[(b"trace-id", b"abc-123"), (b"msg-id", b"order-abc-123")];
+    client.publish_with_headers(stream_id, b"orders.created", headers, payload).await?;
+    Ok(())
+}
 ```
 
 Headers use a zero-copy TLV wire format (defined in `arbitro-proto::wire::msg_headers`). The broker stores them with the entry using the `HAS_HEADERS` flag and strips them at delivery time so consumers see only the user payload.
 
 ## Subscribe
 
-```rust
-use arbitro_client_tokio::ConsumerBuilder;
-use arbitro_client_tokio::AckPolicy;
+```rust,no_run
+use arbitro_client_tokio::{AckPolicy, Client, ClientError, ConsumerBuilder};
 
-let consumer = ConsumerBuilder::new(b"worker")
-    .filter(b"orders.>")
-    .max_inflight(100)
-    .ack_policy(AckPolicy::Explicit)
-    .create(&client, stream_id).await?;
+async fn consume(client: &Client, stream_id: u32) -> Result<(), ClientError> {
+    let consumer = ConsumerBuilder::new(b"worker")
+        .filter(b"orders.>")
+        .max_inflight(100)
+        .ack_policy(AckPolicy::Explicit)
+        .create(client, stream_id)
+        .await?;
 
-let mut sub = client.subscribe(stream_id, consumer, b"").await?;
-while let Some(msg) = sub.recv().await {
-    process(&msg.payload);
-    msg.ack();
+    // An empty filter is the one of the consumer
+    let mut sub = client.subscribe(stream_id, consumer, b"").await?;
+    while let Some(msg) = sub.recv().await {
+        println!("{} bytes", msg.data().len());
+        msg.ack();
+    }
+    Ok(())
 }
 ```
 
@@ -84,34 +88,38 @@ The broker delivers at-least-once, so a crash between "processed" and
 process restart — attach a durable dedup store keyed by
 `(stream_name, consumer_name, seq)`:
 
-```rust
-use arbitro_client_tokio::ackstore::WalConfig;
+```rust,no_run
+use arbitro_client_tokio::{Client, ClientConfig, ClientError, WalConfig};
 
-// The store — and the directory it lives in — is ordinary client config.
-let cfg = ClientConfig {
-    addr: "127.0.0.1:9898".into(),
-    ack_store: Some(WalConfig::new("/var/lib/app/ackstore")),
-    ..ClientConfig::default()
-};
-let client = Client::connect(cfg).await?;
+async fn consume_once(stream_id: u32, consumer: u32) -> Result<(), ClientError> {
+    // The store, and the directory it lives in, is ordinary client config
+    let cfg = ClientConfig {
+        addr: "127.0.0.1:9898".into(),
+        ack_store: Some(WalConfig::new("/var/lib/app/ackstore")),
+        ..ClientConfig::default()
+    };
+    let client = Client::connect(cfg).await?;
 
-// subscribe_dedup carries the names the store needs to resolve a slot.
-let mut sub = client
-    .subscribe_dedup("orders", "worker", stream_id, consumer, b"")
-    .await?;
-while let Some(msg) = sub.recv().await {
-    process(&msg.payload); // runs at most once per seq, across restarts
-    msg.ack();             // records the seq into the WAL
+    // The store knows a consumer by its names
+    let mut sub = client.subscribe_dedup("orders", "worker", stream_id, consumer, b"").await?;
+    while let Some(msg) = sub.recv().await {
+        println!("{} bytes", msg.data().len());
+        msg.ack(); // written to the WAL: it does not come back, also after a restart
+    }
+    Ok(())
 }
 ```
 
 On `ack`, the message's `seq` is recorded into the log. On delivery, a
 lock-free `(min,max)` bounds probe skips any `seq` already recorded (the
-redelivery is silently re-acked). The broker's ack cursor
-(`AckBatchResp` / `AckStateRep`) drives `confirm_up_to`, dropping confirmed
-seqs so the live set stays tiny with no periodic job. The key is the
-**names**, not the numeric `consumer_id` — a consumer deleted and recreated
-under the same name still recognizes already-completed work.
+redelivery is silently re-acked). While the store remembers anything, the
+client asks the broker every second how far the consumer got, and forgets all
+up to there: the broker never delivers those again. With `AckPolicy::None` the
+broker keeps no progress, so the store keeps it all.
+
+A consumer that is deleted and created again under the same name starts over at
+the broker. The store recognizes what it has not forgotten: the key is the
+**names**, not the numeric `consumer_id`.
 
 The [`Store`] trait is pluggable: `Wal` is the durable backend,
 `MemoryStore` an in-process one; a future infra swap needs no hot-path
@@ -165,49 +173,49 @@ Run two clients concurrently? Give each its own directory.
 
 Build named services with automatic stream/consumer creation, handler dispatch, and correlated request/reply.
 
-```rust
-use arbitro_client_tokio::{Client, ServiceBuilder};
+```rust,no_run
+use arbitro_client_tokio::{Client, ClientError};
+use bytes::Bytes;
 
-let client = Client::connect(b"127.0.0.1:9898").await?;
+async fn greet(client: &Client) -> Result<(), ClientError> {
+    let greeter = client.service("greeter").max_inflight(1024).build().await?;
 
-// Build a service — creates backing stream + consumer automatically
-let svc = client.service(b"calculator")
-    .max_inflight(1024)
-    .build().await?;
+    // What it returns goes to the requester. An empty `Vec` is no reply, and
+    // after an `Err` it is called again a little later
+    greeter.handle(b"hello", |req| async move {
+        let name = String::from_utf8(req.data().to_vec())?;
+        Ok(format!("hello {name}").into_bytes())
+    });
 
-// Register method handlers.
-// The handler returns Result<Vec<u8>, HandlerError> — the framework
-// publishes the response to the requester and acks the delivery
-// automatically. Return `Err(_)` to nack. Return `Ok(vec![])` to ack
-// without replying.
-svc.handle(b"add", |req| async move {
-    Ok(format!("sum={}", compute_add(req.data())).into_bytes())
-});
+    let gateway = client.service("gateway").build().await?;
+    let reply = gateway.request("greeter", b"hello", Bytes::from_static(b"Ada"), 5_000).await?;
+    assert_eq!(&reply[..], b"hello Ada");
 
-svc.handle(b"multiply", |req| async move {
-    Ok(format!("product={}", compute_mul(req.data())).into_bytes())
-});
+    // Does not wait for a reply
+    gateway.send("greeter", b"hello", Bytes::from_static(b"Bob")).await?;
 
-// Send a request to another service (or self)
-let response = svc.request(b"calculator", b"add", b"2+3", 5000).await?;
-assert_eq!(response, b"sum=5");
-
-// Fire-and-forget to another service
-svc.send(b"audit", b"log", b"event-data").await?;
-
-// Cross-service RPC (service B calling service A)
-let svc_b = client.service(b"gateway").build().await?;
-let resp = svc_b.request(b"calculator", b"multiply", b"3*4", 5000).await?;
+    // Takes no more requests, and finishes the ones that run
+    greeter.close();
+    greeter.stopped().await;
+    Ok(())
+}
 ```
 
-The service pattern uses:
-- Stream name: `_svc-<name>` (dashes for `validate_name` compliance)
-- Consumer name: `_svc-<name>-worker`
-- Subject filter: `_svc.<name>.>` (dots in subjects)
-- Reply correlation: `_svc.<name>._r.<corr_id>`
-- Reply-to encoding: `[0xFF][stream_id LE u32][reply subject bytes]`
+Start the same service in as many processes as you like: they share its requests, `max_inflight` is for all of them together, and a request whose process dies goes to another one. So a handler has to stand being called twice for the same request.
 
-`msg.reply()` always works -- no need to check `has_reply_to()`.
+A handler for `card` also gets `card.charge`, unless that has a handler of its own. The handle that `handle` returns can be dropped; its `stop()` takes the handler away.
+
+All clients agree on these names:
+
+| What | Name |
+|------|------|
+| Stream | `_svc-<name>`, with the subjects `_svc.<name>.>` |
+| Group of the workers | `_svc-<name>-worker` |
+| Requests | `_svc.<name>.m.<method>` |
+| Replies | `_svc.<name>._r.<instance>.<number>` |
+| Reply address | `[0xFF][stream_id LE u32][reply subject bytes]` |
+
+What nobody took within an hour is deleted.
 
 ## Workflow Orchestration
 
@@ -250,39 +258,38 @@ One of `trigger` and `source` is required.
 
 ### Basic Example
 
-```rust
+```rust,no_run
 use arbitro_client_tokio::{Client, ClientConfig, StepContext, StepResult, StreamBuilder};
+
+async fn charge(order: &[u8]) -> Result<Vec<u8>, String> {
+    Ok([b"paid: ", order].concat())
+}
+
+async fn refund(order: &[u8]) {
+    println!("{} bytes given back", order.len());
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = ClientConfig { addr: "127.0.0.1:9898".into(), ..ClientConfig::default() };
     let client = Client::connect(cfg).await?;
 
-    let orders_stream_id =
-        StreamBuilder::new(b"ORDERS").filter(b"orders.>").create(&client).await?;
+    let orders = StreamBuilder::new(b"ORDERS").filter(b"orders.>").create(&client).await?;
 
     let wf = client.workflow(b"order-process")
         .trigger(b"orders.created")
-        .trigger_stream(orders_stream_id)
-        .step(b"validate", |ctx: StepContext| async move {
-            let validated = validate_order(&ctx.context)?;
-            Ok(StepResult { context: validated })
-        })
-        .compensate(b"validate", |ctx: StepContext| async move {
-            rollback_validation(&ctx.context).await;
-            Ok(StepResult { context: ctx.context })
-        })
+        .trigger_stream(orders)
         .step(b"charge", |ctx: StepContext| async move {
-            let receipt = charge_payment(&ctx.context).await?;
-            Ok(StepResult { context: receipt })
+            Ok(StepResult { context: charge(&ctx.context).await? })
         })
+        // Called when `ship` fails for good
         .compensate(b"charge", |ctx: StepContext| async move {
-            refund_payment(&ctx.context).await;
+            refund(&ctx.context).await;
             Ok(StepResult { context: ctx.context })
         })
         .step(b"ship", |ctx: StepContext| async move {
-            let tracking = create_shipment(&ctx.context).await?;
-            Ok(StepResult { context: tracking })
+            println!("order {} is on its way", ctx.instance_id);
+            Ok(StepResult { context: ctx.context })
         })
         .max_retries(3)
         .max_context_size(256 * 1024)
@@ -302,64 +309,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Suspend / Resume / Cancel
 
-```rust
-use arbitro_client_tokio::{StepOutcome, ResumeContext, TimeoutContext};
+```rust,no_run
+use arbitro_client_tokio::{
+    Client, ClientError, ResumeContext, StepContext, StepOutcome, StepResult, TimeoutContext,
+};
 
-let wf = client.workflow(b"payment-auth")
-    .trigger(b"payments.initiated")
-    .step(b"prepare", |ctx: StepContext| async move {
-        let prepared = prepare_payment(&ctx.context).await?;
-        Ok(StepResult { context: prepared })
-    })
-    .suspend_step(b"wait-auth", 30_000,
-        |ctx: StepContext| async move {
-            let state = send_auth_link(&ctx.context).await?;
-            Ok(StepOutcome::Suspend { state, timeout_ms: 30_000 })
-        },
-        |resume: ResumeContext| async move {
-            let result = process_payment(&resume.state, &resume.event).await?;
-            Ok(StepResult { context: result })
-        },
-    )
-    .on_timeout(|timeout: TimeoutContext| async move {
-        let cancelled = cancel_auth(&timeout.state).await?;
-        Ok(StepResult { context: cancelled })
-    })
-    .step(b"finalize", |ctx: StepContext| async move {
-        Ok(StepResult { context: finalize_payment(&ctx.context).await? })
-    })
-    .start().await?;
+async fn authorize(client: &Client) -> Result<(), ClientError> {
+    let wf = client.workflow(b"payment-auth")
+        .trigger(b"payments.initiated")
+        .suspend_step(b"wait-auth", 30_000,
+            // `0`: the timeout of the step counts
+            |ctx: StepContext| async move {
+                Ok(StepOutcome::Suspend { state: ctx.context, timeout_ms: 0 })
+            },
+            |resume: ResumeContext| async move {
+                Ok(StepResult { context: [resume.state, resume.event].concat() })
+            },
+        )
+        .on_timeout(|timeout: TimeoutContext| async move {
+            Ok(StepResult { context: timeout.state })
+        })
+        .step(b"finalize", |ctx: StepContext| async move {
+            Ok(StepResult { context: ctx.context })
+        })
+        .start().await?;
 
-// Trigger with explicit ID (dedup-safe)
-wf.trigger_with_id(&client, "payment-abc-123", b"payload").await?;
+    // An id of your own: an instance of that name begins once
+    wf.trigger_with_id(client, "payment-abc-123", b"payload").await?;
 
-// ... later, Stripe webhook confirms payment ...
-wf.resume(&client, "payment-abc-123", b"stripe-event").await?;
+    // Later, when the payment is confirmed
+    wf.resume(client, "payment-abc-123", b"confirmed").await?;
 
-// Or cancel a suspended instance
-wf.cancel(&client, "payment-abc-123").await?;
+    // Or nobody is going to confirm it
+    wf.cancel(client, "payment-abc-456").await?;
+    Ok(())
+}
 ```
 
 ### Source (External Stream Triggers)
 
-```rust
-let wf = client.workflow(b"event-driven")
-    .source(b"external-events", b"events.>")
-    .step(b"process", |ctx: StepContext| async move {
-        Ok(StepResult { context: process_event(&ctx.context).await? })
-    })
-    .start().await?;
+```rust,no_run
+use arbitro_client_tokio::{Client, ClientError, StepContext, StepResult, WorkflowHandle};
+
+async fn follow(client: &Client) -> Result<WorkflowHandle, ClientError> {
+    client.workflow(b"event-driven")
+        .source(b"external-events", b"events.>")
+        .step(b"process", |ctx: StepContext| async move {
+            Ok(StepResult { context: ctx.context })
+        })
+        .start().await
+}
 ```
 
 ## Stream Management
 
-```rust
-client.delete_message(b"orders", 42).await?;
+```rust,no_run
+use arbitro_client_tokio::{Client, ClientError};
+
+async fn clean_up(client: &Client) -> Result<(), ClientError> {
+    client.delete_message(b"ORDERS", 42).await?;
+    client.drain_subject(b"ORDERS", b"orders.new").await?;
+    client.purge_stream(b"ORDERS").await?;
+    client.delete_stream(b"ORDERS").await?;
+    Ok(())
+}
 ```
 
-## Replication
-
-Replication is transparent to the client -- `replicas` is set at `create_stream` time. The client publishes normally; the broker handles replication internally.
+`replicas` of a stream is stored, but the broker keeps its messages on one node only.
 
 ## License
 

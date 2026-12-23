@@ -1,22 +1,10 @@
 //! Putting a workflow together.
 
 use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
 
 use super::{ResumeContext, StepContext, StepOutcome, StepResult, TimeoutContext};
 use crate::client::Client;
-
-type Answer<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
-pub(super) type Handler<C, T> = Arc<dyn Fn(C) -> Answer<T> + Send + Sync>;
-
-fn handler<C, T, F, Fut>(f: F) -> Handler<C, T>
-where
-    F: Fn(C) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Result<T, String>> + Send + 'static,
-{
-    Arc::new(move |context| Box::pin(f(context)))
-}
+use crate::workers::{handler, Handler};
 
 pub(super) enum StepKind {
     Normal(Handler<StepContext, StepResult>),

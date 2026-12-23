@@ -9,15 +9,20 @@
 
 Arbitro's unique power is not "streams + consumers" -- that is table stakes. It is **per-subject, per-consumer flow control** with wildcard patterns, resolved at delivery time with O(1) atomics on the hot path.
 
-```rust
-let consumer_cfg = ConsumerConfig::new(b"gateway", b"ORDERS")
-    .filter(b"orders.>")
-    .ack_policy(AckPolicy::Explicit)
-    .max_inflight(10000)
-    .max_subject_inflight(b"orders.premium.>", 30)   // 30 per unique premium.*
-    .max_subject_inflight(b"orders.basic.>", 10)     // 10 per unique basic.*
-    .max_subject_inflight(b"orders.freemium.>", 1)   // 1 per unique freemium.*
-    .build();
+```rust,no_run
+use arbitro_client_tokio::{AckPolicy, Client, ClientError, ConsumerBuilder};
+
+async fn gateway(client: &Client, orders: u32) -> Result<u32, ClientError> {
+    ConsumerBuilder::new(b"gateway")
+        .filter(b"orders.>")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(10_000)
+        .max_subject_inflight(b"orders.premium.>", 30) // 30 per unique premium.*
+        .max_subject_inflight(b"orders.basic.>", 10) // 10 per unique basic.*
+        .max_subject_inflight(b"orders.freemium.>", 1) // 1 per unique freemium.*
+        .create(client, orders)
+        .await
+}
 ```
 
 One rule isolates an unbounded number of subjects. A saturated `orders.freemium.u_12345` does **not** impact `orders.freemium.u_12346` -- each unique subject is an independent credit pool.
@@ -27,7 +32,6 @@ One rule isolates an unbounded number of subjects. A saturated `orders.freemium.
 - **Massive Subject Partitioning** -- millions of unique subjects, one rule.
 - **High Throughput** -- optimized hot path, no GC pauses.
 - **Crash-Safe Persistence** -- Magic Byte (0xAF) validation survives `SIGKILL`.
-- **Reactive Model** -- callback + pull subscription modes.
 - **Parallel Architecture** -- publish never blocks on delivery.
 - **Ack Timeout & Nack Delay** -- per-consumer timing wheel auto-nacks stale deliveries and supports delayed requeue.
 - **Message Headers** -- zero-copy TLV key-value metadata attached to messages, transparent to consumers.
@@ -95,7 +99,7 @@ traffic between nodes.
 
 On startup, the broker logs a single summary line of the recovered state:
 
-```
+```text
 INFO arbitro_server::server: listening addr=0.0.0.0:9898
 INFO arbitro_server::observe::summary: broker state ready streams=4 consumers=12 messages=18302 bytes=4823104
 ```
@@ -108,7 +112,7 @@ Every `ARBITRO_METRICS_INTERVAL` seconds it then emits a metrics line with:
 - **Deltas this tick**: `published`, `delivered` (redeliveries included), `acked`,
   `nacked`, `drop_conn_write` (frames for a client that does not read).
 
-```
+```text
 INFO arbitro_server::observe::summary: metrics interval_s=5 connections=2 streams=4
      consumers=12 consumers_paused=0 ack_pending=87 max_ack_pending=43
      stream_messages=18302 stream_bytes=4823104 published=4128 delivered=4115
@@ -132,45 +136,50 @@ via the `ConsumerStats` action -- see the Rust/TypeScript clients for
 
 ## Usage
 
+The examples here are short. The [Rust client](crates/arbitro-client-tokio/README.md)
+shows everything it can do.
+
 ### Publish
 
-```rust
-// Single fire-and-forget
-client.publish(stream_id, b"orders.freemium.u1", payload.into()).unwrap();
+```rust,no_run
+use arbitro_client_tokio::{BatchEntry, Client, ClientConfig, ClientError, StreamBuilder};
+use bytes::Bytes;
 
-// Sync publish — waits for broker confirmation (RepOk)
-let reply = client.publish_sync(stream_id, b"orders.new", payload.into()).await?;
+async fn publish() -> Result<(), ClientError> {
+    let cfg = ClientConfig { addr: "127.0.0.1:9898".into(), ..ClientConfig::default() };
+    let client = Client::connect(cfg).await?;
+    let orders = StreamBuilder::new(b"ORDERS").filter(b"orders.>").create(&client).await?;
+    let payload = Bytes::from_static(b"payload");
 
-// Publish with dedup (idempotency)
-client.publish_with_id(stream_id, b"orders.new", b"order-abc-123", payload.into()).unwrap();
+    // Does not wait
+    client.publish(orders, b"orders.freemium.u1", payload.clone())?;
 
-// High-density batch
-client.publish_batch(stream_id, &[
-    BatchEntry { subject: b"orders.premium.u1", payload: &payload, msg_id: b"" },
-    BatchEntry { subject: b"orders.premium.u2", payload: &payload, msg_id: b"" },
-]).unwrap();
+    // Waits until the broker has it
+    client.publish_wait(orders, b"orders.new", payload.clone()).await?;
+
+    let batch = [
+        BatchEntry::new(b"orders.premium.u1", payload.clone()),
+        BatchEntry::new(b"orders.premium.u2", payload),
+    ];
+    client.publish_batch_wait(orders, &batch).await?;
+    Ok(())
+}
 ```
 
 ### Publish with Headers
 
 Attach arbitrary key-value metadata to messages. Headers are stored alongside the payload and delivered transparently -- consumers receive the user payload without header overhead.
 
-```rust
-// Publish with custom headers (e.g. tracing, routing metadata)
-client.publish_with_headers(
-    stream_id,
-    b"orders.created",
-    &[(b"trace-id", b"abc-123"), (b"source", b"checkout-svc")],
-    payload.into(),
-).await?;
+```rust,no_run
+use arbitro_client_tokio::{Client, ClientError};
+use bytes::Bytes;
 
-// Headers with dedup (msg-id is a well-known header key)
-client.publish_with_headers(
-    stream_id,
-    b"orders.created",
-    &[(b"msg-id", b"order-abc-123"), (b"priority", b"high")],
-    payload.into(),
-).await?;
+async fn publish(client: &Client, orders: u32, payload: Bytes) -> Result<(), ClientError> {
+    // `msg-id` is a well-known key: the broker refuses the same one twice
+    let headers: &[(&[u8], &[u8])] = &[(b"trace-id", b"abc-123"), (b"msg-id", b"order-abc-123")];
+    client.publish_with_headers(orders, b"orders.created", headers, payload).await?;
+    Ok(())
+}
 ```
 
 ```typescript
@@ -198,51 +207,30 @@ err := client.Publish(ctx, "orders", "orders.created", payload,
 
 Headers use a zero-copy TLV wire format -- no serialization overhead on the broker hot path. The broker persists headers alongside the entry and strips them on delivery so consumers see only the user payload.
 
-### Callback subscription (zero-latency)
+### Consume at your own speed
 
-```rust
-let _handle = consumer.subscribe_callback(Some(b"orders.premium.>"), move |msg| {
-    println!("VIP logic fired: {:?}", msg.subject);
-    msg.ack();
-}).await?;
-```
+The broker delivers up to `max_inflight` messages, then waits for an ack before
+it sends another. `0` is no limit.
 
-### Worker-paced consumption (pull semantics)
+```rust,no_run
+use arbitro_client_tokio::{AckPolicy, Client, ClientError, ConsumerBuilder};
 
-Arbitro does not have a separate `Pull` action on the wire. Pull-style
-flow control is an emergent property of the existing primitives:
+async fn work(client: &Client, orders: u32) -> Result<(), ClientError> {
+    let consumer = ConsumerBuilder::new(b"worker")
+        .filter(b"orders.basic.>")
+        .max_inflight(10)
+        .ack_policy(AckPolicy::Explicit)
+        .create(client, orders)
+        .await?;
 
-```rust
-// Create the consumer with explicit acks + a bounded inflight cap.
-// `max_inflight = N` means the broker will deliver up to N messages,
-// then stop until the consumer acks — exactly the "fetch N, process,
-// fetch N more" loop you'd expect from a pull API.
-let consumer = ConsumerBuilder::new(b"worker")
-    .filter(b"orders.basic.>")
-    .max_inflight(10)
-    .ack_policy(AckPolicy::Explicit)
-    .create(&client, stream_id).await?;
-
-let mut sub = client.subscribe(stream_id, consumer, b"").await?;
-while let Some(msg) = sub.recv().await {
-    // Process at your own speed. The broker stops pushing once
-    // `max_inflight` is reached and resumes as you ack.
-    msg.ack();
-}
-```
-
-The `recv()` call drains a client-side buffer that the broker pushes
-into; flow control is enforced server-side by `max_inflight + Ack`.
-Set `max_inflight = u32::MAX` for firehose / pure-push behaviour.
-
-### Negative acknowledgement with delay
-
-```rust
-while let Some(msg) = sub.next().await {
-    match process(&msg) {
-        Ok(_) => msg.ack(),
-        Err(_) => msg.nack_delay(5000), // retry after 5 seconds
+    let mut sub = client.subscribe(orders, consumer, b"").await?;
+    while let Some(msg) = sub.recv().await {
+        match std::str::from_utf8(msg.data()) {
+            Ok(_) => msg.ack(),
+            Err(_) => msg.nack_delay(5_000), // again after 5 seconds
+        }
     }
+    Ok(())
 }
 ```
 
@@ -250,17 +238,21 @@ while let Some(msg) = sub.next().await {
 
 Register distributed cron jobs directly on the broker. Multiple workers can register the same name -- only one receives each fire (queue semantics). Crons survive reconnects automatically.
 
-```rust
-let cron = client.cron(b"billing-monthly")
-    .every(b"0 0 1 * *")
-    .tz(b"America/New_York")
-    .run(|ctx| async move {
-        process_billing(ctx.fire_count).await;
-    })
-    .await?;
+```rust,no_run
+use arbitro_client_tokio::{Client, ClientError};
 
-// Later:
-cron.stop().await?;
+async fn billing(client: &Client) -> Result<(), ClientError> {
+    let cron = client.cron(b"billing-monthly")
+        .every(b"0 0 1 * *")
+        .tz(b"America/New_York")
+        .run(|ctx| async move {
+            println!("bill number {}", ctx.fire_count);
+        })
+        .await?;
+
+    // Later:
+    cron.stop().await
+}
 ```
 
 ```typescript
@@ -278,11 +270,17 @@ Cron jobs live in memory -- if the broker restarts, clients re-register automati
 
 ## Delayed Publish
 
-Schedule message delivery for the future. Messages are persisted immediately -- if the broker restarts, delayed messages survive and deliver on time.
+Schedule message delivery for the future, at most 7 days ahead. Messages are persisted immediately -- if the broker restarts, delayed messages survive and deliver on time.
 
-```rust
-// Deliver this message 5 seconds from now
-let reply = client.publish_delayed(stream_id, b"orders.reminder", payload.into(), 5000).await?;
+```rust,no_run
+use arbitro_client_tokio::{Client, ClientError};
+use bytes::Bytes;
+
+async fn remind(client: &Client, orders: u32, payload: Bytes) -> Result<(), ClientError> {
+    // 5 seconds from now
+    client.publish_delayed(orders, b"orders.reminder", payload, 5_000).await?;
+    Ok(())
+}
 ```
 
 ```typescript
@@ -295,41 +293,36 @@ Workflows are **entirely client-side**. The broker provides streams, consumer gr
 
 ### Example (Rust)
 
-```rust
-let wf = client.workflow(b"order-process")
-    .trigger(b"orders.created")
-    .trigger_stream(orders_stream_id)
-    .step(b"validate", |ctx| async move {
-        let order = validate(ctx.context)?;
-        Ok(StepResult { context: order })
-    })
-    .compensate(b"validate", |ctx| async move {
-        rollback_validation(ctx.context).await;
-        Ok(StepResult { context: ctx.context })
-    })
-    .step(b"charge", |ctx| async move {
-        let receipt = charge(ctx.context).await?;
-        Ok(StepResult { context: receipt })
-    })
-    .compensate(b"charge", |ctx| async move {
-        refund(ctx.context).await;
-        Ok(StepResult { context: ctx.context })
-    })
-    .step(b"ship", |ctx| async move {
-        let tracking = ship(ctx.context).await?;
-        Ok(StepResult { context: tracking })
-    })
-    .max_retries(3)
-    .max_context_size(256 * 1024)
-    .ack_wait_ms(30_000)
-    .max_inflight(10)
-    .start().await?;
+```rust,no_run
+use arbitro_client_tokio::{Client, ClientError, StepContext, StepResult};
 
-// Trigger manually (auto-trigger also works via trigger_stream)
-let instance_id = wf.trigger(&client, b"initial context").await?;
+async fn ship_orders(client: &Client, orders: u32) -> Result<(), ClientError> {
+    let wf = client.workflow(b"order-process")
+        .trigger(b"orders.created")
+        .trigger_stream(orders)
+        .step(b"charge", |ctx: StepContext| async move {
+            Ok(StepResult { context: [b"paid: ", &ctx.context[..]].concat() })
+        })
+        // Called when `ship` fails for good
+        .compensate(b"charge", |ctx: StepContext| async move {
+            println!("order {} is refunded", ctx.instance_id);
+            Ok(StepResult { context: ctx.context })
+        })
+        .step(b"ship", |ctx: StepContext| async move {
+            println!("order {} is on its way", ctx.instance_id);
+            Ok(StepResult { context: ctx.context })
+        })
+        .max_retries(3)
+        .start().await?;
 
-// Stop processing
-wf.stop();
+    // A message in the stream starts an instance, and so does this
+    wf.trigger(client, b"initial context").await?;
+
+    // Take no more tasks, and finish the ones that run
+    wf.stop();
+    wf.stopped().await;
+    Ok(())
+}
 ```
 
 ### Features
@@ -340,10 +333,10 @@ wf.stop();
 | **Saga / Compensation** | `.compensate()` registers rollback handlers per step. On permanent failure, compensations run in reverse for all completed steps. |
 | **Dead Letter Queue** | After `max_retries` exhausted, task + error go to `_wf_{name}_dlq` stream. |
 | **Context guard** | `max_context_size` (default 256 KB) rejects oversized payloads. |
-| **Multi-worker distribution** | Consumer group with round-robin delivery. Each process gets its own consumer in the shared group. |
+| **Multi-worker distribution** | All processes share the tasks, and go on with the ones of a process that died. |
 | **Idempotent transitions** | `publish_with_id` deduplicates step publishes. Survives broker restart. |
 | **Suspend / Resume** | `.suspend_step()` parks a workflow instance until an external event arrives via `wf.resume()`. |
-| **Cancel** | `wf.cancel(instance_id)` terminates a running or suspended instance. |
+| **Cancel** | `wf.cancel(instance_id)` ends an instance that is suspended. One that is running goes on. |
 | **Source** | `.source(stream, subject)` triggers instances from an external stream. |
 
 ## Clustering

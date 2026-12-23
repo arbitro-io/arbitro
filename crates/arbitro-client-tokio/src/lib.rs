@@ -53,6 +53,15 @@ pub(crate) mod publish;
 pub(crate) mod state;
 pub(crate) mod transport;
 pub(crate) mod unique;
+pub(crate) mod workers;
+
+/// The examples have to compile.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct Readme;
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+pub struct ReadmeOfTheBroker;
 
 #[doc(hidden)]
 pub mod bench_helpers {

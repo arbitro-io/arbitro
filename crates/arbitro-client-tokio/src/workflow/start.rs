@@ -19,6 +19,7 @@ use crate::consumer_builder::ConsumerBuilder;
 use crate::error::ClientError;
 use crate::manage::number_in;
 use crate::stream_builder::StreamBuilder;
+use crate::workers::Group;
 
 /// How long a message id counts as seen.
 const WINDOW_MS: u32 = 300_000;
@@ -80,32 +81,21 @@ impl WorkflowBuilder {
         Ok(all)
     }
 
-    /// Share the messages with everyone in `group`. All workers use the same
-    /// consumer, so none is left behind by one that died. Its settings are
-    /// part of its name: a new version may come with others.
     async fn join(
         &self,
         stream: u32,
-        group: &str,
+        name: &str,
         filter: &[u8],
     ) -> Result<SubscriptionHandle, ClientError> {
-        let name = format!("{group}_{}x{}", self.max_inflight, self.ack_wait_ms);
-        let consumer = ConsumerBuilder::new(name.as_bytes())
-            .group(group.as_bytes())
-            .filter(filter)
-            .ack_policy(AckPolicy::Explicit)
-            .max_inflight(self.max_inflight)
-            .ack_wait_ms(self.ack_wait_ms);
-        let consumer = consumer.create(&self.client, stream).await?;
-        self.client.subscribe(stream, consumer, filter).await
+        let Self { max_inflight, ack_wait_ms, .. } = *self;
+        Group { name, filter, max_inflight, ack_wait_ms }.join(&self.client, stream).await
     }
 }
 
 async fn open_streams(client: &Client, names: &Names) -> Result<Streams, ClientError> {
     let (kept, once_done) = (RetentionPolicy::Limits, RetentionPolicy::WorkQueue);
     let open = |what, filter, retention| open(client, names.internal(what), filter, retention);
-    // The user may have given the dead letters limits. Creating a stream that
-    // is there would set them back.
+    // Creating one that is there would take back the limits its user set.
     let dead_letters = client.get_stream(names.internal("dlq").as_bytes()).await;
     let dead_letters = match dead_letters {
         Err(ClientError::Broker { code: ErrorCode::StreamNotFound }) => {

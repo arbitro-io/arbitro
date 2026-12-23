@@ -8,12 +8,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 use tracing::warn;
 
 use arbitro_proto::error::ErrorCode;
 
-use super::builder::{Handler, Step, StepKind};
+use super::builder::{Step, StepKind};
 use super::codec::{Event, Names, Task, COMPENSATION_BIT};
 use super::suspended::Suspended;
 use super::{StepContext, StepOutcome, StepResult};
@@ -22,9 +21,7 @@ use crate::consume::message::Message;
 use crate::consume::SubscriptionHandle;
 use crate::error::{ClientError, RequestResult};
 use crate::manage::number_in;
-
-/// Until a message that could not be handled comes again.
-const RETRY_MS: u32 = 250;
+use crate::workers::{call, serve, RETRY_MS};
 
 pub(super) struct Streams {
     pub tasks: u32,
@@ -73,27 +70,8 @@ impl From<ClientError> for Fault {
 pub(super) type Handled = Result<(), Fault>;
 
 impl Worker {
-    /// Take messages until told to stop, and finish the ones that run then.
-    pub async fn serve(self: Arc<Self>, mut from: SubscriptionHandle, origin: Origin) {
-        let running = TaskTracker::new();
-        loop {
-            let msg = tokio::select! {
-                biased;
-                () = self.stop.cancelled() => break,
-                msg = from.recv() => msg,
-            };
-            let Some(msg) = msg else { break };
-            running.spawn(Arc::clone(&self).handle(msg, origin.clone()));
-        }
-        running.close();
-        loop {
-            tokio::select! {
-                biased;
-                () = running.wait() => return,
-                // One of the others can have it.
-                Some(msg) = from.recv() => msg.nack_delay(RETRY_MS),
-            }
-        }
+    pub async fn serve(self: Arc<Self>, from: SubscriptionHandle, origin: Origin) {
+        serve(from, &self.stop, |msg| Arc::clone(&self).handle(msg, origin.clone())).await;
     }
 
     async fn handle(self: Arc<Self>, msg: Message, origin: Origin) {
@@ -284,24 +262,4 @@ pub(super) fn once(published: RequestResult) -> Result<u64, ClientError> {
         Err(ClientError::Broker { code: ErrorCode::IdempotencyDuplicate }) => Ok(0),
         published => number_in(&published?),
     }
-}
-
-/// In a task of its own: a handler that panics has failed, its worker has not.
-pub(super) async fn call<C, T>(handler: &Handler<C, T>, context: C) -> Result<T, String>
-where
-    C: Send + 'static,
-    T: Send + 'static,
-{
-    let handler = Arc::clone(handler);
-    let called = tokio::spawn(async move { handler(context).await }).await;
-    called.unwrap_or_else(|e| Err(why_it_ended(e)))
-}
-
-fn why_it_ended(e: tokio::task::JoinError) -> String {
-    let Ok(panic) = e.try_into_panic() else {
-        return "cancelled".into();
-    };
-    let said = panic.downcast_ref::<String>().map(String::as_str);
-    let said = said.or_else(|| panic.downcast_ref::<&str>().copied());
-    format!("panicked: {}", said.unwrap_or("without a word"))
 }
