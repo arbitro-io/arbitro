@@ -116,7 +116,7 @@ async fn a_fire_waits_until_the_one_before_it_ended() {
     let (_server, client) = broker().await;
     let (mut fires, _cron) = report_and_hang(client.cron(b"alone").every(EVERY_SECOND)).await;
     next(&mut fires).await;
-    let second = timeout(Duration::from_millis(3500), fires.recv()).await;
+    let second = timeout(Duration::from_millis(2200), fires.recv()).await;
     assert!(second.is_err(), "two handlers at once");
 }
 

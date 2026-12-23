@@ -170,34 +170,16 @@ async fn persistent_dedup_survives_restart() {
         .await
         .expect("subscribe_dedup 2");
 
-    // Drain whatever the broker redelivers for a bounded window. Any message
-    // that reaches the handler here is a dedup MISS.
-    let mut reprocessed = 0u32;
-    let drain = tokio::time::sleep(Duration::from_secs(3));
-    tokio::pin!(drain);
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut drain => break,
-            msg = sub2.recv() => match msg {
-                Some(m) => { reprocessed += 1; m.ack(); }
-                None => break,
-            },
+    // Whatever reaches the handler here was missed.
+    for _ in 0..100 {
+        let missed = tokio::time::timeout(Duration::from_millis(100), sub2.recv()).await;
+        assert!(missed.is_err(), "a message was handled twice");
+        if c2.metrics().snapshot().dedup_hits >= u64::from(TOTAL) {
+            break;
         }
     }
-
     let dedup_hits = c2.metrics().snapshot().dedup_hits;
-    eprintln!("session2: reprocessed={reprocessed} dedup_hits={dedup_hits}");
-
-    assert_eq!(
-        reprocessed, 0,
-        "persistent dedup failed: {reprocessed} messages reprocessed after restart"
-    );
-    // The redelivered messages must have been caught by the durable dedup slot.
-    assert_eq!(
-        dedup_hits as u32, TOTAL,
-        "expected all {TOTAL} redeliveries to be deduped, got {dedup_hits}"
-    );
+    assert_eq!(dedup_hits, u64::from(TOTAL), "each comes again once and is held back");
 
     drop(sub2);
     c2.close();

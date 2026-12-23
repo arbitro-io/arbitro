@@ -558,11 +558,11 @@ async fn slow_instances_are_handled_together_and_once() {
     let handle = client
         .workflow(b"slow")
         .trigger(b"unused")
-        .ack_wait_ms(1_000)
+        .ack_wait_ms(500)
         .step(b"slow", move |ctx: StepContext| {
             run.add(ctx.instance_id);
             async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 done(b"")
             }
         })
@@ -572,7 +572,8 @@ async fn slow_instances_are_handled_together_and_once() {
     for _ in 0..10 {
         handle.trigger(&client, b"").await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    // One after the other they take 1.5 s, and some would be given again.
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
     assert_eq!(runs.count(), 10);
     server.shutdown().await;
 }

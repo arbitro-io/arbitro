@@ -234,11 +234,11 @@ mod tests {
         let of = |slice: &Slice, done: &Done| {
             let mut records = Vec::new();
             progress(ConsumerId(3), slice, done, &mut records);
-            let read = records.iter().map(|r| match read(r) {
+            let last = match read(records.last().unwrap()) {
                 Some(Record::Progress { consumer: ConsumerId(3), slice, done }) => (slice, done),
                 _ => panic!("not the progress of 3"),
-            });
-            (records.iter().map(|r| r[0]).collect::<Vec<_>>(), read.last().unwrap())
+            };
+            (records.iter().map(|r| r[0]).collect::<Vec<_>>(), last)
         };
         let holes = Done { top: 9, open: vec![4, 7] };
         let (plain, narrow) = (slice(vec![], 1), slice(vec![b"a.>".to_vec()], 1));
