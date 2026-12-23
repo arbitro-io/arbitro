@@ -260,7 +260,7 @@ async fn delayed_publish_duplicate_msg_id_is_deduped() {
 ///
 /// Semantics note: the quota is evaluated against the store's occupancy at
 /// PUBLISH time (mirror of the immediate path). Maturation itself does not
-/// re-check — that gap is documented in ROBUSTNESS_AUDIT.md.
+/// check again.
 #[tokio::test(flavor = "multi_thread")]
 async fn delayed_publish_respects_discard_new_quota() {
     let dir = tempfile::tempdir().unwrap();

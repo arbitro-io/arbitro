@@ -21,6 +21,8 @@ oldest messages. Check the limits of your streams before you upgrade.
 - Acking a message of a `work_queue` stream deletes it.
 - A publish with a reply address obeys the quota and the idempotency window
   like any other.
+- A setting without effect is named in the log: more than one replica, the
+  retention `interest`, and a retention or discard that does not exist.
 
 ### Behaviour change — settings and permissions count
 
@@ -160,6 +162,9 @@ at a time.
   `arbitro-raft` next to this repository, and opens its port to this machine
   only.
 - The image has TLS, and reports its health to docker.
+- The image was linked with musl, whose malloc lets one thread in at a time. With
+  glibc, four connections publish 7.4M messages a second, not 4.4M. It has 12 MB,
+  not 8.
 - Kubernetes: an update waited for ever for the volume of the old pod, the
   broker could not write to its volume, and the probes only opened a socket. The
   version of the image is fixed. `kubectl apply -k deploy/k8s`.

@@ -3,12 +3,9 @@
 //!
 //! ## The invariant under test
 //!
-//! After the `refactor/consumer-owned-counters` PR, per-(consumer,
-//! subject) inflight lives in the drain thread's
-//! `ConsumerSubjects` map, and `dec()` removes the entry when its
-//! count reaches zero. The whole point of moving off papaya was to
-//! make that removal safe (no ABA hazard under single-thread
-//! ownership). If the invariant holds:
+//! What is in flight per (consumer, subject) is counted in the
+//! `ConsumerSubjects` of the drain, and an entry goes when its count
+//! reaches zero. So:
 //!
 //!   * over K iterations of "publish N unique subjects → ack all" the
 //!     map should return to size 0 after each batch
@@ -27,9 +24,8 @@
 //!   should be back to `total() == 0` and `distinct_subjects() == 0`.
 //!
 //! Repeat `ITERATIONS` times. Report RSS at every iter so a leak shows
-//! up as a monotonic climb. With the refactor in place, RSS should
-//! plateau after the first few iters (Vec/HashMap capacity stays at
-//! peak, but no new pages are committed).
+//! up as a monotonic climb. RSS should plateau after the first few iters
+//! (Vec/HashMap capacity stays at peak, but no new pages are committed).
 //!
 //! ## bench_safety waiver
 //!

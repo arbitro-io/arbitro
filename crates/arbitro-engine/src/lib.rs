@@ -270,11 +270,8 @@ impl ArbitroEngine {
         self.ctx.catalog.resume_consumer(id)
     }
 
-    /// Set max inflight per subject by pattern on a stream.
-    ///
-    /// The limit lives on the stream's match table; the actual
-    /// enforcement happens on the server's drain thread (per-consumer
-    /// `ConsumerSubjects.can`). The engine just stores the policy.
+    /// Set max inflight per subject by pattern on a stream. The engine only
+    /// keeps the limit, in the match table; the drain of the server holds to it.
     pub fn set_max_subject_inflight(
         &mut self,
         stream_id: StreamId,

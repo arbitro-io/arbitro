@@ -92,6 +92,8 @@ fn map_stream_config(wire: &proto::config::StreamConfig) -> engine::catalog::Str
 | `persistence/recovery.rs` | The publish ids seen, from the stored messages | `router` |
 | `persistence/shard_marker.rs` | Refuses a directory written with another number of shards | `arbitro-store` |
 | `common/pem.rs` | Certificates and keys from their files, and the one crypto provider | `tokio-rustls` (feature-gated) |
+| `config/mod.rs`, `config/env.rs` | Every setting, its default, and its name in the environment | — |
+| `logging.rs` | Starts the log. `SIGHUP` turns its details on and off | — |
 | `cron.rs` | Schedules, and which connection a due cron goes to | `transport/registry` |
 | `cluster/boot.rs` | Starts the raft node and the replication, when there are peers | `cluster/*` |
 | `cluster/agreement.rs` | Has the cluster agree on a change of the catalog, and carries out what it agreed on | `catalog`, `arbitro-raft` |

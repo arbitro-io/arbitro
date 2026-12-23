@@ -235,7 +235,7 @@ async fn reset_streams(client: &Client, names: &[Vec<u8>]) -> Vec<u32> {
     ids
 }
 
-// ── Single publish (1 msg per RTT) ─────────────────────────────
+// ── Single publish (one frame per message, nobody waits but the last) ──
 
 async fn run_single(
     clients: &[Client],
@@ -253,7 +253,7 @@ async fn run_single(
         let subject = stream_subject(&names[slot]);
         let payload = payload.clone();
         js.spawn(async move {
-            for _ in 0..msgs {
+            for _ in 1..msgs {
                 loop {
                     match c.publish(stream_id, &subject, Bytes::copy_from_slice(&payload)) {
                         Ok(()) => break,
@@ -264,6 +264,10 @@ async fn run_single(
                     }
                 }
             }
+            // The last one waits, for the reason `run_batch` gives.
+            c.publish_wait(stream_id, &subject, Bytes::copy_from_slice(&payload))
+                .await
+                .expect("publish_wait (tail confirmation)");
         });
     }
     // `is_some()` would swallow a JoinError: a panicking task then reads as

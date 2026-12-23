@@ -168,21 +168,11 @@ struct HeldId {
     bytes: Box<[u8]>,
 }
 
-/// Per-shard dedup state. Holds a membership map keyed by
-/// `(stream, hash)` and a wheel that schedules each entry's removal.
+/// The message ids that a shard has seen, and a wheel that says when each may be
+/// forgotten. Whatever is in one is in the other.
 ///
-/// `seen` and `wheel` are kept in lock-step: every insert hits both,
-/// every wheel-advanced entry is removed from `seen`. A bug in one
-/// without the other would either leak memory (entry in `seen` not
-/// in any wheel bucket) or break the dedup contract (wheel entry not
-/// in `seen`). The two-line invariant is tested below.
-///
-/// **M2**: the value side stores the full `msg_id` bytes so a 64-bit
-/// FoldHash collision between two distinct ids does not silently
-/// drop the second publish. On a hash hit we compare bytes; only an
-/// exact match counts as a duplicate. The slot is a `SmallVec`-style
-/// `Vec<Vec<u8>>` to handle the rare case where multiple ids genuinely
-/// collide — typically length 1.
+/// **M2**: the ids are kept whole. Two of them can have the same hash, and the
+/// second one is no duplicate.
 pub struct IdempotencyTracker {
     /// Random seed: the keys come from msg_ids the client chooses.
     seen: HashMap<(StreamId, u64), Vec<HeldId>, RandomState>,

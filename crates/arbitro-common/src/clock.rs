@@ -1,5 +1,5 @@
 //! Shared monotonic millisecond clock — replaces per-publish
-//! `SystemTime::now()` syscalls (F7 optimisation in OPTIMIZATION.md).
+//! `SystemTime::now()` syscalls.
 //!
 //! A single `tokio` task updates an `AtomicU64` once per millisecond
 //! (1000 Hz). Hot paths read the value with one `Relaxed` load (~1 ns).

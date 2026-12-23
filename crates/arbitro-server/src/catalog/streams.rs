@@ -4,7 +4,7 @@ use arbitro_common::name_registry::StreamQuota;
 use arbitro_engine_v2::catalog::StreamConfig;
 use arbitro_engine_v2::common::wire_hash_32;
 use arbitro_engine_v2::types::StreamId;
-use arbitro_proto::config::RetentionPolicy;
+use arbitro_proto::config::{DiscardPolicy, RetentionPolicy};
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::cold::CreateStream;
 use arbitro_proto::validate::{validate_name, validate_subject};
@@ -51,8 +51,15 @@ fn warn_of_no_effect(asked: &CreateStream) {
         let replicas = asked.replicas;
         tracing::warn!(%stream, replicas, "no replicas: a message stays on the node that takes it");
     }
-    if RetentionPolicy::from_u8(asked.retention) == Some(RetentionPolicy::Interest) {
-        tracing::warn!(%stream, "retention `interest` is kept as `limits`: acks delete nothing");
+    match RetentionPolicy::from_u8(asked.retention) {
+        Some(RetentionPolicy::Interest) => {
+            tracing::warn!(%stream, "retention `interest` is kept as `limits`: acks delete nothing");
+        }
+        None => tracing::warn!(%stream, retention = asked.retention, "no such retention, taken as 0"),
+        Some(_) => {}
+    }
+    if DiscardPolicy::from_u8(asked.discard).is_none() {
+        tracing::warn!(%stream, discard = asked.discard, "no such discard, taken as 0: `old`");
     }
 }
 
