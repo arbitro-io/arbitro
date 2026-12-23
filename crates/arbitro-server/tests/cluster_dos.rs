@@ -236,6 +236,24 @@ async fn idle_inbound_connections_release_their_permit() {
     );
 }
 
+/// The port and the peers of a transport used to outlive it: a node could not
+/// join again from the same process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transport_takes_its_port_and_its_peers_along() {
+    let receiver = transport_with(ClusterTransportLimits::default()).await;
+    let addr = receiver.local_addr();
+    let mut peer = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    peer.write_all(&frame(1, 7, 0, &[])).await.expect("send");
+    let mut buf = [0u8; 64];
+    let heard = receiver.recv_frame_timeout(Duration::from_secs(2), &mut buf).await;
+    assert_eq!(heard.expect("receive"), Some(RAFT_FRAME_HEADER_SIZE));
+
+    drop(receiver);
+    let closed = tokio::time::timeout(Duration::from_secs(2), peer.read(&mut buf)).await;
+    assert!(matches!(closed, Ok(Ok(0) | Err(_))), "its peer is still connected");
+    TcpRaftTransport::new(addr, HashMap::new()).await.expect("its port is free");
+}
+
 /// AUDIT N-9. Plaintext cluster frames were accepted from any host unless
 /// the operator opted into strict_from; the production default must bind a
 /// connection to the peers configured for its address.

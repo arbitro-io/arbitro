@@ -35,6 +35,7 @@ use arbitro_raft::{PeerId, RaftError, RaftTransport, RAFT_FRAME_HEADER_SIZE};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 use super::security::ClusterSecurityConfig;
 
@@ -293,6 +294,8 @@ impl AllowedFrom {
 }
 
 pub struct TcpRaftTransport {
+    /// The listener and every inbound connection: they end with the transport.
+    _accepting: JoinSet<()>,
     peers: Arc<HashMap<PeerId, SocketAddr>>,
     connections: Arc<Mutex<HashMap<PeerId, Arc<tokio::sync::Mutex<PeerStream>>>>>,
     incoming_rx: Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
@@ -385,20 +388,19 @@ impl TcpRaftTransport {
         let accept_peers = peers.clone();
         let accept_spoof = spoof_rejected.clone();
         let accept_guard = guard.clone();
-        tokio::spawn(async move {
-            Self::accept_loop(
-                listener,
-                accept_tx,
-                accept_repl_tx,
-                accept_security,
-                accept_peers,
-                accept_spoof,
-                accept_guard,
-            )
-            .await;
-        });
+        let mut accepting = JoinSet::new();
+        accepting.spawn(Self::accept_loop(
+            listener,
+            accept_tx,
+            accept_repl_tx,
+            accept_security,
+            accept_peers,
+            accept_spoof,
+            accept_guard,
+        ));
 
         Ok(Self {
+            _accepting: accepting,
             peers,
             connections: Arc::new(Mutex::new(HashMap::new())),
             incoming_rx: Mutex::new(rx),
@@ -451,8 +453,8 @@ impl TcpRaftTransport {
 
     /// Take the replication receiver out of the transport. Must be called
     /// BEFORE the transport is moved into `RaftNode::new()`. Returns the
-    /// receiver end of the replication channel; the caller (typically
-    /// `server.rs`) passes it to the `follower_replication_loop`.
+    /// receiver end of the replication channel; the caller passes it to the
+    /// `follower_replication_loop`.
     ///
     /// Returns `None` if already taken.
     pub fn take_replication_rx(&self) -> Option<tokio::sync::mpsc::Receiver<Vec<u8>>> {
@@ -468,9 +470,25 @@ impl TcpRaftTransport {
         spoof: Arc<AtomicU64>,
         guard: Arc<InboundGuard>,
     ) {
+        let mut inbound = JoinSet::new();
         loop {
-            let Ok((stream, remote)) = listener.accept().await else {
-                break;
+            let accepted = tokio::select! {
+                Some(ended) = inbound.join_next() => {
+                    if let Err(e) = ended {
+                        tracing::error!(error = %e, "the task of a cluster connection died");
+                    }
+                    continue;
+                }
+                accepted = listener.accept() => accepted,
+            };
+            let (stream, remote) = match accepted {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    tracing::error!(error = %e, "cluster transport: accept failed");
+                    // ROB-2: out of file descriptors it fails again at once.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
             };
             // D3 accept-jail: a source that recently committed a fatal
             // protocol offense (oversize frame, rate breach) is refused
@@ -501,7 +519,7 @@ impl TcpRaftTransport {
             let conn_peers = peers.clone();
             let conn_spoof = spoof.clone();
             let conn_guard = guard.clone();
-            tokio::spawn(async move {
+            inbound.spawn(async move {
                 // Hold the connection-cap permit for the connection's life.
                 let _permit = permit;
                 Self::handle_inbound(
