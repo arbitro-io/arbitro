@@ -212,7 +212,7 @@ All clients agree on these names:
 | Stream | `_svc-<name>`, with the subjects `_svc.<name>.>` |
 | Group of the workers | `_svc-<name>-worker` |
 | Requests | `_svc.<name>.m.<method>` |
-| Replies | `_svc.<name>._r.<instance>.<number>` |
+| Replies | `_svc.<name>._re.<instance>.<number>` |
 | Reply address | `[0xFF][stream_id LE u32][reply subject bytes]` |
 
 What nobody took within an hour is deleted.

@@ -76,13 +76,18 @@ or was restarted. It is rebuilt, and its messages keep their format:
 
 ### Behaviour change — services of the Rust client
 
-The stream, the subjects and the reply address keep their format.
+Old and new instances of a service work side by side, so they can be replaced one
+at a time.
 
 - Two processes gave their first service the same instance number, and one could
   get the reply to the request of the other.
 - All instances use one consumer for the requests and one for the replies. Every
   instance left two of its own in the broker for ever. **Delete the old ones,**
-  `_svc-<name>-worker-<n>` and `_svc-<name>-reply-<n>`, with `arbitroctl`.
+  `_svc-<name>-worker-<n>` and `_svc-<name>-reply-<n>`, with `arbitroctl`, when
+  the last old instance is gone and a new one has started. Without either, the new
+  one handles the requests of the last hour again.
+- Replies come in below `_svc.<name>._re.`; it was `_r.`. The reply address in a
+  request says where, so nobody has to know.
 - `max_inflight` is now for all instances together. Over 65,535 it is refused:
   65,536 meant no limit.
 - A handler for `get` was also called for `get_all`. It now gets `get` and
@@ -123,7 +128,8 @@ The stream, the subjects and the reply address keep their format.
 - Purged messages came back after a restart when their segment was sealed.
 - Purging or deleting a stream freed nothing. The space is now given back.
 - A broker that cannot read its journal or its metadata log refuses to start.
-  It used to log the error and serve without the data.
+  It used to log the error and serve without the data. So does one whose record of
+  a stream is broken before others: they took its id, and lost their messages.
 - Deleting a cron that does not exist is no longer `InternalError`.
 - Streams or consumers created at the same moment could swap their messages and
   their progress at the next restart.

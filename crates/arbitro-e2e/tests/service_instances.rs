@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arbitro_client_tokio::{Client, ClientConfig, Service};
+use arbitro_client_tokio::{
+    decode_reply_to, AckPolicy, Client, ClientConfig, ConsumerBuilder, DeliverMode, Service,
+    StreamBuilder,
+};
 use bytes::Bytes;
 use test_helper::{eventually, in_another_process, TestServer, TestServerBuilder};
 
@@ -70,6 +73,82 @@ async fn instances_that_come_and_go_leave_nothing_behind() {
         consumers.push(TestServer::consumer_count(&listed));
     }
     assert!(consumers.iter().all(|n| *n == consumers[0]), "consumers: {consumers:?}");
+    server.shutdown().await;
+}
+
+/// An echo service as clients up to 0.3 opened it: two consumers for each
+/// instance. Tells how many requests it handled.
+async fn old_instance(client: &Client, name: &str, number: u32) -> Arc<AtomicUsize> {
+    let stream = StreamBuilder::new(format!("_svc-{name}").as_bytes())
+        .filter(format!("_svc.{name}.>").as_bytes())
+        .max_age_secs(3600)
+        .create(client)
+        .await
+        .unwrap();
+    let group = format!("_svc-{name}-worker");
+    let (worker, methods) = (format!("{group}-{number}"), format!("_svc.{name}.m.>"));
+    let worker = ConsumerBuilder::new(worker.as_bytes())
+        .group(group.as_bytes())
+        .filter(methods.as_bytes())
+        .max_inflight(1024)
+        .ack_policy(AckPolicy::Explicit)
+        .ack_wait_ms(30_000)
+        .create(client, stream)
+        .await
+        .unwrap();
+    let mut requests = client.subscribe(stream, worker, methods.as_bytes()).await.unwrap();
+    let replies = format!("_svc.{name}._r.{number}.>");
+    ConsumerBuilder::new(format!("_svc-{name}-reply-{number}").as_bytes())
+        .filter(replies.as_bytes())
+        .ack_policy(AckPolicy::Explicit)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(client, stream)
+        .await
+        .unwrap();
+    let handled = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&handled);
+    let client = client.clone();
+    tokio::spawn(async move {
+        while let Some(request) = requests.recv().await {
+            let (stream, to) = decode_reply_to(request.reply_to_raw()).unwrap();
+            client.publish(stream, to, request.payload()).unwrap();
+            count.fetch_add(1, SeqCst);
+            request.ack();
+        }
+    });
+    handled
+}
+
+/// Whoever upgrades does not have to stop everything first.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_and_new_instances_share_a_service() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let caller = client.service("caller").build().await.unwrap();
+    let ask = async |i: u8| {
+        let heard = caller.request("mirror", b"echo", Bytes::from(vec![i]), BUDGET_MS).await;
+        assert_eq!(heard.unwrap()[..], [i]);
+    };
+    let before = old_instance(&client, "mirror", 1).await;
+    for i in 0..10 {
+        ask(i).await;
+    }
+    let new = client.service("mirror").build().await.expect("next to an old one");
+    let after = old_instance(&client, "mirror", 2).await;
+    let here = Arc::new(AtomicUsize::new(0));
+    let handled = Arc::clone(&here);
+    new.handle(b"echo", move |request| {
+        handled.fetch_add(1, SeqCst);
+        async move { Ok(request.data().to_vec()) }
+    });
+    for i in 10..40 {
+        ask(i).await;
+    }
+    // One that came before its handler is called again after 250 ms.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let each = [&before, &after, &here].map(|n| n.load(SeqCst));
+    assert_eq!(each.iter().sum::<usize>(), 40, "handled twice: {each:?}");
+    assert!(each.iter().all(|n| *n > 0), "one of them got nothing: {each:?}");
     server.shutdown().await;
 }
 
