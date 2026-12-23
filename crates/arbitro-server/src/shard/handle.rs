@@ -9,26 +9,18 @@ use std::sync::Arc;
 use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
 use arbitro_engine_v2::types::*;
 use arbitro_engine_v2::{ConsumerStateSnapshot, EngineMetrics, MetricsSnapshot};
-use arbitro_store::EntryRef;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::common::reply_v2::send_rep_ok_v2;
 use crate::common::Gate;
 use crate::shard::command::*;
-use crate::shard::router::SharedStore;
-use crate::transport::ConnectionRegistry;
 
 /// Async handle to a shard worker.
 #[derive(Clone)]
 pub struct ShardHandle {
     shard_id: u32,
     tx: mpsc::Sender<ShardCommand>,
-    /// Shared store — publish writes directly, bypassing the shard worker.
-    store: SharedStore,
-    /// Shared gate — publish notifies drain after store append.
+    /// Released on shutdown, so that a parked drain sees it.
     gate: Arc<Gate>,
-    /// Connection registry — publish replies directly to the client.
-    registry: ConnectionRegistry,
     /// Shared metrics — read directly via atomic loads (F9), no shard round-trip.
     metrics: Arc<EngineMetrics>,
 }
@@ -37,17 +29,13 @@ impl ShardHandle {
     pub fn new(
         shard_id: u32,
         tx: mpsc::Sender<ShardCommand>,
-        store: SharedStore,
         gate: Arc<Gate>,
-        registry: ConnectionRegistry,
         metrics: Arc<EngineMetrics>,
     ) -> Self {
         Self {
             shard_id,
             tx,
-            store,
             gate,
-            registry,
             metrics,
         }
     }
@@ -57,43 +45,6 @@ impl ShardHandle {
     }
 
     // ── Hot path ────────────────────────────────────────────────────────
-
-    /// Fire & forget — writes directly to the shared store, signals gate.
-    /// Does NOT go through the shard worker. Publish and drain are
-    /// independent services connected only by store and gate.
-    pub async fn publish(
-        &self,
-        stream_id: StreamId,
-        conn_id: u64,
-        env_seq: u32,
-        entries: Vec<PublishEntryOwned>,
-    ) -> Result<(), SendError> {
-        let store_entries: Vec<EntryRef<'_>> = entries
-            .iter()
-            .map(|e| EntryRef {
-                stream_id: stream_id.raw(),
-                subject: &e.subject,
-                payload: &e.payload,
-                flags: 0,
-                deliver_at_ms: 0,
-            })
-            .collect();
-
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        let first_seq = self
-            .store
-            .lock()
-            .append_batch(&store_entries, now_ms)
-            .map_err(|_| SendError::SHARD_DOWN)?;
-
-        send_rep_ok_v2(&self.registry, conn_id, env_seq as u64, first_seq);
-        self.gate.release();
-        Ok(())
-    }
 
     pub async fn ack(
         &self,
@@ -196,16 +147,12 @@ impl ShardHandle {
     pub async fn create_stream(
         &self,
         config: StreamConfig,
-        max_msgs: u64,
-        max_bytes: u64,
-        max_age_ms: u64,
+        limits: StreamLimits,
     ) -> Result<bool, SendError> {
         let (tx, rx) = oneshot::channel();
         self.send(ShardCommand::CreateStream(CreateStreamCmd {
             config,
-            max_msgs,
-            max_bytes,
-            max_age_ms,
+            limits,
             reply: tx,
         }))
         .await?;
@@ -427,9 +374,12 @@ impl ShardHandle {
         Ok(())
     }
 
-    /// Signal the shard to load the stream_lifecycle sidecar after replay.
-    pub async fn load_stream_lifecycle(&self) -> Result<(), SendError> {
-        self.send(ShardCommand::LoadStreamLifecycle).await
+    /// The replay is over: load the stream_lifecycle sidecar and get ready to
+    /// serve. The inner error is why the shard cannot.
+    pub async fn load_stream_lifecycle(&self) -> Result<std::io::Result<()>, SendError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(ShardCommand::LoadStreamLifecycle(tx)).await?;
+        rx.await.map_err(|_| SendError::SHARD_DOWN)
     }
 
     pub fn send_shutdown(&self) {

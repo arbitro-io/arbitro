@@ -187,7 +187,6 @@ version = "0.8.0"
 dependencies = [
  "arbitro-engine",
  "crc32fast",
- "foldhash",
  "memmap2",
  "tempfile",
  "tracing",

@@ -31,29 +31,22 @@ use crate::shard::command::*;
 use crate::shard::consumer_subjects::ConsumerSubjects;
 use crate::shard::drain_events::DrainEvent;
 use crate::shard::drain_probe::{DrainProbe, ParkVerdict, ReadVerdict, RewindApplied};
+use crate::shard::retention::SWEEP_INTERVAL;
 use crate::shard::router::SharedStore;
 use crate::shard::shared::{DrainNotification, DrainSnapshot, SharedCounters, SnapshotSwap};
 use crate::transport::ConnectionRegistry;
 
 // ── Per-stream retention config ──────────────────────────────────────────────
 
-/// Retention limits stored in the command worker and propagated into
-/// `DrainSnapshot` for zero-copy access by the drain thread.
+/// What the shard itself knows about a stream's life. Its size limits are in
+/// `NameRegistry`, where publishers read them.
 #[derive(Clone, Copy, Default)]
 pub(super) struct StreamRetention {
-    /// Age-based eviction threshold in milliseconds (0 = disabled).
-    ///
-    /// Size limits (`max_msgs` / `max_bytes`) are NOT here: they are
-    /// enforced as a pre-append quota rejection in `dispatch_v2`, against
-    /// the engine's own quota. This struct once carried them for a
-    /// FIFO-eviction path (`DiscardPolicy::Old` — drop oldest to make
-    /// room) that lived only in the removed publish accumulator and was
-    /// therefore never reachable. Re-adding them means implementing that
-    /// eviction, not just restoring the fields.
+    /// 0 = a message never expires.
     pub max_age_ms: u64,
-    /// Global journal seq at which this stream incarnation was created.
-    /// Drain skips entries with seq < created_at_seq for this stream_id.
-    /// 0 = no filter (backward compat for streams created before this feature).
+    pub policy: arbitro_proto::config::RetentionPolicy,
+    /// Shard seq at which this stream was created. An older message under the
+    /// same internal id belongs to a deleted stream. 0 = no filter.
     pub created_at_seq: u64,
 }
 
@@ -133,6 +126,8 @@ pub struct DrainWorker {
     /// SPSC — drain owns the sole consumer half (this task).
     /// Drained at the top of every drain cycle via non-blocking `try_recv`.
     pub(super) drain_evt_rx: crate::shard::drain_events::DrainEventConsumer,
+    /// The clock that stamps messages on publish: `max_age` is checked against it.
+    pub(super) clock: arbitro_common::SharedClock,
     /// Per-consumer subject inflight, indexed by `ConsumerId.raw()`. Slot
     /// is lazily allocated on first inc; reset to `None` on
     /// `DrainEvent::ConsumerRemoved`. Single-thread owned by drain — no
@@ -150,18 +145,6 @@ impl DrainWorker {
     /// `NotifyWaiter`). Generic over the observability probe, chosen once
     /// at spawn (router.rs); `ProbeOff` compiles every probe call away.
     pub(in crate::shard) async fn run<P: DrainProbe>(mut self, mut probe: P) {
-        // ── Store init ───────────────────────────────────────────────────
-        {
-            let mut store_guard = self.store.lock();
-            if let Err(e) = store_guard.init() {
-                tracing::error!(error = ?e, "store init failed");
-            }
-            let info = store_guard.info();
-            if info.last_seq > 0 {
-                self.counters.set_cursor(info.last_seq);
-            }
-        }
-
         // Previous cycle's snapshot — held so the `Arc::ptr_eq` compare is
         // ABA-safe; gates the scratch-cache clear in `drain_read`.
         let mut prev_snap: Option<Arc<DrainSnapshot>> = None;
@@ -205,7 +188,7 @@ impl DrainWorker {
                 drain_event_ring(&mut self.drain_evt_rx, &mut self.consumer_subjects);
                 probe.cycle_start(&self.counters, rewind);
 
-                let now_ms = cycle_now_ms(&self.drain_config);
+                let now_ms = self.clock.now_ms();
                 let prev_cursor = self.counters.cursor();
 
                 // Phase split: store lock held for the walk only; delivery
@@ -344,20 +327,6 @@ fn rewind_to_new_bindings(
     }
 }
 
-/// Wall clock for TTL filtering — taken only when max-age is armed
-/// (0 on the server path, router.rs).
-#[inline]
-fn cycle_now_ms(cfg: &super::drain::DrainConfig) -> u64 {
-    if cfg.max_age_ms > 0 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
-    } else {
-        0
-    }
-}
-
 /// The park decision — one dedicated gate load, SEPARATE from the
 /// pre-sleep backpressure read. Collapsing the two reads reintroduces a
 /// lost wake: a `release()` during the 50µs sleep must be observed here.
@@ -463,8 +432,8 @@ pub struct CommandWorker {
     /// Local bindings list — command thread's copy. Cloned into
     /// `DrainSnapshot` on structural changes.
     pub(super) bindings: Vec<ActiveBinding>,
-    /// Next time to run max_age eviction (cold path, every 5 seconds).
-    pub(super) next_eviction: Option<Instant>,
+    /// When the next retention sweep is due (`shard/retention.rs`).
+    pub(super) next_sweep: Instant,
     /// Timing wheel for ack deadlines and nack-with-delay.
     /// Created lazily on first consumer with ack_wait_ms > 0.
     /// Resolution: 1 second per tick, 120 buckets = covers up to 120s.
@@ -543,17 +512,8 @@ pub struct CommandWorker {
     /// already-populated store.
     pub(super) replay_mode: bool,
 
-    /// F16 — incremental eviction resume cursor. evict_expired walks the
-    /// store at most `EVICT_WALK_CAP` entries per call and stores the
-    /// next-to-scan seq here so the following call picks up from where
-    /// it left off. Reset back to `0` when the walk completes or the
-    /// store is rotated.
-    pub(super) evict_resume_seq: u64,
-    /// F16 — per-stream oldest known timestamp cache. If a stream's
-    /// cached oldest_ts >= the cutoff, the eviction walk skips it
-    /// entirely (no entries can be expired). Invalidated on truncation
-    /// and when streams are deleted.
-    pub(super) stream_oldest_ts: HashMap<StreamId, u64, foldhash::fast::FixedState>,
+    /// The clock that stamps messages on publish.
+    pub(super) clock: arbitro_common::SharedClock,
     /// Optional replication sender — shared with the `ShardRouter`. The
     /// router's `set_replication_tx` fills the `Option` inside the Mutex
     /// during cluster boot; the shard worker reads it lazily on the first
@@ -568,8 +528,6 @@ pub struct CommandWorker {
 }
 
 impl CommandWorker {
-    /// Eviction interval — cold path, runs every 5 seconds.
-    const EVICTION_INTERVAL: Duration = Duration::from_secs(5);
     /// Base resolution of the ack-timeout / nack-delay wheel: how late a
     /// deadline can fire, never how early. The hierarchical wheel arms no
     /// wakeups while idle, so this is chosen for the precision a delay
@@ -583,9 +541,6 @@ impl CommandWorker {
 
     /// Async command loop — runs as a `tokio::spawn` task.
     pub async fn run(mut self) {
-        // Initialize eviction timer.
-        self.next_eviction = Some(Instant::now() + Self::EVICTION_INTERVAL);
-
         loop {
             // Process any pending drain notifications first (non-blocking).
             self.drain_notifications();
@@ -656,11 +611,7 @@ impl CommandWorker {
                 }
             }
 
-            // Check if eviction is due.
-            let eviction_sleep = self
-                .next_eviction
-                .map(|t| t.saturating_duration_since(Instant::now()))
-                .unwrap_or(Self::EVICTION_INTERVAL);
+            let sweep_sleep = self.next_sweep.saturating_duration_since(Instant::now());
 
             // Every pass, not just where timers are inserted: the
             // idempotency trackers are allocated lazily by the publish
@@ -672,7 +623,7 @@ impl CommandWorker {
             let timer_sleep = self
                 .next_timer_ms
                 .map(|due| Duration::from_millis(due.saturating_sub(self.now_ms())))
-                .unwrap_or(Self::EVICTION_INTERVAL);
+                .unwrap_or(SWEEP_INTERVAL);
 
             tokio::select! {
                 cmd = self.rx.recv() => {
@@ -688,9 +639,8 @@ impl CommandWorker {
                 Ok(n) = self.notify_ring.recv_async_send() => {
                     self.handle_notification(n);
                 }
-                _ = tokio::time::sleep(eviction_sleep) => {
-                    self.evict_expired();
-                    self.next_eviction = Some(Instant::now() + Self::EVICTION_INTERVAL);
+                _ = tokio::time::sleep(sweep_sleep) => {
+                    self.next_sweep = Instant::now() + self.sweep_retention();
                 }
                 _ = tokio::time::sleep(timer_sleep), if self.next_timer_ms.is_some() => {
                     // One sleep, two wheels, no shared cadence: the
@@ -1167,10 +1117,12 @@ impl CommandWorker {
             }
             ShardCommand::PauseConsumer(cmd) => self.handle_pause_consumer(cmd),
             ShardCommand::ResumeConsumer(cmd) => self.handle_resume_consumer(cmd),
-            ShardCommand::LoadStreamLifecycle => {
-                self.load_stream_lifecycle();
-                self.replay_mode = false;
-                self.rebuild_and_swap_snapshot();
+            ShardCommand::LoadStreamLifecycle(reply) => {
+                let loaded = self.load_stream_lifecycle();
+                if loaded.is_ok() {
+                    self.finish_replay();
+                }
+                let _ = reply.send(loaded);
             }
             ShardCommand::Shutdown => {}
         }
@@ -1460,24 +1412,32 @@ impl CommandWorker {
             buf.extend_from_slice(&sid.0.to_le_bytes());
             buf.extend_from_slice(&r.created_at_seq.to_le_bytes());
         }
-        if let Err(e) = std::fs::write(&path, &buf) {
-            tracing::warn!(error = %e, "failed to save stream_lifecycle sidecar");
+        // Renamed into place: half a file would bring deleted streams back.
+        let tmp = dir.join("stream_lifecycle.bin.tmp");
+        if let Err(e) = std::fs::write(&tmp, &buf).and_then(|()| std::fs::rename(&tmp, &path)) {
+            tracing::error!(error = %e, "failed to save stream_lifecycle sidecar");
         }
     }
 
     /// Load stream lifecycle data from the sidecar file and patch
     /// `stream_retention` entries with the persisted `created_at_seq`.
     /// Must be called AFTER command log replay has populated stream_retention.
-    pub(super) fn load_stream_lifecycle(&mut self) {
+    pub(super) fn load_stream_lifecycle(&mut self) -> std::io::Result<()> {
         let Some(ref dir) = self.data_path else {
-            return;
+            return Ok(());
         };
         let path = dir.join("stream_lifecycle.bin");
-        let Ok(bytes) = std::fs::read(&path) else {
-            return;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            // No stream was ever created here.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         };
         if bytes.len() % 12 != 0 {
-            return;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is damaged", path.display()),
+            ));
         }
         for chunk in bytes.chunks_exact(12) {
             let sid = StreamId(u32::from_le_bytes(chunk[0..4].try_into().unwrap()));
@@ -1486,11 +1446,21 @@ impl CommandWorker {
                 r.created_at_seq = created_at_seq;
             }
         }
+        Ok(())
+    }
+
+    /// From replaying to serving.
+    fn finish_replay(&mut self) {
+        self.replay_mode = false;
+        // Trims are not persisted: apply them before anyone subscribes.
+        while self.sweep_retention() != SWEEP_INTERVAL {}
+        self.counters.set_cursor(self.store.lock().info().last_seq);
+        self.rebuild_and_swap_snapshot();
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// BUG2 — retiring a binding with pending (in-flight, unacked) seqs
@@ -1541,7 +1511,7 @@ mod tests {
     /// the drain-side consumer half of the drain-event ring so a test
     /// can observe exactly what the drain thread would apply. Mirrors
     /// `ShardRouter::spawn` field-for-field with in-memory defaults.
-    fn test_worker() -> (
+    pub(in crate::shard) fn test_worker() -> (
         CommandWorker,
         crate::shard::drain_events::DrainEventConsumer,
     ) {
@@ -1567,7 +1537,7 @@ mod tests {
             drain_config_batch_size: 64,
             stream_retention: HashMap::with_hasher(foldhash::fast::FixedState::default()),
             bindings: Vec::new(),
-            next_eviction: None,
+            next_sweep: Instant::now(),
             wheel: None,
             wheel_buf: Vec::new(),
             next_timer_ms: None,
@@ -1579,8 +1549,7 @@ mod tests {
             pending_consumer_remove: Vec::new(),
             pending_drain_acks: Vec::new(),
             ack_floors: crate::shard::ack_floor::AckFloors::new(),
-            evict_resume_seq: 0,
-            stream_oldest_ts: HashMap::default(),
+            clock: arbitro_common::SharedClock::new(),
             dlq_nack_counts: HashMap::with_hasher(foldhash::fast::FixedState::default()),
             data_path: None,
             replay_mode: false,

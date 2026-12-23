@@ -38,7 +38,6 @@ use crate::shard::worker::{consumer_subjects_slot, consumer_subjects_slot_mut, A
 #[allow(dead_code)] // batch_size kept for future use
 pub(in crate::shard) struct DrainConfig {
     pub max_feed: usize,
-    pub max_age_ms: u64,
     pub batch_size: u16,
     /// ROB-23: evict a connection whose writer channel has been
     /// continuously full (`Backpressured` on every flush, zero `Ok`)
@@ -398,7 +397,13 @@ pub(in crate::shard) fn drain_read(
         };
     }
 
-    let start = cursor + 1;
+    // Past what the store forgot: that range has nothing to walk.
+    let Some(start) = store.seek(cursor + 1) else {
+        return ReadVerdict::UpToDate {
+            last_seq: info.last_seq,
+            cursor,
+        };
+    };
     let end = (start + cfg.max_feed as u64).min(info.last_seq + 1);
     let mut more_pending = false;
     let mut lowest_skipped: Option<u64> = None;
@@ -424,14 +429,6 @@ pub(in crate::shard) fn drain_read(
             if scratch.credit.exhausted() {
                 return;
             }
-            // Per-stream max_age_ms takes precedence over the global default;
-            // falls back to global cfg if the stream has no specific limit.
-            let stream_max_age = snap
-                .stream_max_age_ms
-                .get(entry.stream_id as usize)
-                .copied()
-                .filter(|&v| v > 0)
-                .unwrap_or(cfg.max_age_ms);
             process_drain_entry(
                 counters,
                 snap,
@@ -439,7 +436,6 @@ pub(in crate::shard) fn drain_read(
                 scratch,
                 consumer_subjects,
                 now_ms,
-                stream_max_age,
                 &mut more_pending,
                 &mut lowest_skipped,
             );
@@ -795,18 +791,18 @@ fn process_drain_entry(
     scratch: &mut DrainScratch,
     consumer_subjects: &mut Vec<Option<ConsumerSubjects>>,
     now_ms: u64,
-    max_age_ms: u64,
     more_pending: &mut bool,
     lowest_skipped: &mut Option<u64>,
 ) {
     let stream_id = StreamId(entry.stream_id);
 
-    // TTL expiration — cheapest check, runs first.
-    if max_age_ms > 0 && entry.timestamp > 0 && entry.timestamp + max_age_ms <= now_ms {
+    if entry.flags & arbitro_store::flags::TOMBSTONE != 0 {
         return;
     }
 
-    if entry.flags & arbitro_store::flags::TOMBSTONE != 0 {
+    // An expired message may still wait for the retention sweep.
+    let max_age_ms = snap.stream_max_age_ms.get(stream_id.raw() as usize).copied().unwrap_or(0);
+    if max_age_ms > 0 && entry.timestamp > 0 && entry.timestamp.saturating_add(max_age_ms) <= now_ms {
         return;
     }
 
@@ -1869,17 +1865,20 @@ mod tests {
         fn purge(&mut self) -> u64 {
             self.inner.purge()
         }
-        fn truncate_front(&mut self, first_seq: u64) -> u64 {
-            self.inner.truncate_front(first_seq)
+        fn seek(&self, seq: u64) -> Option<u64> {
+            self.inner.seek(seq)
+        }
+        fn trim_stream(&mut self, id: u32, keep: &arbitro_store::Keep, budget: u64) -> u64 {
+            self.inner.trim_stream(id, keep, budget)
+        }
+        fn reclaim(&mut self) -> u64 {
+            self.inner.reclaim()
         }
         fn drain(&mut self, stream_id: u32, subject: &[u8]) -> u64 {
             self.inner.drain(stream_id, subject)
         }
-        fn tombstone_at(&mut self, seq: u64) -> bool {
-            self.inner.tombstone_at(seq)
-        }
-        fn tombstone_stream(&mut self, stream_id: u32) -> u64 {
-            self.inner.tombstone_stream(stream_id)
+        fn tombstone(&mut self, seqs: &[u64]) -> u64 {
+            self.inner.tombstone(seqs)
         }
         fn info(&self) -> arbitro_store::StoreInfo {
             self.inner.info()
@@ -1899,7 +1898,6 @@ mod tests {
         counters.inc_demand(1);
         let cfg = DrainConfig {
             max_feed: 256,
-            max_age_ms: 0,
             batch_size: 256,
             stall_evict_ms: 0,
         };
@@ -1971,7 +1969,6 @@ mod tests {
     fn walk(store: &WalkProbe, counters: &SharedCounters, snap: &DrainSnapshot) -> ReadVerdict {
         let cfg = DrainConfig {
             max_feed: WINDOW,
-            max_age_ms: 0,
             batch_size: 256,
             stall_evict_ms: 0,
         };
@@ -2014,7 +2011,6 @@ mod tests {
         let snap = DrainSnapshot::empty();
         let cfg = DrainConfig {
             max_feed: WINDOW,
-            max_age_ms: 0,
             batch_size: 256,
             stall_evict_ms: 0,
         };

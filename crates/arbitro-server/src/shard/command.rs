@@ -5,8 +5,8 @@
 use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
 use arbitro_engine_v2::types::*;
 use arbitro_engine_v2::ConsumerStateSnapshot;
+use arbitro_proto::config::RetentionPolicy;
 
-use bytes::Bytes;
 use tokio::sync::oneshot;
 
 // Re-export engine AckEntry for use in ack/nack commands.
@@ -63,30 +63,12 @@ pub enum ShardCommand {
     // System
     Shutdown,
 
-    /// Load the stream_lifecycle.bin sidecar after replay completes.
-    /// Patches `created_at_seq` in stream_retention and rebuilds snapshot.
-    LoadStreamLifecycle,
+    /// The replay is over: load the stream_lifecycle.bin sidecar and apply
+    /// retention once. Replies when the shard is ready to serve.
+    LoadStreamLifecycle(oneshot::Sender<std::io::Result<()>>),
 }
 
 // ── Hot path commands ───────────────────────────────────────────────────────
-
-/// Owned publish entry — subject and payload cross the channel.
-pub struct PublishEntryOwned {
-    pub subject: Bytes,
-    pub payload: Bytes,
-}
-
-impl PublishEntryOwned {
-    /// Build an owned entry from a wire view, sharing the underlying frame
-    /// buffer via `Bytes::slice_ref` (zero-copy — refcount on the same Arc).
-    #[inline]
-    pub fn from_wire(view: &arbitro_proto::wire::publish::PublishView<'_>, frame: &Bytes) -> Self {
-        Self {
-            subject: frame.slice_ref(view.subject()),
-            payload: frame.slice_ref(view.payload()),
-        }
-    }
-}
 
 /// Acknowledge messages. Uses engine's AckEntry (stream_id + seq).
 pub struct AckCmd {
@@ -146,20 +128,35 @@ pub struct UnsubscribeCmd {
 
 // ── Stream management ───────────────────────────────────────────────────────
 
+/// The limits the shard applies itself. `max_msgs` and `max_bytes` are the
+/// stream's quota in `NameRegistry`, where publishers read it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamLimits {
+    /// 0 = a message never expires.
+    pub max_age_ms: u64,
+    pub retention: RetentionPolicy,
+}
+
+impl StreamLimits {
+    /// An unknown policy keeps everything, as the default one does.
+    pub fn from_wire(max_age_secs: u64, retention: u8) -> Self {
+        Self {
+            max_age_ms: max_age_secs.saturating_mul(1_000),
+            retention: RetentionPolicy::from_u8(retention).unwrap_or_default(),
+        }
+    }
+}
+
 pub struct CreateStreamCmd {
     pub config: StreamConfig,
-    /// Maximum number of messages to retain per stream (0 = unlimited).
-    pub max_msgs: u64,
-    /// Maximum total bytes to retain per stream (0 = unlimited).
-    pub max_bytes: u64,
-    /// Age-based eviction threshold in milliseconds (0 = disabled).
-    pub max_age_ms: u64,
+    pub limits: StreamLimits,
     pub reply: oneshot::Sender<bool>,
 }
 
 pub struct DeleteStreamCmd {
     pub stream_id: StreamId,
-    /// When true, purge on-disk data. False during recovery replay.
+    /// Delete the stream's messages. False during recovery replay, when the
+    /// id may already belong to a newer stream.
     pub purge_disk: bool,
     pub reply: oneshot::Sender<bool>,
 }

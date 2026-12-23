@@ -5,6 +5,7 @@
 //! * `drain_probe` — zero-cost drain observability (monomorph at spawn).
 //! * `handle` — async `ShardHandle` (tx + unpark).
 //! * `handlers` — command handler implementations (ack, subscribe, admin).
+//! * `retention` — what a stream may keep, and freeing the rest.
 //! * `router` — `ShardRouter` spawns shard threads and routes by stream_id.
 //! * `shared` — lock-free shared state (SharedCounters, SnapshotSwap).
 //! * `worker` — `DrainWorker` (pure drain) + `CommandWorker` (owns engine).
@@ -21,6 +22,7 @@ pub(crate) mod ff_floor;
 pub mod handle;
 pub mod handlers;
 pub mod idempotency;
+pub(crate) mod retention;
 pub mod router;
 pub mod shared;
 pub mod worker;

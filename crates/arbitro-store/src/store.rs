@@ -3,7 +3,7 @@
 //! Sync only. No tokio, no async. If a backend needs async I/O,
 //! the server wraps it in spawn_blocking.
 
-use arbitro_engine_v2::common::subject_matches;
+pub use crate::stream_usage::StreamUsage;
 
 /// Entry flag bits — stored as `flags: u8` on every Entry.
 pub mod flags {
@@ -108,27 +108,32 @@ pub enum FsyncPolicy {
     EveryNWrites(u32),
 }
 
-/// Retention limits enforced by `append()` before accepting new entries.
-/// A limit of `0` (or `None` for `max_age_ms`) means unlimited.
+/// What one stream may keep. Zero means no limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct RetentionLimits {
+pub struct Keep {
     pub max_msgs: u64,
     pub max_bytes: u64,
-    pub max_age_ms: u64,
+    /// Oldest timestamp still kept. A message without one is kept.
+    pub min_ts: u64,
+    /// Oldest seq still kept.
+    pub min_seq: u64,
 }
 
-impl RetentionLimits {
-    pub const UNLIMITED: RetentionLimits = RetentionLimits {
-        max_msgs: 0,
-        max_bytes: 0,
-        max_age_ms: 0,
-    };
+impl Keep {
+    /// Whether a stream with this usage may keep its oldest message.
+    #[inline]
+    pub(crate) fn holds(&self, usage: StreamUsage, oldest_seq: u64, oldest_ts: u64) -> bool {
+        (self.max_msgs == 0 || usage.messages <= self.max_msgs)
+            && (self.max_bytes == 0 || usage.bytes <= self.max_bytes)
+            && (oldest_ts == 0 || oldest_ts >= self.min_ts)
+            && oldest_seq >= self.min_seq
+    }
 }
 
 /// The journal contract. All backends implement this.
 ///
 /// `&mut self` for writes, `&self` for reads.
-/// Single-threaded access guaranteed by the engine (one lock per stream).
+/// Single-threaded access guaranteed by the engine (one lock per shard).
 pub trait Store: Send + Sync {
     // ── Lifecycle ────────────────────────────────────────────────────
 
@@ -149,8 +154,8 @@ pub trait Store: Send + Sync {
     /// Append a single message. Returns the assigned sequence.
     fn append(&mut self, entry: EntryRef<'_>, timestamp: u64) -> Result<u64, StoreError>;
 
-    /// Append a batch of messages. Returns the first assigned sequence.
-    /// All entries get consecutive sequences.
+    /// Append a batch of messages, all or none. Returns the first assigned
+    /// sequence; all entries get consecutive ones.
     fn append_batch(&mut self, entries: &[EntryRef<'_>], timestamp: u64)
         -> Result<u64, StoreError>;
 
@@ -168,6 +173,7 @@ pub trait Store: Send + Sync {
 
     /// Zero-alloc: calls `f` for each entry in `[start..end)`.
     /// Borrows directly from internal storage — no cloning.
+    /// Seqs may skip: `reclaim` forgets dead messages.
     fn for_each(
         &self,
         start: u64,
@@ -175,78 +181,52 @@ pub trait Store: Send + Sync {
         f: &mut dyn FnMut(&Entry<'_>),
     ) -> Result<(), StoreError>;
 
-    // ── Management ──────────────────────────────────────────────────
+    /// The first stored seq at or past `seq`: a walk that starts there does
+    /// not step over what `reclaim` forgot.
+    fn seek(&self, seq: u64) -> Option<u64>;
 
-    /// Delete all messages. Stream survives. Returns deleted count.
+    // ── Management ──────────────────────────────────────────────────
+    //
+    // A shard holds every stream routed to it, so everything here except
+    // `purge` names the stream or the message it touches.
+
+    /// Delete all messages of every stream. Returns the live ones deleted.
     fn purge(&mut self) -> u64;
 
-    /// Delete messages before the given sequence. Stream survives.
-    /// Returns number of deleted messages.
-    fn truncate_front(&mut self, first_seq: u64) -> u64;
-
-    /// Delete messages belonging to `stream_id` whose subject matches
-    /// `subject`. Returns the deleted count.
-    ///
-    /// An EMPTY `subject` means "every message in this stream" — the
-    /// pattern is not a filter then, so nothing is excluded.
-    ///
-    /// The `stream_id` is not optional and never was cosmetic: a shard
-    /// holds every stream routed to it, so a subject-only sweep deleted
-    /// a neighbour stream's messages whenever both landed on the same
-    /// shard. That is what this signature exists to prevent. If a
-    /// genuine shard-wide sweep is ever wanted, add it as its own
-    /// deliberately-named method rather than by widening this one.
+    /// Delete the messages of `stream_id` whose subject matches `subject`; an
+    /// EMPTY `subject` means every message. Returns the deleted count.
     fn drain(&mut self, stream_id: u32, subject: &[u8]) -> u64;
 
-    /// Tombstone a single entry by sequence number. Returns `true` if the
-    /// entry was found and tombstoned, `false` if not found or already
-    /// tombstoned. The drain loop skips tombstoned entries — no redelivery.
-    fn tombstone_at(&mut self, seq: u64) -> bool;
+    /// Tombstone the entries at `seqs`; ascending order is cheapest. The drain
+    /// skips tombstoned entries — no redelivery. Returns how many died: an
+    /// unknown or already dead seq does not count.
+    fn tombstone(&mut self, seqs: &[u64]) -> u64;
 
-    /// Tombstone all entries belonging to `stream_id`. Returns the number of
-    /// entries tombstoned. Used when a stream is deleted with `purge_disk=true`
-    /// to prevent old data from leaking into a future stream that recycles the
-    /// same id slot.
-    fn tombstone_stream(&mut self, stream_id: u32) -> u64;
-
-    /// Delete all messages with timestamp older than `timestamp_ms`.
-    /// Walks from `first_seq` forward and truncates all entries whose
-    /// `timestamp < timestamp_ms`. Returns number of deleted messages.
-    ///
-    /// Default implementation uses `for_each` + `truncate_front`.
-    fn purge_before(&mut self, timestamp_ms: u64) -> u64 {
-        let info = self.info();
-        if info.messages == 0 {
-            return 0;
-        }
-        // Walk from first_seq to find the first entry >= timestamp_ms.
-        let mut first_valid_seq: Option<u64> = None;
-        let _ = self.for_each(info.first_seq, info.last_seq + 1, &mut |entry| {
-            if first_valid_seq.is_none() && entry.timestamp >= timestamp_ms {
-                first_valid_seq = Some(entry.seq);
-            }
-        });
-        match first_valid_seq {
-            Some(seq) if seq > info.first_seq => self.truncate_front(seq),
-            None => {
-                // All entries are older than timestamp_ms — purge everything.
-                self.purge()
-            }
-            _ => 0,
-        }
+    /// Tombstone a single entry. `false` if not found or already tombstoned.
+    fn tombstone_at(&mut self, seq: u64) -> bool {
+        self.tombstone(&[seq]) == 1
     }
 
-    /// Current stats.
+    /// Tombstone all entries belonging to `stream_id`. Returns the number of
+    /// entries tombstoned.
+    fn tombstone_stream(&mut self, stream_id: u32) -> u64 {
+        self.drain(stream_id, b"")
+    }
+
+    /// Tombstone the stream's oldest messages until the rest fits `keep`, at
+    /// most `budget` in one call. Returns how many. Cheap enough for the
+    /// publish path, so not persisted: after a restart the same rule has to
+    /// be applied again.
+    fn trim_stream(&mut self, stream_id: u32, keep: &Keep, budget: u64) -> u64;
+
+    /// Free what tombstones left behind, a bounded amount per call. Returns
+    /// how many messages were forgotten: call again until it is 0.
+    fn reclaim(&mut self) -> u64;
+
+    /// Current stats. Messages and bytes count what is live.
     fn info(&self) -> StoreInfo;
 
     /// One stream's live (non-tombstoned) messages and bytes. O(1): what a
     /// per-stream quota is checked against on every publish.
-    fn stream_usage(&self, stream_id: u32) -> crate::StreamUsage;
-}
-
-/// Helper: check if an entry's subject matches a pattern.
-/// Used by drain implementations.
-#[inline]
-pub fn entry_matches(entry: &Entry<'_>, pattern: &[u8]) -> bool {
-    subject_matches(pattern, entry.subject)
+    fn stream_usage(&self, stream_id: u32) -> StreamUsage;
 }

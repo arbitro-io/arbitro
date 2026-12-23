@@ -859,10 +859,8 @@ async fn post_restart_create_does_not_collide_with_recovered_ids() {
 // Before H3, recovery silently dropped per-stream retention. After restart
 // the broker re-published with unbounded retention regardless of the
 // original CreateStream parameters. This test creates a stream with
-// max_msgs = 10, publishes 20 entries pre-restart, restarts the broker,
-// then asserts that a fresh DeliverPolicy::All subscriber sees at most
-// 10 messages — proving the retention config (and the eviction it
-// implies) was preserved across the boundary.
+// max_msgs = 10, publishes 20 entries on each side of a restart, then
+// asserts that a fresh DeliverPolicy::All subscriber sees the last 10.
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test(flavor = "multi_thread")]
@@ -873,8 +871,17 @@ async fn t8_retention_max_msgs_survives_restart() {
     const CAP: u64 = 10;
     const PUBLISH: u32 = 20;
 
+    async fn publish(client: &arbitro_client_tokio::Client, stream_id: u32, numbers: std::ops::Range<u32>) {
+        for i in numbers {
+            let payload = Bytes::from(format!("msg-{i}"));
+            client
+                .publish_wait(stream_id, b"capped.event", payload)
+                .await
+                .expect("publish_wait");
+        }
+    }
+
     {
-        // Pre-restart: create stream with max_msgs = 10, fire 20 publishes.
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
         let resp = client
@@ -883,29 +890,17 @@ async fn t8_retention_max_msgs_survives_restart() {
             .expect("create_stream");
         let stream_id = TestServer::parse_id(&resp);
 
-        for i in 0u32..PUBLISH {
-            let p = format!("msg-{i}");
-            client
-                .publish_wait(
-                    stream_id,
-                    b"capped.event",
-                    Bytes::copy_from_slice(p.as_bytes()),
-                )
-                .await
-                .expect("publish_wait");
-        }
+        publish(&client, stream_id, 0..PUBLISH).await;
         server.shutdown().await;
     }
 
     {
-        // Post-restart: subscribe DeliverPolicy::All and count messages.
-        // If retention was lost, we'd see all 20+; with retention preserved
-        // (H3), we see at most CAP.
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
         let resp = client.list_streams(0, 1000).await.unwrap();
         let stream_id = TestServer::find_stream_id(&resp, b"capped")
             .expect("capped stream missing after restart");
+        publish(&client, stream_id, PUBLISH..2 * PUBLISH).await;
 
         let resp = client
             .create_consumer(
@@ -917,43 +912,15 @@ async fn t8_retention_max_msgs_survives_restart() {
         let consumer_id = TestServer::parse_id(&resp);
         let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
-        // Generous overall budget so a slow CI box doesn't false-fail.
-        let mut received = 0usize;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(Duration::from_millis(500), handle.recv()).await {
-                Ok(Some(m)) => {
-                    m.ack();
-                    received += 1;
-                    if received > CAP as usize + 5 {
-                        break; // bail early — already failed.
-                    }
-                }
-                _ => break,
-            }
+        let mut received = Vec::new();
+        while let Ok(Some(m)) =
+            tokio::time::timeout(Duration::from_millis(500), handle.recv()).await
+        {
+            received.push(String::from_utf8_lossy(m.data()).into_owned());
         }
-
-        // Pre-H3 the broker would deliver all PUBLISH=20 entries because
-        // recovery dropped the retention config entirely. Post-H3 the
-        // retention config is restored, so the count is bounded — but
-        // the broker is allowed an eviction overshoot (eviction runs on
-        // a fixed cadence and can lag a burst of publishes). The shape
-        // we want to assert is "fewer than PUBLISH, by a wide margin".
-        // A generous bound (CAP * 2) catches the regression (would see
-        // all 20) without being flaky on the eviction batching.
-        assert!(
-            received as u64 <= CAP * 2,
-            "retention max_msgs={CAP} not enforced after restart; \
-             received {received} entries (would have been {PUBLISH} \
-             pre-H3 fix)"
-        );
-        // We should also actually see at least some — eviction shouldn't
-        // wipe everything.
-        assert!(received > 0, "all entries lost after restart");
+        let last = 2 * PUBLISH - CAP as u32..2 * PUBLISH;
+        let expected: Vec<String> = last.map(|i| format!("msg-{i}")).collect();
+        assert_eq!(received, expected);
         server.shutdown().await;
     }
 }

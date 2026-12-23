@@ -103,6 +103,22 @@ pub struct StreamQuota {
     pub discard: u8,
 }
 
+impl StreamQuota {
+    #[inline]
+    pub fn is_limited(&self) -> bool {
+        self.max_msgs > 0 || self.max_bytes > 0
+    }
+}
+
+/// Everything a publish must know about its stream.
+#[derive(Debug, Clone, Copy)]
+pub struct PublishRules {
+    pub stream: StreamId,
+    /// 0 = the stream does not deduplicate.
+    pub window_ms: u32,
+    pub quota: StreamQuota,
+}
+
 /// Hot-path lookups. Lives behind `ArcSwap` — readers do a single
 /// pointer-bump load.
 #[derive(Debug, Default)]
@@ -594,6 +610,19 @@ impl NameRegistry {
         self.hot.load().streams_by_wire.get(&wire_id).copied()
     }
 
+    /// `stream_seq` and the limits of that stream, in one `ArcSwap` load.
+    #[inline]
+    pub fn publish_rules(&self, wire_id: u32) -> Option<PublishRules> {
+        let hot = self.hot.load();
+        let stream = *hot.streams_by_wire.get(&wire_id)?;
+        let i = stream.0 as usize;
+        Some(PublishRules {
+            stream,
+            window_ms: hot.streams_idempotency_window_ms.get(i).copied().unwrap_or(0),
+            quota: hot.stream_quotas.get(i).copied().unwrap_or_default(),
+        })
+    }
+
     /// Reverse translation: engine seq id → wire id.
     #[inline]
     pub fn stream_wire(&self, seq: StreamId) -> Option<u32> {
@@ -648,6 +677,9 @@ impl NameRegistry {
             }
             if let Some(slot) = g.streams_replicas.get_mut(removed.0 as usize) {
                 *slot = 0;
+            }
+            if let Some(slot) = g.stream_quotas.get_mut(removed.0 as usize) {
+                *slot = StreamQuota::default();
             }
             // Release the claimed slice, or the filter blocks every future
             // create for as long as the process lives.

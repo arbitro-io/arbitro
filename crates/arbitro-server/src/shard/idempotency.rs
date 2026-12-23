@@ -45,6 +45,23 @@ use std::sync::Arc;
 use arbitro_common::foldhash::fast::{FixedState, RandomState};
 use arbitro_common::TimingWheel;
 use arbitro_engine_v2::types::StreamId;
+use arbitro_proto::error::ErrorCode;
+use arbitro_proto::validate::MAX_MSG_ID_LEN;
+
+/// Hash a client's `msg_id` for the tracker. Equal hashes are told apart by
+/// comparing the ids.
+///
+/// Seeded once per process: ids are client-chosen, and a fixed seed would let
+/// a client precompute ids that share one slot. Never persisted — replay
+/// recomputes every hash in the new process.
+#[inline]
+pub(crate) fn idempotency_hash(msg_id: &[u8]) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static SEED: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    let mut h = SEED.get_or_init(Default::default).build_hasher();
+    h.write(msg_id);
+    h.finish()
+}
 
 /// Shared handle to a shard's idempotency state.
 ///
@@ -135,10 +152,17 @@ fn entry_cost(msg_id: &[u8]) -> usize {
 #[repr(C)]
 pub struct IdempotencyEntry {
     pub stream_id: u32,
-    pub _pad: u32,
+    /// Which recording of the id this is: a forgotten one leaves its entry
+    /// in the wheel, and that must not retire the id's next recording.
+    pub serial: u32,
     pub msg_id_hash: u64,
 }
 const _: () = assert!(core::mem::size_of::<IdempotencyEntry>() == 16);
+
+struct HeldId {
+    serial: u32,
+    bytes: Box<[u8]>,
+}
 
 /// Per-shard dedup state. Holds a membership map keyed by
 /// `(stream, hash)` and a wheel that schedules each entry's removal.
@@ -157,8 +181,9 @@ const _: () = assert!(core::mem::size_of::<IdempotencyEntry>() == 16);
 /// collide — typically length 1.
 pub struct IdempotencyTracker {
     /// Random seed: the keys come from msg_ids the client chooses.
-    seen: HashMap<(StreamId, u64), Vec<Vec<u8>>, RandomState>,
+    seen: HashMap<(StreamId, u64), Vec<HeldId>, RandomState>,
     wheel: TimingWheel<IdempotencyEntry>,
+    next_serial: u32,
     /// Scratch buffer reused on every `tick()` to avoid allocation.
     drain_buf: Vec<IdempotencyEntry>,
     /// Wall time since the last whole tick was consumed, in ms.
@@ -172,6 +197,7 @@ impl IdempotencyTracker {
         Self {
             seen: HashMap::with_hasher(RandomState::default()),
             wheel: TimingWheel::new(WHEEL_BUCKETS),
+            next_serial: 0,
             drain_buf: Vec::with_capacity(256),
             pending_ms: 0,
             held_bytes: 0,
@@ -190,7 +216,7 @@ impl IdempotencyTracker {
     #[inline]
     pub fn contains(&self, stream: StreamId, msg_id_hash: u64, msg_id: &[u8]) -> bool {
         match self.seen.get(&(stream, msg_id_hash)) {
-            Some(ids) => ids.iter().any(|id| id.as_slice() == msg_id),
+            Some(ids) => ids.iter().any(|id| *id.bytes == *msg_id),
             None => false,
         }
     }
@@ -216,59 +242,77 @@ impl IdempotencyTracker {
         msg_id: &[u8],
         window_ms: u32,
     ) -> bool {
-        use std::collections::hash_map::Entry;
-        let is_new = match self.seen.entry((stream, msg_id_hash)) {
-            Entry::Occupied(mut slot) => {
-                let ids = slot.get_mut();
-                if ids.iter().any(|id| id.as_slice() == msg_id) {
-                    return false; // exact duplicate
-                }
-                // Genuine hash collision between distinct ids — keep
-                // both. Tested in `hash_collision_does_not_dedup`.
-                ids.push(msg_id.to_vec());
-                true
-            }
-            Entry::Vacant(slot) => {
-                slot.insert(vec![msg_id.to_vec()]);
-                true
-            }
-        };
-        if is_new {
-            self.held_bytes += entry_cost(msg_id);
-            // Schedule removal. Round window up to whole seconds
-            // (wheel resolution is 1s). NameRegistry already clamped
-            // the window at create time (F39); apply `.min()` here
-            // defensively in case a caller wires the tracker
-            // without the registry.
-            let clamped_ms = window_ms.min(MAX_WINDOW_MS);
-            let ticks = clamped_ms.div_ceil(TICK_MS as u32);
-            self.wheel.insert(
-                IdempotencyEntry {
-                    stream_id: stream.0,
-                    _pad: 0,
-                    msg_id_hash,
-                },
-                ticks,
-            );
+        let ids = self.seen.entry((stream, msg_id_hash)).or_default();
+        if ids.iter().any(|id| *id.bytes == *msg_id) {
+            return false;
         }
-        is_new
+        let serial = self.next_serial;
+        self.next_serial = serial.wrapping_add(1);
+        // Two ids here is a genuine hash collision: keep both.
+        ids.push(HeldId {
+            serial,
+            bytes: msg_id.into(),
+        });
+        self.held_bytes += entry_cost(msg_id);
+        // Round the window up to whole seconds, the wheel's resolution.
+        // NameRegistry already clamped it at create time (F39).
+        let ticks = window_ms.min(MAX_WINDOW_MS).div_ceil(TICK_MS as u32);
+        self.wheel.insert(
+            IdempotencyEntry {
+                stream_id: stream.0,
+                serial,
+                msg_id_hash,
+            },
+            ticks,
+        );
+        true
     }
 
-    /// Forcibly remove a `(stream, msg_id_hash, msg_id)` mapping from
-    /// the membership map, regardless of its expiration. Used to roll
-    /// back records inserted during a batch publish when a later
-    /// entry in the same batch turns out to be a duplicate — the
-    /// batch is atomic, so partial inserts must be undone.
-    ///
-    /// The wheel entry is left in place; when its bucket fires
-    /// `tick()` will look up the key, miss, and silently move on.
-    /// Leaving phantom wheel entries is fine — they cost one HashMap
-    /// lookup at expiration time and don't break the dedup contract.
+    /// Record every id of one publish, or none of them: `Err` says why one
+    /// was refused.
+    pub fn record_all(
+        &mut self,
+        stream: StreamId,
+        ids: &[&[u8]],
+        window_ms: u32,
+    ) -> Result<(), ErrorCode> {
+        for (i, id) in ids.iter().enumerate() {
+            if let Err(code) = self.admit(stream, id, window_ms) {
+                self.forget_all(stream, &ids[..i]);
+                return Err(code);
+            }
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, stream: StreamId, id: &[u8], window_ms: u32) -> Result<(), ErrorCode> {
+        if id.len() > MAX_MSG_ID_LEN {
+            return Err(ErrorCode::InvalidLength);
+        }
+        let hash = idempotency_hash(id);
+        if !self.has_room_for(id) && !self.contains(stream, hash, id) {
+            return Err(ErrorCode::StreamFull);
+        }
+        if !self.record(stream, hash, id, window_ms) {
+            return Err(ErrorCode::IdempotencyDuplicate);
+        }
+        Ok(())
+    }
+
+    /// Undo `record_all` for a publish that was not stored in the end.
+    pub fn forget_all(&mut self, stream: StreamId, ids: &[&[u8]]) {
+        for id in ids {
+            self.forget(stream, idempotency_hash(id), id);
+        }
+    }
+
+    /// Remove an id before it expires. Its wheel entry stays, and retires
+    /// nothing when it fires.
     #[inline]
     pub fn forget(&mut self, stream: StreamId, msg_id_hash: u64, msg_id: &[u8]) {
         if let Some(ids) = self.seen.get_mut(&(stream, msg_id_hash)) {
             let before = ids.len();
-            ids.retain(|id| id.as_slice() != msg_id);
+            ids.retain(|id| *id.bytes != *msg_id);
             self.held_bytes -= (before - ids.len()) * entry_cost(msg_id);
             if ids.is_empty() {
                 self.seen.remove(&(stream, msg_id_hash));
@@ -276,21 +320,6 @@ impl IdempotencyTracker {
         }
     }
 
-    /// Advance the wheel by one tick (1 s). Removes from `seen` every
-    /// entry that just expired. Designed to be called from the shard
-    /// worker's existing tick loop — same cadence as the ack wheel,
-    /// no new timer.
-    ///
-    /// M2 collision behaviour: when multiple distinct msg_ids share a
-    /// hash slot they each get their own wheel entry, but the wheel
-    /// entry only carries the hash — not the full id. On expiration
-    /// we pop one id from the front of the slot (FIFO). For two ids
-    /// inserted close in time this is correct to within ±1 tick; for
-    /// ids inserted far apart the lagging id may be retired up to
-    /// `wheel.span()` ticks early. Acceptable: the collision rate at
-    /// 64-bit foldhash on bounded id-space (msg_ids per stream within
-    /// a 5-minute window) is dominated by the birthday bound — even at
-    /// 10M ids/window the expected collision count is ~3 × 10⁻⁶.
     /// Retire whatever `elapsed_ms` of wall time has expired.
     ///
     /// The worker's timer now runs at the ack wheel's resolution, far
@@ -307,18 +336,19 @@ impl IdempotencyTracker {
         }
     }
 
+    /// Advance the wheel by one bucket (1 s) and drop the ids that expired.
     pub fn tick(&mut self) {
         self.wheel.advance_into(&mut self.drain_buf);
         for e in self.drain_buf.drain(..) {
             let key = (StreamId(e.stream_id), e.msg_id_hash);
-            if let Some(ids) = self.seen.get_mut(&key) {
-                if !ids.is_empty() {
-                    let retired = ids.remove(0); // FIFO retire — see doc note
-                    self.held_bytes -= entry_cost(&retired);
-                }
-                if ids.is_empty() {
-                    self.seen.remove(&key);
-                }
+            let Some(ids) = self.seen.get_mut(&key) else {
+                continue;
+            };
+            if let Some(i) = ids.iter().position(|id| id.serial == e.serial) {
+                self.held_bytes -= entry_cost(&ids.swap_remove(i).bytes);
+            }
+            if ids.is_empty() {
+                self.seen.remove(&key);
             }
         }
     }
@@ -371,7 +401,7 @@ mod tests {
         let mut fixed = FixedState::default().build_hasher();
         fixed.write(b"order-42");
         assert_ne!(
-            crate::transport::dispatch_v2::idempotency_hash(b"order-42"),
+            idempotency_hash(b"order-42"),
             fixed.finish(),
             "msg_id hashes are predictable from the source"
         );
@@ -552,26 +582,36 @@ mod tests {
         assert_eq!(t.id_count(), 0);
     }
 
-    /// T18 follow-up — forget one id from a collision slot, leaving
-    /// the other. When the wheel later fires it must retire ONE entry
-    /// (the surviving id), not double-retire.
+    /// T18 follow-up — each wheel entry retires its own id, whatever else
+    /// shares the hash or was recorded again meanwhile.
     #[test]
-    fn t18_forget_one_of_two_then_tick_retires_survivor() {
+    fn a_forgotten_id_does_not_shorten_the_window_of_another() {
         let mut t = IdempotencyTracker::new();
         let hash = 0xBEEF_0001u64;
         t.record(s(1), hash, b"alpha", 1000);
-        t.record(s(1), hash, b"beta", 1000);
-        // Forget the first one. Wheel still has TWO entries (one for
-        // each `record` call). `seen` has one id under the hash key.
+        t.record(s(1), hash, b"beta", 2000);
         t.forget(s(1), hash, b"alpha");
-        assert_eq!(t.id_count(), 1);
-        // Tick past both. First tick pops the phantom (alpha) — should
-        // FIFO-retire the surviving id (beta), per the documented
-        // contract in `tick()`. Then the second tick pops the real beta
-        // entry but the slot is already gone, so it's a no-op.
+        t.record(s(1), hash, b"alpha", 3000);
+
         t.tick();
+        assert!(t.contains(s(1), hash, b"beta"));
         t.tick();
         assert!(!t.contains(s(1), hash, b"beta"));
-        assert_eq!(t.id_count(), 0);
+        assert!(t.contains(s(1), hash, b"alpha"), "its second window is 3 s");
+        t.tick();
+        assert_eq!((t.len(), t.held_bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_refused_batch_leaves_no_id_behind() {
+        let mut t = IdempotencyTracker::new();
+        t.record_all(s(1), &[b"a"], 1000).unwrap();
+        let refused = t.record_all(s(1), &[b"b", b"a"], 1000);
+        assert_eq!(refused, Err(ErrorCode::IdempotencyDuplicate));
+        let long = vec![b'x'; MAX_MSG_ID_LEN + 1];
+        let refused = t.record_all(s(1), &[b"b", &long], 1000);
+        assert_eq!(refused, Err(ErrorCode::InvalidLength));
+        t.record_all(s(1), &[b"b"], 1000).unwrap();
+        assert_eq!(t.id_count(), 2);
     }
 }

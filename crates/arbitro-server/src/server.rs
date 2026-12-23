@@ -145,6 +145,8 @@ impl ArbitroServer {
             ));
         }
 
+        self.server.open_stores()?;
+
         // ── LifeCycle: on_init ──────────────────────────────────────────
         for service in &mut self.services {
             service.on_init();
@@ -157,18 +159,23 @@ impl ArbitroServer {
         if let Some(ref log) = self.command_log {
             let server = self.server.clone();
             let mut applier = crate::persistence::recovery::ReplayApplier::new(server);
-            match log.replay(&mut applier) {
-                Ok(n) if n > 0 => tracing::info!(count = n, "metadata replay complete"),
-                Ok(_) => {}
-                Err(e) => tracing::error!(error = %e, "metadata replay failed"),
+            // Without its streams a broker would hand their ids, and what is
+            // stored under them, to new ones.
+            let count = log.replay(&mut applier).inspect_err(|e| {
+                tracing::error!(error = %e, "cannot read the metadata log");
+            })?;
+            if count > 0 {
+                tracing::info!(count, "metadata replay complete");
             }
             applier.flush().await;
         }
 
         // ── Load stream lifecycle sidecar (created_at_seq) ────────────
-        // Must run after replay so stream_retention entries exist to patch.
+        // Must run after replay so stream_retention entries exist to patch,
+        // and be over before anyone can publish.
         for i in 0..self.server.shard_count() {
-            let _ = self.server.shard(i).load_stream_lifecycle().await;
+            let loaded = self.server.shard(i).load_stream_lifecycle().await;
+            loaded.map_err(std::io::Error::other)??;
         }
 
         // ── Rebuild idempotency tracker from journal ──────────────────

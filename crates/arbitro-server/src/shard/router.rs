@@ -8,7 +8,6 @@
 //! **Zero Mutex between drain and commands.** Shared state is atomics +
 //! ArcSwap snapshots.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arbitro_engine_v2::types::StreamId;
@@ -27,7 +26,6 @@ use crate::shard::worker::{CommandWorker, DrainWorker};
 use crate::transport::ConnectionRegistry;
 use arbitro_common::SharedClock;
 
-/// Shared store handle — publish writes, drain reads.
 /// Shared store handle — publish writes, drain reads.
 /// **F2**: `parking_lot::Mutex` for faster uncontested path; no
 /// `block_in_place` wrapper needed (append is a sub-µs mmap memcpy).
@@ -181,6 +179,23 @@ impl ShardRouter {
             parking_lot::Mutex<Option<mpsc::Sender<crate::cluster::replication::ReplicationBatch>>>,
         > = Arc::new(parking_lot::Mutex::new(None));
 
+        // Spawn the SharedClock updater task — refreshes the cached
+        // millisecond timestamp at ~1000 Hz. Hot paths read with one
+        // relaxed atomic load (~1 ns) instead of paying the
+        // `SystemTime::now()` syscall (~25–50 ns on Linux, more on
+        // Windows). See `arbitro_common::clock`.
+        let clock = SharedClock::new();
+        {
+            let clk = clock.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(1));
+                loop {
+                    interval.tick().await;
+                    clk.refresh();
+                }
+            });
+        }
+
         for id in 0..shard_count {
             let (tx, rx) = mpsc::channel(channel_capacity);
             let engine = ArbitroEngine::new();
@@ -253,7 +268,6 @@ impl ShardRouter {
                 names: Arc::clone(&names),
                 drain_config: super::drain::DrainConfig {
                     max_feed: config.max_feed_per_cycle,
-                    max_age_ms: 0,
                     batch_size: config.drain_batch_size,
                     stall_evict_ms: config.drain_stall_evict_ms,
                 },
@@ -261,6 +275,7 @@ impl ShardRouter {
                 running: Arc::clone(&running),
                 notify_ring: notify_tx,
                 drain_evt_rx,
+                clock: clock.clone(),
                 consumer_subjects: Vec::new(),
                 silent_drops: Arc::clone(&silent_drops),
             };
@@ -305,7 +320,7 @@ impl ShardRouter {
                     foldhash::fast::FixedState::default(),
                 ),
                 bindings: Vec::new(),
-                next_eviction: None,
+                next_sweep: std::time::Instant::now(),
                 wheel: None,
                 wheel_buf: Vec::new(),
                 next_timer_ms: None,
@@ -317,8 +332,7 @@ impl ShardRouter {
                 pending_consumer_remove: Vec::new(),
                 pending_drain_acks: Vec::new(),
                 ack_floors: crate::shard::ack_floor::AckFloors::new(),
-                evict_resume_seq: 0,
-                stream_oldest_ts: HashMap::default(),
+                clock: clock.clone(),
                 dlq_nack_counts: std::collections::HashMap::with_hasher(
                     foldhash::fast::FixedState::default(),
                 ),
@@ -368,28 +382,9 @@ impl ShardRouter {
             handles.push(ShardHandle::new(
                 id as u32,
                 tx,
-                Arc::clone(&shared_store),
                 Arc::clone(&gate),
-                registry.clone(),
                 shard_metrics,
             ));
-        }
-
-        // Spawn the SharedClock updater task — refreshes the cached
-        // millisecond timestamp at ~1000 Hz. Hot paths read with one
-        // relaxed atomic load (~1 ns) instead of paying the
-        // `SystemTime::now()` syscall (~25–50 ns on Linux, more on
-        // Windows). See `arbitro_common::clock`.
-        let clock = SharedClock::new();
-        {
-            let clk = clock.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(1));
-                loop {
-                    interval.tick().await;
-                    clk.refresh();
-                }
-            });
         }
 
         Self {
@@ -453,6 +448,19 @@ impl ShardRouter {
     pub fn store_for(&self, stream_id: StreamId) -> &SharedStore {
         let idx = stream_id.raw() as usize % self.stores.len();
         &self.stores[idx]
+    }
+
+    /// Open every shard's store and read back what it holds. Before anything
+    /// else touches them: a store that cannot open must stop the boot, not
+    /// lose what is published to it.
+    pub(crate) fn open_stores(&self) -> std::io::Result<()> {
+        for (shard, store) in self.stores.iter().enumerate() {
+            store.lock().init().map_err(|e| {
+                tracing::error!(shard, error = %e, "cannot open the message store");
+                std::io::Error::other(e)
+            })?;
+        }
+        Ok(())
     }
 
     #[inline]

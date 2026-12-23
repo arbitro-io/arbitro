@@ -1294,17 +1294,16 @@ async fn t13_single_shard_saturation_no_silent_drops() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// T15. evict_expired must NOT stall publish.
+// T15. The retention sweep must NOT stall publish.
 //
-// The eviction walk is bounded by EVICT_WALK_CAP (10K entries) per call.
-// This test creates a stream with max_age=1s, fills it with messages,
+// A sweep drops a bounded number of messages per round. This test creates a stream with max_age=1s, fills it with messages,
 // waits for expiry, then publishes a new message and asserts the publish
 // completes within a tight deadline. If eviction blocked the entire
 // shard worker unbounded, publish_wait would time out.
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test(flavor = "multi_thread")]
-async fn evict_expired_does_not_stall_publish() {
+async fn the_retention_sweep_does_not_stall_publish() {
     let mut server = TestServerBuilder::new()
         .shard_count(1) // force all traffic onto one shard for maximum contention
         .spawn()
@@ -1355,7 +1354,7 @@ async fn evict_expired_does_not_stall_publish() {
         Ok(Ok(_)) => {} // publish completed within deadline — pass
         Ok(Err(e)) => panic!("publish_wait errored (eviction may have broken state): {e:?}"),
         Err(_) => panic!(
-            "publish_wait timed out after 2s — evict_expired likely stalled the shard worker"
+            "publish_wait timed out after 2s — the retention sweep likely stalled the shard"
         ),
     }
     server.shutdown().await;

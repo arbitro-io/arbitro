@@ -5,6 +5,7 @@
 //! Since `MetadataApplier::apply` is sync, commands are buffered and
 //! flushed with `flush().await` after replay completes.
 
+use crate::shard::command::StreamLimits;
 use crate::shard::router::ShardRouter;
 use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig};
 use arbitro_engine_v2::types::*;
@@ -21,13 +22,7 @@ enum ReplayCommand {
         stream_id: StreamId,
         config: StreamConfig,
         journal_kind: u8,
-        // H3: persisted retention limits — without these, recovery
-        // recreates streams with unbounded retention, so a max_msgs /
-        // max_bytes / max_age the operator originally configured is
-        // silently lost across restart.
-        max_msgs: u64,
-        max_bytes: u64,
-        max_age_ms: u64,
+        limits: StreamLimits,
     },
     DeleteStream {
         stream_id: StreamId,
@@ -77,16 +72,11 @@ impl ReplayApplier {
                     stream_id,
                     config,
                     journal_kind,
-                    max_msgs,
-                    max_bytes,
-                    max_age_ms,
+                    limits,
                 } => {
                     let shard = self.server.shard_for(stream_id);
                     let _ = journal_kind; // no longer needed — single store per shard
-                    match shard
-                        .create_stream(config, max_msgs, max_bytes, max_age_ms)
-                        .await
-                    {
+                    match shard.create_stream(config, limits).await {
                         Ok(true) => {
                             streams_recovered += 1;
                             tracing::debug!(?stream_id, "replayed CreateStream");
@@ -240,12 +230,7 @@ impl MetadataApplier for ReplayApplier {
                         name: name.to_vec(),
                     },
                     journal_kind: sv.journal_kind(),
-                    // H3: extract retention from the wire body, so a
-                    // restart restores what the operator configured at
-                    // CreateStream time.
-                    max_msgs: sv.max_msgs(),
-                    max_bytes: sv.max_bytes(),
-                    max_age_ms: sv.max_age_secs().saturating_mul(1_000),
+                    limits: StreamLimits::from_wire(sv.max_age_secs(), sv.retention()),
                 });
             }
             CMD_DELETE_STREAM => {
@@ -454,17 +439,15 @@ impl MetadataApplier for ReplayApplier {
 ///
 /// Only scans entries within each stream's `idempotency_window_ms` from
 /// the current time — older entries have already expired and should not
-/// block future publishes with the same id.
+/// block future publishes with the same id. Runs after every shard applied
+/// its retention: a message that is gone, or was a deleted stream's, does
+/// not hold its id.
 pub async fn rebuild_idempotency(server: &ShardRouter) {
     use arbitro_engine_v2::types::StreamId;
     use arbitro_proto::wire::msg_headers::{ExtendedPayload, HDR_MSG_ID};
     use zerocopy::FromBytes;
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
+    let now_ms = server.now_ms();
     let mut total_recovered = 0u64;
 
     for shard_idx in 0..server.shard_count() {
@@ -488,28 +471,22 @@ pub async fn rebuild_idempotency(server: &ShardRouter) {
 
             let cutoff_ms = now_ms.saturating_sub(window_ms as u64);
 
-            let shared_store = server.store_for(stream_id);
-            let store = shared_store.lock();
-            let info = store.info();
-            if info.messages == 0 {
-                continue;
-            }
-
+            // Tracker, then store: the order a publish takes them in.
             let shared_idemp = server.idempotency_for(stream_id);
             let tracker_arc =
                 crate::shard::idempotency::idempotency_for_stream(shared_idemp, stream_id);
             let mut tracker = tracker_arc.lock();
+            let store = server.store_for(stream_id).lock();
+            let info = store.info();
 
             let mut stream_recovered = 0u64;
             store
                 .for_each(info.first_seq, info.last_seq + 1, &mut |entry| {
-                    // Skip entries older than the idempotency window.
-                    if entry.timestamp < cutoff_ms {
-                        return;
-                    }
-
-                    // Only process entries with HAS_HEADERS flag.
-                    if entry.flags & arbitro_store::flags::HAS_HEADERS == 0 {
+                    use arbitro_store::flags::{HAS_HEADERS, TOMBSTONE};
+                    let holds_an_id = entry.stream_id == stream_id.raw()
+                        && entry.timestamp >= cutoff_ms
+                        && entry.flags & (HAS_HEADERS | TOMBSTONE) == HAS_HEADERS;
+                    if !holds_an_id {
                         return;
                     }
 
@@ -528,7 +505,7 @@ pub async fn rebuild_idempotency(server: &ShardRouter) {
                     };
 
                     // Repopulate the tracker.
-                    let hash = crate::transport::dispatch_v2::idempotency_hash(msg_id);
+                    let hash = crate::shard::idempotency::idempotency_hash(msg_id);
                     // Remaining window = window_ms - (now - entry.timestamp).
                     let elapsed = now_ms.saturating_sub(entry.timestamp);
                     let remaining_ms = (window_ms as u64).saturating_sub(elapsed);
@@ -537,8 +514,11 @@ pub async fn rebuild_idempotency(server: &ShardRouter) {
                         stream_recovered += 1;
                     }
                 })
-                .ok();
+                .unwrap_or_else(|e| {
+                    tracing::error!(?stream_id, error = %e, "msg_ids after a failed read are not recovered");
+                });
 
+            drop(store);
             drop(tracker);
             if stream_recovered > 0 {
                 server.mark_idempotency_allocated(stream_id);

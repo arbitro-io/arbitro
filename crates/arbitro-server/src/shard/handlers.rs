@@ -8,7 +8,7 @@ use arbitro_engine_v2::command::{AckEntry, Command};
 use arbitro_engine_v2::types::*;
 
 use crate::shard::command::*;
-use crate::shard::worker::{rewind_released, ActiveBinding, CommandWorker};
+use crate::shard::worker::{rewind_released, ActiveBinding, CommandWorker, StreamRetention};
 
 impl CommandWorker {
     /// Tenant isolation for an ack/nack batch: may `conn` release these
@@ -70,6 +70,9 @@ impl CommandWorker {
 
         // Process pending drain notifications first so pending list is current.
         self.drain_notifications();
+        if self.ack_deletes(cmd.consumer_id) {
+            self.tombstone_held(conn, &cmd);
+        }
 
         // Temporal-isolation floor: advance the consumer's contiguous-
         // acked floor with the entries that will actually match a
@@ -510,26 +513,21 @@ impl CommandWorker {
     pub(in crate::shard) fn handle_create_stream(&mut self, cmd: CreateStreamCmd) {
         let stream_id = cmd.config.id;
         let ok = self.engine.create_stream(cmd.config).is_ok();
-        // ensure_stream is idempotent (Ok for both new and existing).
-        // Only initialize stream_retention on truly new streams —
-        // re-computing created_at_seq for an existing stream would
-        // filter out entries already written to that stream.
-        if ok && !self.stream_retention.contains_key(&stream_id) {
-            let created_at_seq = if self.replay_mode {
-                0
-            } else {
-                self.store.lock().info().last_seq.wrapping_add(1)
+        let StreamLimits { max_age_ms, retention: policy } = cmd.limits;
+        // ensure_stream is idempotent (Ok for both new and existing): asking
+        // again changes the limits, never the birth seq, which would hide the
+        // messages the stream already has.
+        let existing = self.stream_retention.get(&stream_id).map(|r| r.created_at_seq);
+        if ok {
+            let created_at_seq = match existing {
+                Some(seq) => seq,
+                None if self.replay_mode => 0,
+                None => self.store.lock().info().last_seq + 1,
             };
-
-            self.stream_retention.insert(
-                stream_id,
-                crate::shard::worker::StreamRetention {
-                    max_age_ms: cmd.max_age_ms,
-                    created_at_seq,
-                },
-            );
+            let retention = StreamRetention { max_age_ms, policy, created_at_seq };
+            self.stream_retention.insert(stream_id, retention);
             self.rebuild_and_swap_snapshot();
-            if !self.replay_mode {
+            if existing.is_none() && !self.replay_mode {
                 self.save_stream_lifecycle();
             }
         }
@@ -553,9 +551,10 @@ impl CommandWorker {
         self.idempotency_tracker
             .write()
             .remove(&cmd.stream_id.raw());
-        // NOTE: tombstone_stream removed — created_at_seq filtering in the
-        // drain is O(1) and replaces the O(N) tombstone walk. The Store
-        // trait method is kept for future compaction use.
+        if cmd.purge_disk {
+            self.store.lock().tombstone_stream(cmd.stream_id.raw());
+            self.sweep_soon();
+        }
         self.rebuild_and_swap_snapshot();
         if !self.replay_mode {
             self.save_stream_lifecycle();
@@ -798,29 +797,10 @@ impl CommandWorker {
     // ── Stream content management ───────────────────────────────────────
 
     pub(in crate::shard) fn handle_purge_stream(&mut self, cmd: PurgeStreamCmd) {
-        let new_last_seq = {
-            let mut g = self.store.lock();
-            // Scope the purge to the named stream. `Store::purge()` clears
-            // the WHOLE shard, and a shard holds every stream routed to it
-            // — so purging one stream destroyed its neighbours' messages
-            // and returned a shard-wide count. `tombstone_stream` is the
-            // stream-scoped primitive both stores already implement.
-            let deleted = g.tombstone_stream(cmd.stream_id.0);
-            let info = g.info();
-            (deleted, info.last_seq)
-        };
-        let (deleted, _last_seq) = new_last_seq;
-        // The cursor is deliberately NOT snapped forward any more.
-        //
-        // M4 snapped it to `last_seq` because `Store::purge()` dropped every
-        // entry and reset `first_seq` past the old window, leaving the drain
-        // walking a range that no longer existed. `tombstone_stream` does not
-        // do that: entries stay in place with the TOMBSTONE flag, every seq
-        // stays valid, and the shard's other streams still have live entries
-        // inside the window. Snapping the cursor here would skip those — the
-        // very neighbours this fix exists to protect. The drain already
-        // filters tombstoned entries, so leaving the cursor put is correct
-        // and costs one walk over entries that are now skipped.
+        // Never `Store::purge()`: the shard holds other streams too. The drain
+        // cursor stays put for the same reason, and skips what is dead.
+        let deleted = self.store.lock().tombstone_stream(cmd.stream_id.0);
+        self.sweep_soon();
         let _ = cmd.reply.send(deleted);
     }
 
@@ -844,18 +824,17 @@ impl CommandWorker {
     pub(in crate::shard) fn handle_ack_term(&mut self, cmd: AckCmd) {
         // Pending is registered from drain notifications; read it current.
         self.drain_notifications();
-        let conn = ConnectionId(cmd.conn_id);
-        {
-            let mut store = self.store.lock();
-            for entry in &cmd.entries {
-                // Only a message this connection holds for this consumer may be terminated.
-                if self.pending_on_connection(conn, cmd.consumer_id, entry) {
-                    store.tombstone_at(entry.seq);
-                }
-            }
-        }
+        self.tombstone_held(ConnectionId(cmd.conn_id), &cmd);
         // Proceed with normal ack logic (release pending + inflight).
         self.handle_ack(cmd);
+    }
+
+    /// Delete the messages this ack names. Only one that `conn` holds for the
+    /// consumer may be deleted, or any client could delete anything.
+    fn tombstone_held(&mut self, conn: ConnectionId, cmd: &AckCmd) {
+        let held = |e: &&AckEntry| self.pending_on_connection(conn, cmd.consumer_id, e);
+        let seqs: Vec<u64> = cmd.entries.iter().filter(held).map(|e| e.seq).collect();
+        self.store.lock().tombstone(&seqs);
     }
 
     /// `entry.seq` is in flight on a binding of `consumer` held by `conn`.
@@ -871,156 +850,6 @@ impl CommandWorker {
             .iter()
             .filter_map(|id| catalog.binding(*id))
             .any(|b| b.connection_id == conn && b.is_pending(entry.seq))
-    }
-
-    // ── Background eviction — max_age ───────────────────────────────────
-
-    /// Evict entries older than `max_age_ms` from streams that have
-    /// age-based retention configured. Called periodically from the
-    /// command worker loop (cold path — every 5 seconds).
-    ///
-    /// Strategy: single pass over the store from first_seq forward.
-    /// For each stream with max_age, track whether we've seen the first
-    /// valid (non-expired) entry. The global truncation point is the
-    /// minimum first-valid seq across all streams — we cannot evict
-    /// past any stream's oldest valid entry. Streams without max_age
-    /// implicitly constrain the truncation point to their oldest entry.
-    /// F16 — maximum entries to walk in a single `evict_expired` call.
-    /// Caps the per-call cost so a backlog cannot stall the cold path
-    /// loop for tens of milliseconds. Walks resume on the next call.
-    const EVICT_WALK_CAP: u64 = 10_000;
-
-    pub(in crate::shard) fn evict_expired(&mut self) {
-        // Quick check: any stream with max_age configured?
-        let has_age_streams = self.stream_retention.values().any(|r| r.max_age_ms > 0);
-        if !has_age_streams {
-            return;
-        }
-
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        let mut store = self.store.lock();
-        let info = store.info();
-
-        if info.messages == 0 {
-            return;
-        }
-
-        // Build per-stream cutoff timestamps. Indexed by stream_id.raw().
-        // 0 means "no age limit" (keep everything for that stream).
-        let max_stream_idx = self
-            .stream_retention
-            .keys()
-            .map(|s| s.raw() as usize)
-            .max()
-            .unwrap_or(0);
-        let mut cutoff_ts = vec![0u64; max_stream_idx + 1];
-        for (sid, r) in &self.stream_retention {
-            if r.max_age_ms > 0 {
-                cutoff_ts[sid.raw() as usize] = now_ms.saturating_sub(r.max_age_ms);
-            }
-        }
-
-        // F16: bounded incremental walk. Start at the resume cursor or
-        // at `info.first_seq` (whichever is higher and still within the
-        // store) and scan at most EVICT_WALK_CAP entries. The cursor
-        // resets to 0 when we finish a pass (truncation or hit a valid
-        // entry that bounds truncation) so the next call restarts at
-        // the new `first_seq`. This caps the worst-case latency of a
-        // single evict tick to a bounded number of entries scanned
-        // regardless of store size — large stores with mostly-fresh
-        // data no longer pay the full walk cost every 5 seconds.
-        let start = info.first_seq.max(self.evict_resume_seq);
-        let cap_end = start.saturating_add(Self::EVICT_WALK_CAP);
-        let end = cap_end.min(info.last_seq.saturating_add(1));
-
-        // F16 oldest_ts cache: pre-resolve streams whose cached oldest
-        // timestamp is already past the cutoff — they have no expired
-        // entries and can be skipped entirely.
-        let mut resolved = vec![false; max_stream_idx + 1];
-        for (sid, r) in &self.stream_retention {
-            let idx = sid.raw() as usize;
-            if idx < resolved.len() && r.max_age_ms > 0 {
-                if let Some(&cached_ts) = self.stream_oldest_ts.get(sid) {
-                    if cached_ts >= cutoff_ts[idx] {
-                        resolved[idx] = true; // skip: all entries are fresh
-                    }
-                }
-            }
-        }
-
-        // Single pass: find the minimum first-valid seq across all streams.
-        // For streams with max_age: first entry with timestamp >= cutoff.
-        // For streams without max_age (cutoff_ts == 0): their first entry
-        // is always valid and constrains truncation.
-        let mut min_valid_seq: u64 = 0;
-
-        // Collect oldest_ts updates in a local vec to avoid borrow conflict.
-        let mut ts_updates: Vec<(u32, u64)> = Vec::new();
-        let _ = store.for_each(start, end, &mut |entry| {
-            let sid = entry.stream_id as usize;
-            if sid >= resolved.len() {
-                // Unknown stream — conservative: constrain to this seq.
-                if min_valid_seq == 0 || entry.seq < min_valid_seq {
-                    min_valid_seq = entry.seq;
-                }
-                return;
-            }
-            if resolved[sid] {
-                return; // Already found first valid for this stream.
-            }
-
-            let stream_cutoff = cutoff_ts[sid];
-            if stream_cutoff == 0 {
-                // No age limit — this stream's first entry constrains truncation.
-                resolved[sid] = true;
-                if min_valid_seq == 0 || entry.seq < min_valid_seq {
-                    min_valid_seq = entry.seq;
-                }
-            } else if entry.timestamp >= stream_cutoff {
-                // First non-expired entry for this stream — cache its ts.
-                resolved[sid] = true;
-                ts_updates.push((sid as u32, entry.timestamp));
-                if min_valid_seq == 0 || entry.seq < min_valid_seq {
-                    min_valid_seq = entry.seq;
-                }
-            }
-            // else: entry is expired for this stream, keep scanning.
-        });
-
-        // F16: apply oldest_ts cache updates collected during the walk.
-        for (sid_raw, ts) in ts_updates {
-            self.stream_oldest_ts.insert(StreamId::new(sid_raw), ts);
-        }
-
-        // Truncate if we found a valid boundary past current first_seq.
-        if min_valid_seq > info.first_seq {
-            let deleted = store.truncate_front(min_valid_seq);
-            if deleted > 0 {
-                tracing::debug!(
-                    deleted,
-                    new_first_seq = min_valid_seq,
-                    "evict_expired: truncated aged entries"
-                );
-                // Invalidate oldest_ts cache for streams that had entries
-                // truncated — next eviction will re-scan and re-cache.
-                self.stream_oldest_ts.clear();
-            }
-            // Restart at the new front next time.
-            self.evict_resume_seq = 0;
-        } else if end < info.last_seq.saturating_add(1) {
-            // Walk got capped before finishing; resume past the last
-            // scanned entry on the next call.
-            self.evict_resume_seq = end;
-        } else {
-            // Walk reached the tail without finding a boundary — all
-            // visible data is fresh. Reset so the next call starts at
-            // the current front again.
-            self.evict_resume_seq = 0;
-        }
     }
 
     // ── Admin — pause / resume ──────────────────────────────────────────

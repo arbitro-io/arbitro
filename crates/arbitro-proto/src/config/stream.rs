@@ -120,11 +120,12 @@ impl StreamConfigBuilder {
 }
 
 /// What happens when stream limits (max_msgs, max_bytes, max_age) are reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum RetentionPolicy {
     /// Discard oldest messages to make room — ring buffer behavior. Default.
+    #[default]
     Limits = 0,
     /// Keep messages only while consumers with matching filters exist.
     /// Once all interested consumers ack, the message is eligible for removal.

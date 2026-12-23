@@ -1,7 +1,7 @@
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{BatchEntry, ClientError};
+use arbitro_client_tokio::{BatchEntry, Client, ClientError};
 use arbitro_proto::error::ErrorCode;
 use bytes::Bytes;
 
@@ -926,5 +926,140 @@ async fn publish_with_headers_dedup() {
         is_duplicate(&err),
         "expected IdempotencyDuplicate, got: {err:?}"
     );
+    server.shutdown().await;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Refused publishes
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// A stream that holds `max_msgs` and refuses the next (DiscardPolicy::New).
+async fn refusing_stream(client: &Client, name: &[u8], max_msgs: u64) -> u32 {
+    let resp = client
+        .create_stream(name, b"k.a", max_msgs, 0, 0, 1, 0, 0, 1, 60_000)
+        .await
+        .unwrap();
+    TestServer::parse_id(&resp)
+}
+
+fn is_full(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Broker {
+            code: ErrorCode::StreamFull
+        }
+    )
+}
+
+/// The broker answers "duplicate" to an id it has seen, and a client takes
+/// that for a success. So an id whose message was refused must stay unused:
+/// otherwise the retry is the loss.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_publish_does_not_use_up_its_msg_id() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let id = refusing_stream(&client, b"refuse", 1).await;
+    let body = Bytes::from_static(b"v");
+    client
+        .publish_wait(id, b"k.a", body.clone())
+        .await
+        .expect("fills the stream");
+
+    let send = || client.publish_wait_with_id(id, b"k.a", b"once", body.clone());
+    assert!(is_full(&send().await.unwrap_err()));
+    client.purge_stream(b"refuse").await.unwrap();
+    let retry = send().await;
+    assert!(retry.is_ok(), "the retry was refused: {retry:?}");
+    server.shutdown().await;
+}
+
+/// A publish that asks for a reply is a publish: same quota, same dedup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publish_with_reply_obeys_the_quota_and_keeps_its_id_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_str = dir.path().to_str().unwrap();
+    let body = Bytes::from_static(b"v");
+
+    let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
+    let client = server.connect().await;
+    let id = refusing_stream(&client, b"replies", 1).await;
+    let send = |client: &Client, msg_id: &'static [u8]| {
+        client.publish_with_reply_msg_id(id, b"k.a", b"back", msg_id, body.clone())
+    };
+    send(&client, b"first").await.unwrap();
+    let over = send(&client, b"second").await;
+    assert!(over.as_ref().is_err_and(is_full), "over quota: {over:?}");
+    server.shutdown().await;
+
+    let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
+    let client = server.connect().await;
+    let again = send(&client, b"first").await;
+    assert!(again.as_ref().is_err_and(is_duplicate), "{again:?}");
+    server.shutdown().await;
+}
+
+/// Ids belong to a stream, also when a restart reads them back from the
+/// journal it shares: not to its neighbour, and not to the next stream that
+/// gets the name and the internal id of a deleted one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_gives_back_each_stream_only_its_own_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_str = dir.path().to_str().unwrap();
+    let boot = || TestServerBuilder::new().data_dir(dir_str).shard_count(1).spawn();
+    let body = Bytes::from_static(b"v");
+
+    let mut server = boot().await;
+    let client = server.connect().await;
+    let create = |name: &'static [u8]| client.create_stream(name, name, 0, 0, 0, 1, 0, 0, 0, 60_000);
+    let kept = TestServer::parse_id(&create(b"kept").await.unwrap());
+    let reborn = TestServer::parse_id(&create(b"reborn").await.unwrap());
+    client.publish_wait_with_id(kept, b"kept", b"one", body.clone()).await.unwrap();
+    client.publish_wait_with_id(reborn, b"reborn", b"two", body.clone()).await.unwrap();
+    client.delete_stream(b"reborn").await.unwrap();
+    create(b"reborn").await.unwrap();
+    server.shutdown().await;
+
+    let mut server = boot().await;
+    let client = server.connect().await;
+    let own = client.publish_wait_with_id(kept, b"kept", b"one", body.clone()).await;
+    assert!(own.as_ref().is_err_and(is_duplicate), "its own id: {own:?}");
+    for id in [b"one", b"two"] {
+        let sent = client.publish_wait_with_id(reborn, b"reborn", id, body.clone()).await;
+        assert!(sent.is_ok(), "an id it never saw: {sent:?}");
+    }
+    server.shutdown().await;
+}
+
+/// The check and the append are one step: publishers racing for the last
+/// places cannot all see them free.
+#[tokio::test(flavor = "multi_thread")]
+async fn racing_publishers_do_not_overshoot_the_quota() {
+    const QUOTA: u64 = 50;
+    let mut server = TestServerBuilder::new().spawn().await;
+    let admin = server.connect().await;
+    for round in 0..20 {
+        let name = format!("quota-{round}");
+        let id = refusing_stream(&admin, name.as_bytes(), QUOTA).await;
+        let mut racers = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let client = server.connect().await;
+            racers.spawn(async move {
+                let sends = (0..20)
+                    .map(|_| client.publish_wait(id, b"k.a", Bytes::from_static(b"v")))
+                    .collect::<Vec<_>>();
+                let mut stored = 0;
+                for send in sends {
+                    match send.await {
+                        Ok(_) => stored += 1,
+                        Err(e) => assert!(is_full(&e), "round {round}: {e:?}"),
+                    }
+                }
+                stored
+            });
+        }
+        let stored: u64 = racers.join_all().await.into_iter().sum();
+        assert_eq!(stored, QUOTA, "round {round}");
+        admin.delete_stream(name.as_bytes()).await.unwrap();
+    }
     server.shutdown().await;
 }

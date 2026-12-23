@@ -24,6 +24,9 @@ use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig};
 use arbitro_engine_v2::common::wire_hash_32;
 use arbitro_engine_v2::types::*;
 
+use arbitro_common::name_registry::{NameRegistry, StreamQuota};
+
+use crate::shard::command::StreamLimits;
 use crate::shard::router::ShardRouter;
 
 /// Commands replicated through Raft for cluster-wide metadata consistency.
@@ -121,19 +124,19 @@ impl ArbitroStateMachine {
                     max_msgs,
                     max_bytes,
                     max_age_secs,
+                    retention,
+                    discard,
                     idempotency_window_ms,
                     ..
                 } => {
-                    Self::do_create_stream(
-                        &router,
-                        &name,
-                        &filter,
+                    let limits = StreamLimits::from_wire(max_age_secs, retention);
+                    let quota = StreamQuota {
                         max_msgs,
                         max_bytes,
-                        max_age_secs,
-                        idempotency_window_ms,
-                    )
-                    .await;
+                        discard,
+                    };
+                    let window_ms = idempotency_window_ms;
+                    Self::do_create_stream(&router, &name, &filter, limits, quota, window_ms).await;
                 }
                 ClusterCommand::DeleteStream { name } => {
                     Self::do_delete_stream(&router, &name).await;
@@ -177,10 +180,9 @@ impl ArbitroStateMachine {
     async fn do_create_stream(
         router: &ShardRouter,
         name: &str,
-        _filter: &str,
-        max_msgs: u64,
-        max_bytes: u64,
-        max_age_secs: u64,
+        filter: &str,
+        limits: StreamLimits,
+        quota: StreamQuota,
         idempotency_window_ms: u32,
     ) {
         let name_bytes = name.as_bytes();
@@ -190,7 +192,6 @@ impl ArbitroStateMachine {
             .get_or_create_stream_named(wire_stream, name_bytes);
 
         // Sentinel checks — slot full or hash collision; nothing to do.
-        use arbitro_common::name_registry::NameRegistry;
         if seq_stream.raw() == NameRegistry::STREAM_SLOT_FULL_SENTINEL
             || seq_stream.raw() == NameRegistry::STREAM_COLLISION_SENTINEL
         {
@@ -202,25 +203,16 @@ impl ArbitroStateMachine {
         }
 
         let shard = router.shard_for(seq_stream);
-        let max_age_ms = max_age_secs.saturating_mul(1_000);
-
-        let result = shard
-            .create_stream(
-                StreamConfig {
-                    id: seq_stream,
-                    name: name_bytes.to_vec(),
-                },
-                max_msgs,
-                max_bytes,
-                max_age_ms,
-            )
-            .await;
-
-        match result {
+        let config = StreamConfig {
+            id: seq_stream,
+            name: name_bytes.to_vec(),
+        };
+        match shard.create_stream(config, limits).await {
             Ok(true) => {
-                router
-                    .names()
-                    .set_stream_idempotency(seq_stream, idempotency_window_ms);
+                let names = router.names();
+                names.set_stream_idempotency(seq_stream, idempotency_window_ms);
+                names.set_stream_filter(seq_stream, filter.as_bytes());
+                names.set_stream_quota(seq_stream, quota.max_msgs, quota.max_bytes, quota.discard);
                 router.invalidate_list_cache();
                 tracing::debug!(name, "state_machine: stream created");
             }
