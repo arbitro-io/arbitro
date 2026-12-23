@@ -36,7 +36,7 @@ it. Messages are told apart by `created_at_seq`, the stream's birth seq.
    - *Invariant*: Delivery checks the age itself; the sweep in `shard/retention.rs` frees the space later.
    - *Invariant*: Quota check, append and eviction happen under one store lock (`shard/append.rs`).
    - *Invariant*: A `msg_id` counts as seen only if its message was stored.
-   - *Gap*: `interest` is accepted and behaves like `limits`.
+   - *Gap*: `interest` is accepted and behaves like `limits`. `catalog/streams.rs` warns about it, as about `replicas`.
 8. **AckPolicy::None (Fire-and-forget)**: Saves ~8MB heap and ~20 ns/msg.
    - *Invariant*: Limits are effectively disabled (no acks to decrement).
 9. **Deletion**: `delete_stream` / `delete_consumer`.

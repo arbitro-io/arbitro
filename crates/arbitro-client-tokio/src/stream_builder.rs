@@ -28,12 +28,11 @@
 //! Example:
 //!
 //! ```ignore
-//! use arbitro_client_tokio::{DiscardPolicy, JournalKind, StreamBuilder};
+//! use arbitro_client_tokio::{DiscardPolicy, StreamBuilder};
 //!
 //! let stream_id = StreamBuilder::new(b"orders")
 //!     .filter(b"orders.>")
 //!     .max_msgs(1_000_000)
-//!     .journal_kind(JournalKind::Tolerant)
 //!     .discard(DiscardPolicy::New)
 //!     .create(&client)
 //!     .await?;
@@ -111,29 +110,31 @@ impl<'a> StreamBuilder<'a> {
         self
     }
 
-    /// Per-message TTL in seconds. `0` (default) disables expiry.
-    ///
-    /// Expiry is lazy: a message past its age is treated as absent on the
-    /// next read and removed on the next mutating op — there is no sweeper.
+    /// How old a message may get, in seconds. `0` (default) is no limit. An
+    /// older one is not delivered, acked or not, and is deleted within seconds.
     pub fn max_age_secs(mut self, v: u64) -> Self {
         self.max_age_secs = v;
         self
     }
 
     /// Replica count. Defaults to `1`; `0` is rejected by [`Self::create`].
+    /// More than one has no effect yet: a message stays on the node that took
+    /// it.
     pub fn replicas(mut self, v: u8) -> Self {
         self.replicas = v;
         self
     }
 
-    /// Where the journal lives. Defaults to [`JournalKind::Memory`].
+    /// Without effect: the broker keeps all its streams the same way, on disk
+    /// when it has a data directory.
     pub fn journal_kind(mut self, v: JournalKind) -> Self {
         self.journal_kind = v;
         self
     }
 
-    /// When messages become eligible for removal. Defaults to
-    /// [`RetentionPolicy::Limits`].
+    /// What deletes a message besides the limits. Defaults to
+    /// [`RetentionPolicy::Limits`]. [`RetentionPolicy::Interest`] is not built
+    /// yet and does the same.
     pub fn retention(mut self, v: RetentionPolicy) -> Self {
         self.retention = v;
         self

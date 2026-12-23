@@ -16,22 +16,13 @@ pub struct StreamConfig {
     pub filter: Box<[u8]>,
     pub max_msgs: u64,
     pub max_bytes: u64,
-    /// Per-message TTL in seconds. Lazy expiry: validated at read time, not
-    /// by a background sweeper. A message whose age exceeds `max_age_secs`
-    /// is treated as not found on the next `get` / `for_each` / consumer
-    /// delivery and becomes eligible for removal on the next mutating op.
+    /// How old a message may get, in seconds. `0` (default) is no limit.
     ///
-    /// Policy:
-    /// - `0` = disabled (infinite retention, default).
-    /// - `> 0` = any positive value is valid (no minimum — there is no
-    ///   sweeper tick to respect since validation is on-read).
-    /// - Update: lowering the value is legitimate (ops, compliance,
-    ///   rebalance). Already-stored messages that fall outside the new
-    ///   window become eligible for expiry on their next access.
-    /// - Interaction with `RetentionPolicy::{Interest, WorkQueue}`:
-    ///   expiry must never drop a message with a pending ack — that is
-    ///   an independent invariant of the retention policy.
+    /// An older one is not delivered from that moment on, acked or not, and
+    /// its space is freed within seconds. A lower value also counts for the
+    /// messages that are already stored.
     pub max_age_secs: u64,
+    /// Without effect yet: a message stays on the node that took it.
     pub replicas: u8,
     pub journal_kind: JournalKind,
     pub retention: RetentionPolicy,
@@ -119,18 +110,20 @@ impl StreamConfigBuilder {
     }
 }
 
-/// What happens when stream limits (max_msgs, max_bytes, max_age) are reached.
+/// What deletes a message besides the limits of its stream (`max_msgs`,
+/// `max_bytes`, `max_age_secs`), which always count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum RetentionPolicy {
-    /// Discard oldest messages to make room — ring buffer behavior. Default.
+    /// Nothing else. Default.
     #[default]
     Limits = 0,
-    /// Keep messages only while consumers with matching filters exist.
-    /// Once all interested consumers ack, the message is eligible for removal.
+    /// Meant to delete a message once every consumer that wants it has acked
+    /// it. Not built yet: the broker keeps it as with `Limits`, and says so in
+    /// its log.
     Interest = 1,
-    /// Messages deleted immediately after ack — work queue pattern.
+    /// An ack deletes the message, whoever sends it.
     WorkQueue = 2,
 }
 
@@ -168,6 +161,8 @@ impl DiscardPolicy {
     }
 }
 
+/// Without effect: the broker keeps all its streams the same way, on disk when
+/// it has a data directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]

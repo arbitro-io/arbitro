@@ -9,11 +9,17 @@ encoding/framing strategies over TCP, proposes an ideal structure for
 messages traveling between ingress and egress, and sketches a batching
 architecture that defers all copies to the final write syscall.
 
+> **Status.** A study, kept for its numbers. Steps 1 to 3 of its checklist are
+> in the broker: frames are typed structs (`arbitro-proto/src/v2`), deliveries
+> are packed per connection (`shard/accumulator.rs`), and a connection's writer
+> sends all that is queued in one call (`transport/writer.rs`). Step 4 was not
+> tried. Of the four benches only `framing.rs` is still in the tree.
+
 ---
 
 ## 1. Benchmark findings
 
-Four benches in `crates/arbitro-e2e/benches/` feed this document:
+Four benches fed this document:
 
 - `tcp_send.rs` — raw TCP throughput (tokio vs tokio-uring vs libc).
 - `framing.rs` — encode/decode micro-benchmark (libc vs rust-safe vs

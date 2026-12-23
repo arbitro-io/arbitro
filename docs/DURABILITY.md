@@ -33,6 +33,7 @@ broker refuses to start: it does not come up empty and accept publishes.
 | `max_msgs`, `max_bytes` with discard `new` | a publish that does not fit is refused with `StreamFull` |
 | `max_age_secs` | an expired message is not delivered, and is dropped within seconds |
 | retention `work_queue` | an acked message is deleted |
+| retention `interest` | nothing yet: the same as `limits`, with a warning in the log |
 
 `max_bytes` counts subject and payload. A message larger than `max_bytes` is
 refused. Purging or deleting a stream takes effect at once and survives a

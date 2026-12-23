@@ -3,6 +3,7 @@
 use arbitro_engine_v2::catalog::StreamConfig;
 use arbitro_engine_v2::common::wire_hash_32;
 use arbitro_engine_v2::types::StreamId;
+use arbitro_proto::config::RetentionPolicy;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::cold::CreateStream;
 use arbitro_proto::validate::{validate_name, validate_subject};
@@ -36,14 +37,22 @@ pub(super) async fn create(
         go_back(router, log, wire_id, id).await;
         return Err(why);
     }
-    if new && asked.replicas > 1 {
-        tracing::warn!(
-            stream = %String::from_utf8_lossy(name),
-            replicas = asked.replicas,
-            "a stream asks for replicas, but messages are kept by the node that takes them"
-        );
+    if new {
+        warn_of_no_effect(asked);
     }
     Ok(Applied { id: wire_id, new })
+}
+
+/// What a stream may ask for and does not get yet.
+fn warn_of_no_effect(asked: &CreateStream) {
+    let stream = String::from_utf8_lossy(&asked.name);
+    if asked.replicas > 1 {
+        let replicas = asked.replicas;
+        tracing::warn!(%stream, replicas, "no replicas: a message stays on the node that takes it");
+    }
+    if RetentionPolicy::from_u8(asked.retention) == Some(RetentionPolicy::Interest) {
+        tracing::warn!(%stream, "retention `interest` is kept as `limits`: acks delete nothing");
+    }
 }
 
 /// Bring back a stream that was created before.
