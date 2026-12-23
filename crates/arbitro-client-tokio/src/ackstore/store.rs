@@ -105,7 +105,7 @@ pub trait Store: Send + Sync {
 /// ```ignore
 /// // on delivery:  if !slot.seen(seq) { run_handler(); }
 /// // on ack:        slot.record(seq);          // batched write
-/// // on (re)connect: slot.confirm_up_to(cursor) // driven by AckStateRep
+/// // every second:  slot.confirm_up_to(cursor) // driven by AckStateRep
 /// ```
 ///
 /// **B) test-and-set at delivery (records eagerly):**
@@ -137,11 +137,9 @@ pub trait SlotRef: Send + Sync {
     /// a confirm record.
     fn confirm(&self, seq: u64) -> Result<(), StoreError>;
 
-    /// Drops every live seq `<= cursor` in one pass. Driven by the server's
-    /// ack cursor (`AckBatchResp.new_cursor` / `AckStateRep.cursor`): the
-    /// broker never redelivers at or below it, so those seqs need not be
-    /// remembered. Keeps the live set tiny on the normal ack path — no
-    /// periodic job required. Returns the count dropped.
+    /// Drops every live seq `<= cursor` in one pass: the broker never
+    /// redelivers at or below its cursor. The client asks for it every second
+    /// while anything is live. Returns the count dropped.
     fn confirm_up_to(&self, cursor: u64) -> Result<usize, StoreError>;
 
     /// This slot's current metadata.

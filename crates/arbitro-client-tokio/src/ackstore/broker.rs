@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tracing::warn;
@@ -18,10 +18,13 @@ use crate::transport::encode::encode_ack_state_req_v2;
 
 /// A crash loses at most what was acked in this time.
 const SYNC_EVERY: Duration = Duration::from_millis(100);
+/// While the store remembers anything, the broker is asked what it can forget.
+const ASK_EVERY: Duration = Duration::from_secs(1);
 
 pub(crate) async fn sync_task(store: Arc<dyn Store>, inner: Arc<Inner>) {
     let mut tick = tokio::time::interval(SYNC_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut asked = Instant::now();
     loop {
         tokio::select! {
             biased;
@@ -29,22 +32,36 @@ pub(crate) async fn sync_task(store: Arc<dyn Store>, inner: Arc<Inner>) {
             () = inner.cancel.cancelled() => return,
             _ = tick.tick() => {}
         }
-        let store = Arc::clone(&store);
-        let saved = tokio::task::spawn_blocking(move || store.sync()).await;
-        if let Ok(Err(e)) = saved {
-            if inner.cancel.is_cancelled() {
-                return;
+        let (store, due) = (Arc::clone(&store), asked.elapsed() >= ASK_EVERY);
+        let saved = tokio::task::spawn_blocking(move || {
+            store.sync().map(|()| due && store.metrics().live_entries > 0)
+        });
+        match saved.await {
+            Ok(Ok(true)) => {
+                asked = Instant::now();
+                ask_for_cursors(&inner);
             }
-            inner.metrics.ackstore_errors.fetch_add(1, Ordering::Relaxed);
-            warn!(error = %e, "ackstore: periodic sync failed");
+            Ok(Err(e)) if !inner.cancel.is_cancelled() => {
+                inner.metrics.ackstore_errors.fetch_add(1, Ordering::Relaxed);
+                warn!(error = %e, "ackstore: periodic sync failed");
+            }
+            _ => {}
         }
     }
 }
 
+fn ask_for_cursors(inner: &Inner) {
+    // A new session asks by itself, and until then these would pile up.
+    if inner.session_cancel.lock().unwrap().is_none() {
+        return;
+    }
+    for consumer_id in inner.subscriptions.dedup_consumers() {
+        // It fails when the client is closing, and then nothing is left to ask.
+        let _ = inner.send_control(cursor_request(inner, consumer_id));
+    }
+}
+
 /// Ask how far a consumer is acked. [`on_ack_state`] takes the answer.
-///
-/// A session that died left entries that nobody else would ever confirm, so
-/// this is asked once per subscribe and per reconnect.
 pub(crate) fn cursor_request(inner: &Inner, consumer_id: u32) -> Bytes {
     encode_ack_state_req_v2(inner.seq_alloc.next(), consumer_id)
 }
@@ -55,7 +72,7 @@ pub(crate) fn cursor_request(inner: &Inner, consumer_id: u32) -> Bytes {
 /// created again under the same name, and an entry kept in vain costs a little
 /// disk, while one dropped in vain runs a handler twice.
 pub(crate) fn on_ack_state(inner: &Inner, frame: &Bytes) {
-    // A truncated one says nothing: the next reconnect asks again.
+    // A truncated one says nothing, and will be asked for again.
     let Ok((rep, _)) = AckStateRepFrame::ref_from_prefix(frame) else {
         return;
     };

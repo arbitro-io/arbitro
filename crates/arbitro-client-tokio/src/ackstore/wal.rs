@@ -664,12 +664,7 @@ impl SlotRef for WalSlot {
         let before = g.set.len();
         g.set.retain(|&seq, _| seq > cursor);
         let removed = before - g.set.len();
-        // No-op cursor: nothing live is `<= cursor`. Since seqs are monotonic
-        // and the broker cursor only advances, no future record will be
-        // `<= cursor` either, so the CONFIRM_UP_TO frame would be dead weight.
-        // Skipping the append matters: the reader hot path calls this on EVERY
-        // `AckBatchResp`, most of which remove nothing — appending each time
-        // would take the writer lock per frame and grow the log unbounded.
+        // Most answers of the broker bring nothing new: they must not grow the log.
         if removed == 0 {
             return Ok(0);
         }

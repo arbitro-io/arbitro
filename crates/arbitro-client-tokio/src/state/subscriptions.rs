@@ -331,8 +331,7 @@ impl Subscriptions {
 
     // ── Queries ─────────────────────────────────────────────────────────
 
-    /// Durable dedup slot of a consumer. Used by the broker-cursor path
-    /// (`AckBatchResp` / `AckStateRep`), which speaks in consumers.
+    /// Durable dedup slot of a consumer: `AckStateRep` speaks in consumers.
     pub fn dedup_of(&self, consumer_id: u32) -> Option<Arc<dyn SlotRef>> {
         self.inner
             .read()
@@ -355,8 +354,7 @@ impl Subscriptions {
             .collect()
     }
 
-    /// Consumers carrying a durable dedup slot. Feeds the reconnect
-    /// `AckStateReq` sweep, which purges WAL entries a dead session left.
+    /// Consumers carrying a durable dedup slot: the ones to ask the broker for.
     pub fn dedup_consumers(&self) -> Vec<u32> {
         let g = self.inner.read().unwrap();
         g.by_consumer
