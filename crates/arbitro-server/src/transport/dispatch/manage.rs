@@ -13,7 +13,7 @@ use arbitro_proto::v2::cold::{
     ResumeConsumer,
 };
 
-use super::{shard_down, Answer, Request};
+use super::{shard_down, Answer, Reply, Request};
 use crate::catalog::{Change, Outcome};
 use crate::shard::list_cache::ConsumerList;
 use crate::transport::registry::QuotaKind;
@@ -44,7 +44,7 @@ async fn create(request: &Request<'_>, kind: QuotaKind, asked: Change) -> Answer
     if !done.is_ok_and(|applied| applied.new) {
         registry.release_quota(conn_id, kind);
     }
-    done.map(|applied| Some(u64::from(applied.id)))
+    done.map(|applied| Reply::Done(u64::from(applied.id)))
 }
 
 // ── Streams ─────────────────────────────────────────────────────────────
@@ -56,34 +56,34 @@ pub(super) async fn create_stream(request: &Request<'_>) -> Answer {
 pub(super) async fn delete_stream(request: &Request<'_>) -> Answer {
     let DeleteStream { name } = asked(request)?;
     change(request, Change::DeleteStream { name }).await?;
-    Ok(Some(request.seq))
+    Ok(Reply::Done(request.seq))
 }
 
 pub(super) fn get_stream(request: &Request<'_>) -> Answer {
     let GetStream { name } = asked(request)?;
     stream(request, &name)?;
-    Ok(Some(u64::from(wire_hash_32(&name))))
+    Ok(Reply::Done(u64::from(wire_hash_32(&name))))
 }
 
 pub(super) async fn purge_stream(request: &Request<'_>) -> Answer {
     let PurgeStream { name } = asked(request)?;
     let stream = stream(request, &name)?;
     let shard = request.router().shard_for(stream);
-    shard.purge_stream(stream).await.map(Some).map_err(shard_down)
+    shard.purge_stream(stream).await.map(Reply::Done).map_err(shard_down)
 }
 
 pub(super) async fn drain_subject(request: &Request<'_>) -> Answer {
     let DrainSubject { name, subject } = asked(request)?;
     let stream = stream(request, &name)?;
     let shard = request.router().shard_for(stream);
-    shard.drain_subject(stream, subject).await.map(Some).map_err(shard_down)
+    shard.drain_subject(stream, subject).await.map(Reply::Done).map_err(shard_down)
 }
 
 pub(super) async fn delete_message(request: &Request<'_>) -> Answer {
     let DeleteMessage { name, seq } = asked(request)?;
     let stream = stream(request, &name)?;
     let found = request.router().shard_for(stream).delete_message(stream, seq).await;
-    found.map(|found| Some(u64::from(found))).map_err(shard_down)
+    found.map(|found| Reply::Done(u64::from(found))).map_err(shard_down)
 }
 
 fn stream(request: &Request<'_>, name: &[u8]) -> Result<StreamId, ErrorCode> {
@@ -102,7 +102,7 @@ pub(super) async fn list_streams(request: &Request<'_>) -> Answer {
         body.extend_from_slice(&(name.len() as u16).to_le_bytes());
         body.extend_from_slice(name);
     }
-    request.send_body(Action::ListStreams, &body)
+    request.reply_with(Action::ListStreams, &body)
 }
 
 /// `limit` 0 is no limit.
@@ -128,7 +128,7 @@ pub(super) async fn delete_consumer(request: &Request<'_>) -> Answer {
     let stream_id = names.stream_wire(consumer.stream).ok_or(ErrorCode::ConsumerNotFound)?;
     let name = names.consumer_name(consumer.id).ok_or(ErrorCode::ConsumerNotFound)?;
     change(request, Change::DeleteConsumer { stream_id, name }).await?;
-    Ok(Some(request.seq))
+    Ok(Reply::Done(request.seq))
 }
 
 pub(super) fn get_consumer(request: &Request<'_>) -> Answer {
@@ -136,7 +136,7 @@ pub(super) fn get_consumer(request: &Request<'_>) -> Answer {
     let names = request.names();
     let stream = names.stream_seq(stream_id).ok_or(ErrorCode::StreamNotFound)?;
     let id = names.consumer_id(stream, &name).ok_or(ErrorCode::ConsumerNotFound)?;
-    Ok(Some(u64::from(id.raw())))
+    Ok(Reply::Done(u64::from(id.raw())))
 }
 
 pub(super) async fn pause_consumer(request: &Request<'_>) -> Answer {
@@ -144,7 +144,7 @@ pub(super) async fn pause_consumer(request: &Request<'_>) -> Answer {
     let consumer = request.consumer(consumer_id).ok_or(ErrorCode::ConsumerNotFound)?;
     let paused = consumer.shard.pause_consumer(consumer.id).await.map_err(shard_down)?;
     request.router().invalidate_list_cache();
-    paused.then_some(Some(request.seq)).ok_or(ErrorCode::ConsumerNotFound)
+    paused.then_some(Reply::Done(request.seq)).ok_or(ErrorCode::ConsumerNotFound)
 }
 
 pub(super) async fn resume_consumer(request: &Request<'_>) -> Answer {
@@ -152,16 +152,16 @@ pub(super) async fn resume_consumer(request: &Request<'_>) -> Answer {
     let consumer = request.consumer(consumer_id).ok_or(ErrorCode::ConsumerNotFound)?;
     let resumed = consumer.shard.resume_consumer(consumer.id).await.map_err(shard_down)?;
     request.router().invalidate_list_cache();
-    resumed.then_some(Some(request.seq)).ok_or(ErrorCode::ConsumerNotFound)
+    resumed.then_some(Reply::Done(request.seq)).ok_or(ErrorCode::ConsumerNotFound)
 }
 
 /// How many messages wait for its ack. One that is gone has none.
 pub(super) async fn consumer_stats(request: &Request<'_>) -> Answer {
     let ConsumerStats { consumer_id } = asked(request)?;
     let Some(consumer) = request.consumer(consumer_id) else {
-        return Ok(Some(0));
+        return Ok(Reply::Done(0));
     };
-    consumer.shard.consumer_pending(consumer.id).await.map(Some).map_err(shard_down)
+    consumer.shard.consumer_pending(consumer.id).await.map(Reply::Done).map_err(shard_down)
 }
 
 /// `[count: u32]`, then `[id: u32][stream: u32][queue: u32][paused: u8]` for
@@ -187,7 +187,7 @@ pub(super) async fn list_consumers(request: &Request<'_>) -> Answer {
         body.extend_from_slice(&queue.to_le_bytes());
         body.push(u8::from(*paused));
     }
-    request.send_body(Action::ListConsumers, &body)
+    request.reply_with(Action::ListConsumers, &body)
 }
 
 #[cfg(test)]

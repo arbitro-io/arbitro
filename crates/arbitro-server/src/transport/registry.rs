@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use foldhash::fast::FixedState;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -18,8 +17,7 @@ use crate::config::Config;
 use crate::transport::socket::ConnWriter;
 use crate::transport::writer;
 
-/// With less room than this a connection is closed for being slow before it
-/// had a chance.
+/// With less room than this a connection mostly waits for itself.
 const MIN_WRITE_BUFFER_CAP: usize = 16;
 
 /// Clone-friendly — backed by Arc.
@@ -31,7 +29,7 @@ pub struct ConnectionRegistry {
 struct Inner {
     sessions: parking_lot::Mutex<HashMap<u64, Arc<Session>, FixedState>>,
     conn_id_gen: ConnIdGen,
-    /// H10: frames for connections that had no room or were just closed.
+    /// H10: last words for connections that had no room.
     dropped_frames: Arc<AtomicU64>,
     write_buffer_cap: usize,
     linger: Duration,
@@ -122,13 +120,6 @@ impl ConnectionRegistry {
             session.count_undone(kind);
         }
     }
-
-    /// Queue a frame, see [`Session::send`].
-    #[inline]
-    pub fn send_bytes(&self, conn_id: u64, frame: Bytes) -> bool {
-        let sessions = self.inner.sessions.lock();
-        sessions.get(&conn_id).is_some_and(|session| session.send(frame))
-    }
 }
 
 impl LifeCycle for ConnectionRegistry {
@@ -150,6 +141,7 @@ impl LifeCycle for ConnectionRegistry {
 mod tests {
     use super::*;
     use crate::transport::socket::connected;
+    use bytes::Bytes;
 
     fn registry(config: Config) -> ConnectionRegistry {
         ConnectionRegistry::new(&config)
@@ -157,15 +149,18 @@ mod tests {
 
     /// The shards have clones of the registry before the server is set up.
     #[tokio::test]
-    async fn a_frame_without_room_is_counted_and_closes_the_connection() {
+    async fn a_frame_without_room_is_counted_and_the_connection_goes_on() {
         let registry = registry(Config::default().write_buffer_cap(0));
         let clone = registry.clone();
         let (_peer, writer) = connected().await;
         let (session, _writing) = registry.register(writer);
+        let session = clone.session(session.id).unwrap();
         // The writer task does not run in between: nothing is taken out.
-        let sent = (0..).take_while(|_| clone.send_bytes(session.id, Bytes::from_static(b"x")));
+        let sent = (0..).take_while(|_| session.send(Bytes::from_static(b"x")));
         assert_eq!(sent.count(), MIN_WRITE_BUFFER_CAP);
-        assert_eq!((registry.dropped_frames(), session.is_closed()), (1, true));
+        assert_eq!((registry.dropped_frames(), session.is_closed()), (1, false));
+        assert!(session.offer(Bytes::from_static(b"y")).is_err());
+        assert!(session.send_in_turn(Bytes::from_static(b"y")).await);
     }
 
     #[tokio::test]

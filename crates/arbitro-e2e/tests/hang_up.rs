@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use arbitro_proto::action::Action;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::cold::{ColdBody, Subscribe};
-use arbitro_proto::v2::header::Header;
+use arbitro_proto::v2::header::{Header, HEADER_SIZE};
 use bytes::Bytes;
 use test_helper::{raw_connection, read_frame, TestServer, TestServerBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -87,6 +87,26 @@ async fn a_broker_stops_once_everybody_knows() {
     server.shutdown().await;
     assert!(asked.elapsed() < Duration::from_secs(2), "took {:?}", asked.elapsed());
     assert_eq!(hearing.await.unwrap(), ErrorCode::ServerShuttingDown.as_u16());
+}
+
+/// Every publish is answered. A peer that sends first and reads later used to
+/// be hung up on once 8192 answers waited for it, and what it had sent by then
+/// was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_reads_its_answers_late_gets_them_all() {
+    const SENT: u64 = 300_000;
+    let mut server = TestServerBuilder::new().write_buffer_cap(16).spawn().await;
+    let (mut answers, mut requests) = raw_connection(&server.addr).await.into_split();
+    let sending = tokio::spawn(async move {
+        let pings = frame(Action::Ping, 1, b"").repeat(SENT as usize);
+        requests.write_all(&pings).await.map(|()| requests)
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut all = vec![0; SENT as usize * HEADER_SIZE];
+    let read = tokio::time::timeout(Duration::from_secs(10), answers.read_exact(&mut all)).await;
+    assert!(matches!(read, Ok(Ok(_))), "hung up on: {read:?}");
+    sending.await.unwrap().expect("everything was taken");
+    server.shutdown().await;
 }
 
 /// The drain gives up on a subscriber that does not read. If that is all that

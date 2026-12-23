@@ -23,6 +23,7 @@ use bytes::Bytes;
 use smallvec::SmallVec;
 use zerocopy::FromBytes;
 
+use super::{Answer, Reply};
 use crate::delayed::{stamp_now_ms, DelayedAppendError};
 use crate::shard::idempotency::{idempotency_for_stream, stored_msg_id};
 use crate::shard::router::ShardRouter;
@@ -34,7 +35,7 @@ type Wrapped = SmallVec<[u8; 256]>;
 /// The seq the publish got, or 0 when it has none yet (delayed).
 type Outcome = Result<u64, ErrorCode>;
 
-pub(super) fn publish(frame: &Bytes, server: &ShardRouter) -> Outcome {
+pub(super) fn publish(frame: &Bytes, server: &ShardRouter) -> Answer {
     let f = PubFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;
     f.validate()?;
     let rules = rules_for(server, f.body.stream_id.get())?;
@@ -54,7 +55,7 @@ pub(super) fn publish(frame: &Bytes, server: &ShardRouter) -> Outcome {
 
 /// Stored as `[reply_len: u16 LE][reply_to][payload]`; the drain takes the
 /// reply address off before it delivers.
-pub(super) fn publish_with_reply(frame: &Bytes, server: &ShardRouter) -> Outcome {
+pub(super) fn publish_with_reply(frame: &Bytes, server: &ShardRouter) -> Answer {
     let f = PubWithReplyFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;
     f.validate()?;
     let rules = rules_for(server, f.body.stream_id.get())?;
@@ -72,7 +73,7 @@ pub(super) fn publish_with_reply(frame: &Bytes, server: &ShardRouter) -> Outcome
     admit(server, &rules, one_or_none(&ids), || append(server, &rules, &[entry]))
 }
 
-pub(super) fn publish_batch(frame: &Bytes, server: &ShardRouter) -> Outcome {
+pub(super) fn publish_batch(frame: &Bytes, server: &ShardRouter) -> Answer {
     let f = BatchPubFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;
     // B3: the iterator stops at the first entry whose lengths do not add up,
     // so a short count means a malformed frame. Checked before storing any.
@@ -113,7 +114,7 @@ pub(super) fn publish_batch(frame: &Bytes, server: &ShardRouter) -> Outcome {
 /// Everything is checked now, against what the stream holds now: a message
 /// accepted here is stored when it is due, however full the stream is by then.
 /// Its msg_id is taken from now.
-pub(super) fn publish_delayed(frame: &Bytes, server: &ShardRouter) -> Outcome {
+pub(super) fn publish_delayed(frame: &Bytes, server: &ShardRouter) -> Answer {
     let f = PubDelayedFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;
     f.validate()?;
     let wire_stream = f.body.stream_id.get();
@@ -160,9 +161,9 @@ fn admit(
     rules: &PublishRules,
     ids: &[&[u8]],
     store: impl FnOnce() -> Outcome,
-) -> Outcome {
+) -> Answer {
     if rules.window_ms == 0 || ids.is_empty() {
-        return store();
+        return store().map(Reply::Done);
     }
     let tracker = idempotency_for_stream(server.idempotency_for(rules.stream), rules.stream);
     let mut tracker = tracker.lock();
@@ -171,7 +172,7 @@ fn admit(
     if outcome.is_err() {
         tracker.forget_all(rules.stream, ids);
     }
-    outcome
+    outcome.map(Reply::Done)
 }
 
 #[inline]

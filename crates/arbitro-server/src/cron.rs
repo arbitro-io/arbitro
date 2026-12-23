@@ -24,6 +24,7 @@ use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use parking_lot::Mutex;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::transport::registry::ConnectionRegistry;
@@ -258,6 +259,7 @@ pub async fn cron_loop(
     connections: ConnectionRegistry,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut late = JoinSet::new();
     loop {
         let gone = Duration::from_nanos(Timestamp::now().subsec_nanosecond().unsigned_abs().into());
         tokio::select! {
@@ -267,10 +269,19 @@ pub async fn cron_loop(
                 return;
             }
         }
+        while late.try_join_next().is_some() {}
         for (conn_id, frame) in registry.tick(Timestamp::now()) {
-            if !connections.send_bytes(conn_id, frame) {
+            let Some(session) = connections.session(conn_id) else {
                 warn!(conn_id, "cron fire lost, its worker is gone");
-            }
+                continue;
+            };
+            let Err(frame) = session.offer(frame) else { continue };
+            // Its worker has other things to read first.
+            late.spawn(async move {
+                if !session.send_in_turn(frame).await {
+                    warn!(conn_id, "cron fire lost, its worker is gone");
+                }
+            });
         }
     }
 }

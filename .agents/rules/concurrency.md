@@ -31,11 +31,16 @@ lock and then rings the Gate.
 |---|---|---|
 | commands | transport → `CommandWorker` | `tokio::mpsc`, `ARBITRO_CHANNEL_CAPACITY` (4096) |
 | replies | `CommandWorker` → caller | `oneshot`, consumed inside the handler, never stored. Acks and nacks have none: nobody waits for what nobody reads, up to `Session::room_for_acks` |
+| frames of a connection | everyone → its writer | `tokio::mpsc`, `ARBITRO_WRITE_BUFFER_CAP` (8192) |
 | `NotifyRing` | drain → command | kit `Mpsc`, 8192 |
 | `DrainEventRing` | command → drain | kit `Ring` |
 
 - Commands use `send().await`. A full channel blocks the sender on purpose:
   never `try_send` to drop a command, never raise the capacity to hide slowness.
+- The next frame is read once the answer to the last one is queued
+  (`Peer::answer_in_turn`). A peer that does not read is not read either; it is
+  never closed for it before `idle_timeout`, because whatever it had sent by
+  then would be lost.
 - Nothing said on either ring may be lost: a message nobody accounts for is
   never given again. The drain waits for room (`drain/notices.rs`), the command
   worker keeps what does not fit, in order (`outbox.rs`).

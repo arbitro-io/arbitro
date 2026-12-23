@@ -12,7 +12,7 @@ use arbitro_proto::v2::ingress::ack_state::{
 };
 use arbitro_proto::v2::ingress::nack_frame::{BatchNackFrame, NackFrame};
 
-use super::{shard_down, Answer, Consumer, Request};
+use super::{shard_down, whole_of, Answer, Consumer, Reply, Request};
 use crate::shard::command::{AckCmd, NackCmd, ShardCommand};
 
 /// The frame does not name the subscription: the shard looks for it.
@@ -30,7 +30,7 @@ pub(super) async fn ack_term(request: &Request<'_>) -> Answer {
 async fn one_ack(request: &Request<'_>, command: fn(AckCmd) -> ShardCommand) -> Answer {
     let f: &AckFrame = request.whole()?;
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
-        return Ok(None);
+        return Ok(Reply::Nothing);
     };
     let entries = vec![entry(&consumer, f.body.ack_seq.get(), f.body.sub_id.get())];
     let acked = command(acked(request, &consumer, entries).await?);
@@ -41,7 +41,7 @@ pub(super) async fn batch_ack(request: &Request<'_>) -> Answer {
     let f: &BatchAckFrame = request.whole()?;
     let named = f.try_entries().ok_or(ErrorCode::InvalidEntryCount)?;
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
-        return Ok(None);
+        return Ok(Reply::Nothing);
     };
     let entries = named.iter().map(|e| entry(&consumer, e.seq.get(), e.sub_id.get())).collect();
     let acked = ShardCommand::Ack(acked(request, &consumer, entries).await?);
@@ -52,7 +52,7 @@ pub(super) async fn batch_ack(request: &Request<'_>) -> Answer {
 pub(super) async fn nack(request: &Request<'_>) -> Answer {
     let f: &NackFrame = request.whole()?;
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
-        return Ok(None);
+        return Ok(Reply::Nothing);
     };
     let entries = vec![entry(&consumer, f.body.nack_seq.get(), UNKNOWN)];
     nacked(request, &consumer, entries, 0).await
@@ -62,7 +62,7 @@ pub(super) async fn batch_nack(request: &Request<'_>) -> Answer {
     let f: &BatchNackFrame = request.whole()?;
     let named = f.try_entries().ok_or(ErrorCode::InvalidEntryCount)?;
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
-        return Ok(None);
+        return Ok(Reply::Nothing);
     };
     let entries = named.iter().map(|e| entry(&consumer, e.seq.get(), UNKNOWN)).collect();
     // One delay for all of them.
@@ -74,15 +74,17 @@ pub(super) async fn batch_nack(request: &Request<'_>) -> Answer {
 pub(super) async fn state(request: &Request<'_>) -> Answer {
     let f: &AckStateReqFrame = request.whole()?;
     let (seq, id) = (request.seq, f.body.consumer_id.get());
+    let says = |generation, cursor, low, high, status| {
+        let reply = AckStateRepFrame::new(seq, id, generation, cursor, low, high, status);
+        Ok(Reply::Frame(whole_of(&reply)))
+    };
     let Some(consumer) = request.consumer(id) else {
-        let unknown = ACK_STATUS_CONSUMER_UNKNOWN;
-        return request.send(&AckStateRepFrame::new(seq, id, 0, 0, 0, 0, unknown));
+        return says(0, 0, 0, 0, ACK_STATUS_CONSUMER_UNKNOWN);
     };
     let cursor = consumer.shard.consumer_cursor(consumer.id).await.map_err(shard_down)?;
     let generation = request.names().consumer_generation(consumer.id).unwrap_or(0);
     let stored = request.router().store_for(consumer.stream).lock().info();
-    let (low, high) = (stored.first_seq, stored.last_seq);
-    request.send(&AckStateRepFrame::new(seq, id, generation, cursor, low, high, ACK_STATUS_OK))
+    says(generation, cursor, stored.first_seq, stored.last_seq, ACK_STATUS_OK)
 }
 
 /// A batch of acks with an answer. The client goes by the new cursor.
@@ -90,14 +92,15 @@ pub(super) async fn answered_batch(request: &Request<'_>) -> Answer {
     let f: &AckBatchFrame = request.whole()?;
     let seqs = f.try_seqs().ok_or(ErrorCode::InvalidEntryCount)?;
     let (seq, id) = (request.seq, f.body.consumer_id.get());
-    let refused = |status| {
-        request.send(&AckBatchRespFrame::new(seq, id, 0, 0, 0, 0, 0, status))
+    let says = |cursor, accepted, ignored, gone, status| {
+        let reply = AckBatchRespFrame::new(seq, id, cursor, accepted, ignored, gone, 0, status);
+        Ok(Reply::Frame(whole_of(&reply)))
     };
     if seqs.len() > ACK_BATCH_MAX_SEQS {
-        return refused(ACK_STATUS_BATCH_TOO_LARGE);
+        return says(0, 0, 0, 0, ACK_STATUS_BATCH_TOO_LARGE);
     }
     let Some(consumer) = request.consumer(id) else {
-        return refused(ACK_STATUS_CONSUMER_UNKNOWN);
+        return says(0, 0, 0, 0, ACK_STATUS_CONSUMER_UNKNOWN);
     };
     let before = consumer.shard.consumer_cursor(consumer.id).await.map_err(shard_down)?;
     let low = request.router().store_for(consumer.stream).lock().info().first_seq;
@@ -112,8 +115,7 @@ pub(super) async fn answered_batch(request: &Request<'_>) -> Answer {
         false => 0,
     };
     let cursor = consumer.shard.consumer_cursor(consumer.id).await.map_err(shard_down)?;
-    let status = ACK_STATUS_OK;
-    request.send(&AckBatchRespFrame::new(seq, id, cursor, accepted, ignored, gone, 0, status))
+    says(cursor, accepted, ignored, gone, ACK_STATUS_OK)
 }
 
 fn entry(consumer: &Consumer<'_>, seq: u64, sub_id: u32) -> AckEntry {
@@ -141,5 +143,5 @@ async fn nacked(
 }
 
 async fn hand_over(consumer: &Consumer<'_>, command: ShardCommand) -> Answer {
-    consumer.shard.send(command).await.map(|()| None).map_err(shard_down)
+    consumer.shard.send(command).await.map(|()| Reply::Nothing).map_err(shard_down)
 }

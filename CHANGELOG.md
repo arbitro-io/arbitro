@@ -117,6 +117,10 @@ oldest messages. Check the limits of your streams before you upgrade.
 - A connection no longer waits for each ack to be carried out: batches went from
   0.9 to 4.4 million acks a second. What it sends next may overtake an ack: a
   publish right after one can still find a full `work_queue` stream full.
+- A client that published faster than it read the answers was cut off, and what
+  it had sent by then was lost. It now has to wait, and is not cut off.
+- A stream could have 6,250 delayed messages waiting, now 125,000. The whole
+  broker could have 100,000, now 500,000. Together they take up to 256 MB.
 - Purging 5,000 messages on disk went from 10.8 s to 1.3 ms.
 - A full segment is synced and indexed in the background. Publishers waited for
   it, 50 ms for every 64 MB: batches to disk went from 2.4 to 3.4 million

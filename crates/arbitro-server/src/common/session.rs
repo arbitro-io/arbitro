@@ -1,8 +1,8 @@
 //! Session — what the rest of the broker holds of a connection.
 //!
 //! The socket belongs to the connection's own tasks (`transport/connection.rs`
-//! and `transport/writer.rs`). Everyone else queues frames here, without ever
-//! waiting, or asks for the connection to be closed.
+//! and `transport/writer.rs`). Everyone else queues frames here, once there is
+//! room for them, or asks for the connection to be closed.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -55,20 +55,27 @@ impl Session {
         }
     }
 
-    /// Queue a frame for the peer. `false`: it is lost, and so is the
-    /// connection.
+    /// Queue the last words for the peer. `false`: there was no room, and it
+    /// hears nothing.
     pub fn send(&self, frame: Bytes) -> bool {
-        let refused = match self.queue.try_send(frame) {
-            Ok(()) => return true,
-            Err(refused) => refused,
-        };
-        // ROB-22: the peer would never know that it missed one.
-        if matches!(refused, TrySendError::Full(_)) && !self.is_closed() {
-            tracing::warn!(conn_id = self.id, "outbound queue full, closing slow connection");
-            self.close();
+        let sent = self.offer(frame).is_ok();
+        if !sent {
+            self.dropped_frames.fetch_add(1, Relaxed);
         }
-        self.dropped_frames.fetch_add(1, Relaxed);
-        false
+        sent
+    }
+
+    /// Queue a frame, or get it back: nothing fits until the peer has read
+    /// some.
+    #[inline]
+    pub fn offer(&self, frame: Bytes) -> Result<(), Bytes> {
+        self.queue.try_send(frame).map_err(TrySendError::into_inner)
+    }
+
+    /// ROB-22: whoever got its frame back waits here, or the peer would never
+    /// know that it missed one. `false`: the connection is over.
+    pub async fn send_in_turn(&self, frame: Bytes) -> bool {
+        self.queue.send(frame).await.is_ok()
     }
 
     /// The queue itself, for the drain: it asks for room before it builds a

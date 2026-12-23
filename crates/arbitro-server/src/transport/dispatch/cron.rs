@@ -5,7 +5,7 @@ use arbitro_proto::error::ErrorCode;
 use arbitro_proto::validate::{validate_name, MAX_NAME_LEN};
 use arbitro_proto::wire::cron::{decode_create_cron, decode_cron_ack};
 
-use super::{Answer, Request};
+use super::{Answer, Reply, Request};
 use crate::cron::CronRefused;
 use crate::transport::registry::QuotaKind;
 
@@ -27,7 +27,7 @@ pub(super) fn create(request: &Request<'_>) -> Answer {
         registry.release_quota(conn_id, QuotaKind::Cron);
     }
     match created {
-        Ok(_) => Ok(Some(0)),
+        Ok(_) => Ok(Reply::Done(0)),
         Err(why) => {
             tracing::warn!(conn_id, ?why, "create_cron failed");
             Err(match why {
@@ -45,13 +45,13 @@ pub(super) fn delete(request: &Request<'_>) -> Answer {
     for &conn_id in workers.iter().flatten() {
         request.service.registry.release_quota(conn_id, QuotaKind::Cron);
     }
-    Ok(Some(u64::from(workers.is_some())))
+    Ok(Reply::Done(u64::from(workers.is_some())))
 }
 
 pub(super) fn list(request: &Request<'_>) -> Answer {
     let crons = serde_json::to_vec(&request.service.crons.list());
     let crons = crons.map_err(|_| ErrorCode::InternalError)?;
-    request.send_body(Action::ListCrons, &crons)
+    request.reply_with(Action::ListCrons, &crons)
 }
 
 pub(super) fn ack(request: &Request<'_>) -> Answer {
@@ -60,5 +60,5 @@ pub(super) fn ack(request: &Request<'_>) -> Answer {
         tracing::warn!(conn_id = request.session.id, name = ?ack.name.escape_ascii(), "cron handler failed");
     }
     request.service.crons.ack(ack.name, request.session.id);
-    Ok(None)
+    Ok(Reply::Nothing)
 }

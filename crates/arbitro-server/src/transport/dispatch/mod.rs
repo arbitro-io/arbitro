@@ -31,9 +31,15 @@ use crate::common::{NameRegistry, Session};
 use crate::shard::handle::SendError;
 use crate::shard::{ShardHandle, ShardRouter};
 
-/// What a `RepOk` says, a `RepError`, or `None`: it needs no answer, or has
-/// one of another kind already.
-type Answer = Result<Option<u64>, ErrorCode>;
+/// An error is a `RepError`.
+type Answer = Result<Reply, ErrorCode>;
+
+enum Reply {
+    Nothing,
+    /// A `RepOk` that says this.
+    Done(u64),
+    Frame(Bytes),
+}
 
 /// The peer does not speak this protocol. It is hung up on.
 pub(super) struct Malformed;
@@ -87,16 +93,9 @@ impl<'a> Request<'a> {
         T::decode_body(self.body()).map_err(|_| broken)
     }
 
-    /// Answer with more than an [`Answer`] can say.
-    fn send(&self, frame: &(impl IntoBytes + Immutable)) -> Answer {
-        self.session.send(whole_of(frame));
-        Ok(None)
-    }
-
-    fn send_body(&self, action: Action, body: &[u8]) -> Answer {
+    fn reply_with(&self, action: Action, body: &[u8]) -> Answer {
         let header = Header::new(action.as_u16(), body.len() as u32, self.seq);
-        self.session.send([header.as_bytes(), body].concat().into());
-        Ok(None)
+        Ok(Reply::Frame([header.as_bytes(), body].concat().into()))
     }
 }
 
@@ -108,13 +107,12 @@ fn shard_down(_: SendError) -> ErrorCode {
     ErrorCode::InternalError
 }
 
-/// Carry out one frame. Whatever `Session::send` cannot queue ends the
-/// connection, so nobody waits for an answer that is lost.
+/// Carry out one frame. Returns its answer, if it gets one.
 pub(super) async fn dispatch(
     session: &Session,
     frame: Bytes,
     service: &Service,
-) -> Result<(), Malformed> {
+) -> Result<Option<Bytes>, Malformed> {
     let (header, body) = Header::ref_from_prefix(&frame).map_err(|_| Malformed)?;
     let (action, seq) = (Action::from_u16(header.action.get()), header.seq.get());
     tracing::trace!(conn_id = session.id, seq, ?action, "dispatch");
@@ -128,19 +126,19 @@ pub(super) async fn dispatch(
         Some(action) => carry_out(action, &request).await,
         None => Err(ErrorCode::UnknownAction),
     };
-    match answer {
-        Ok(None) => {}
-        Ok(Some(reference)) => {
-            session.send(whole_of(&RepOkFrame::new(seq, reference)));
-        }
+    Ok(match answer {
+        Ok(Reply::Nothing) => None,
+        Ok(Reply::Done(reference)) => Some(whole_of(&RepOkFrame::new(seq, reference))),
+        Ok(Reply::Frame(frame)) => Some(frame),
         Err(code) => {
-            session.send(whole_of(&RepErrFrame::new(seq, seq, code.as_u16())));
+            let error = whole_of(&RepErrFrame::new(seq, seq, code.as_u16()));
             if matches!(code, ErrorCode::UnknownAction | ErrorCode::Unimplemented) {
+                session.send(error);
                 return Err(Malformed);
             }
+            Some(error)
         }
-    }
-    Ok(())
+    })
 }
 
 /// What a user has to be allowed for it. `None`: everybody who got in may.
@@ -188,10 +186,10 @@ fn needed(action: Action) -> Option<Permission> {
 async fn carry_out(action: Action, request: &Request<'_>) -> Answer {
     let (frame, router) = (request.frame, request.router());
     match action {
-        Action::Publish => publish::publish(frame, router).map(Some),
-        Action::PublishBatch => publish::publish_batch(frame, router).map(Some),
-        Action::PublishWithReply => publish::publish_with_reply(frame, router).map(Some),
-        Action::PublishDelayed => publish::publish_delayed(frame, router).map(Some),
+        Action::Publish => publish::publish(frame, router),
+        Action::PublishBatch => publish::publish_batch(frame, router),
+        Action::PublishWithReply => publish::publish_with_reply(frame, router),
+        Action::PublishDelayed => publish::publish_delayed(frame, router),
 
         Action::Ack => acks::ack(request).await,
         Action::AckTerm => acks::ack_term(request).await,
@@ -226,16 +224,18 @@ async fn carry_out(action: Action, request: &Request<'_>) -> Answer {
         Action::ListCrons => cron::list(request),
         Action::CronAck => cron::ack(request),
 
-        Action::Ping => request.send(&Header::new(Action::Pong.as_u16(), 0, 0)),
+        Action::Ping => {
+            Ok(Reply::Frame(whole_of(&Header::new(Action::Pong.as_u16(), 0, 0))))
+        }
         // It was heard, which is all a Ping asks for.
-        Action::Pong => Ok(None),
+        Action::Pong => Ok(Reply::Nothing),
         // A client with a token at a broker that wants none. Where one is
         // wanted, the handshake took it.
-        Action::Auth => Ok(None),
+        Action::Auth => Ok(Reply::Nothing),
         // `connection` ends it, as it does whichever way a connection ends.
         Action::Disconnect => {
             request.session.close();
-            Ok(None)
+            Ok(Reply::Nothing)
         }
         // L1/L2: actions of older or newer clients, and the broker's own.
         _ => Err(ErrorCode::Unimplemented),

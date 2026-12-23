@@ -25,7 +25,7 @@ use crate::common::Session;
 use crate::config::Config;
 use crate::cron::CronRegistry;
 use crate::shard::ShardRouter;
-use crate::transport::dispatch::{dispatch, Malformed};
+use crate::transport::dispatch::dispatch;
 use crate::transport::socket::{ConnReader, ConnWriter};
 use crate::transport::ConnectionRegistry;
 
@@ -291,11 +291,14 @@ impl<'a> Connection<'a> {
 
     async fn handle(&mut self, frame: Bytes) -> Result<(), End> {
         let session = self.peer.session;
-        if let Err(Malformed) = dispatch(session, frame, self.service).await {
+        let Ok(answer) = dispatch(session, frame, self.service).await else {
             tracing::warn!(conn_id = session.id, "malformed frame, dropping connection");
             return Err(End::Closed);
+        };
+        if let Some(Err(answer)) = answer.map(|answer| session.offer(answer)) {
+            self.peer.answer_in_turn(answer).await?;
         }
-        // Its own Disconnect, or an answer it had no room for.
+        // Its own Disconnect.
         match session.is_closed() {
             true => Err(End::Closed),
             false => Ok(()),
@@ -337,6 +340,17 @@ struct Peer<'a> {
 }
 
 impl Peer<'_> {
+    /// A peer that does not read its answers is not read either.
+    async fn answer_in_turn(&mut self, answer: Bytes) -> Result<(), End> {
+        let session = self.session;
+        if !self.unless_over(session.send_in_turn(answer)).await? {
+            return Err(End::Closed);
+        }
+        // It may have said plenty that is still unread.
+        self.heard = Instant::now();
+        Ok(())
+    }
+
     async fn unless_over<T>(&mut self, event: impl Future<Output = T>) -> Result<T, End> {
         let mut event = pin!(event);
         loop {
@@ -359,7 +373,8 @@ impl Peer<'_> {
         }
         if silent > self.limits.keepalive_interval {
             let ping = Header::new(Action::Ping.as_u16(), 0, 0);
-            self.session.send(Bytes::copy_from_slice(ping.as_bytes()));
+            // Without room there is plenty for it to read already.
+            let _ = self.session.offer(Bytes::copy_from_slice(ping.as_bytes()));
         }
         Ok(())
     }

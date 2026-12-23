@@ -9,7 +9,7 @@ use arbitro_proto::v2::cold::{
 };
 use arbitro_proto::validate::validate_subject;
 
-use super::{shard_down, Answer, Request};
+use super::{shard_down, Answer, Reply, Request};
 use crate::catalog::rules::{subscription_rules, Violation};
 
 /// In an answer, beside the id of the consumer: every connection of it gets
@@ -19,7 +19,7 @@ const FANOUT: u64 = 1 << 63;
 
 pub(super) async fn subscribe(request: &Request<'_>) -> Answer {
     let asked = request.cold(ErrorCode::BufferTooShort)?;
-    open(request, asked).await.map(Some)
+    open(request, asked).await.map(Reply::Done)
 }
 
 /// N subscriptions in one round trip. One that is refused does not take the
@@ -57,8 +57,7 @@ pub(super) async fn subscribe_batch(request: &Request<'_>) -> Answer {
     if done.ok == 0 && done.errors.iter().all(|refused| refused.code == why) {
         return Err(ErrorCode::from_u16(why).unwrap_or(ErrorCode::InternalError));
     }
-    request.session.send(done.encode(request.seq));
-    Ok(None)
+    Ok(Reply::Frame(done.encode(request.seq)))
 }
 
 /// Returns the id of the consumer, with `FANOUT`.
@@ -120,7 +119,7 @@ pub(super) async fn unsubscribe(request: &Request<'_>) -> Answer {
         Some(id) => match names.subscription_for(conn_id, id) {
             Some(id) => Some(id),
             // It never opened that one: there is nothing to close.
-            None => return Ok(Some(request.seq)),
+            None => return Ok(Reply::Done(request.seq)),
         },
     };
     let closed = consumer.shard.unsubscribe(ConnectionId(conn_id), consumer.id, only).await;
@@ -129,5 +128,5 @@ pub(super) async fn unsubscribe(request: &Request<'_>) -> Answer {
         Some(id) => names.forget_subscription(conn_id, id),
         None => names.drop_consumer_subscriptions(conn_id, consumer.id),
     }
-    Ok(Some(request.seq))
+    Ok(Reply::Done(request.seq))
 }
