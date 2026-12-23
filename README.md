@@ -52,6 +52,9 @@ docker compose up -d   # default port: 9898
 
 ## Environment
 
+An empty variable is not set. One that cannot be understood stops the start:
+the broker says which one, and does not go on without it.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `ARBITRO_LISTEN` | `0.0.0.0:9898` | TCP listen address |
@@ -65,7 +68,7 @@ docker compose up -d   # default port: 9898
 | `ARBITRO_DATA_DIR` | `./data` | Directory for the message journal and the command log. |
 | `ARBITRO_TLS_CERT` | _unset_ | Path to a PEM cert. Enables TLS; `ARBITRO_TLS_KEY` required. |
 | `ARBITRO_TLS_KEY` | _unset_ | Path to the matching PEM private key. |
-| `ARBITRO_SHARDS` | CPU count | Number of shards. Each is two tasks and a store; a stream lives on one. |
+| `ARBITRO_SHARDS` | as the data has, or CPU count | Number of shards. Each is two tasks and a store; a stream lives on one. It is fixed once there is data: the broker refuses to start with another number. |
 | `ARBITRO_SHUTDOWN_TIMEOUT` | `10` | Grace period (s) for in-flight writes before force-close on shutdown. |
 | `ARBITRO_CHANNEL_CAPACITY` | `4096` | Per-shard command channel capacity. |
 | `ARBITRO_MAX_FEED_PER_CYCLE` | `256` | Messages the drain reads before it sends what it has. |
@@ -76,12 +79,17 @@ docker compose up -d   # default port: 9898
 | `ARBITRO_MAX_CONSUMERS_PER_CONN` | `1000` | Consumers one connection may create (`0` = unlimited). |
 | `ARBITRO_MAX_CRONS_PER_CONN` | `1000` | Crons one connection may create (`0` = unlimited). |
 | `ARBITRO_MAX_SUBSCRIPTIONS_PER_CONN` | `10000` | Subscriptions one connection may hold (`0` = unlimited). |
-| `ARBITRO_AUTH_USERS` | _unset_ | Users with permissions: `user1:token1:publish,consume;user2:token2:admin`. |
+| `ARBITRO_AUTH_USERS` | _unset_ | Users with permissions: `user1:token1:publish,consume;user2:token2:admin`. `publish` is for publishing, `consume` for consumers, subscriptions, acks and crons, `admin` for everything, streams included. Everybody who got in may look things up. The rest is refused with `PermissionDenied`. |
 | `ARBITRO_HEALTH_LISTEN` | _unset_ | HTTP address for `/health` and `/ready`. |
 | `ARBITRO_METRICS_LISTEN` | _unset_ | HTTP address for `/metrics`. |
-| `ARBITRO_CLUSTER_PEERS` | _unset_ | Comma-separated peer list: `1@host:port,2@host:port,3@host:port`. Enables Raft clustering (requires `cluster` feature). |
+| `ARBITRO_LOG` | `info` | Log filter, in the form of `RUST_LOG`, which counts if this one is not set. |
+| `ARBITRO_LOG_FORMAT` | `text` | `text` or `json`. |
+| `ARBITRO_CLUSTER_PEERS` | _unset_ | Every node, this one included: `1@ip:port,2@ip:port,3@ip:port`. Enables Raft clustering (requires `cluster` feature). |
 | `ARBITRO_CLUSTER_NODE_ID` | `1` | This node's peer ID in the cluster. |
 | `ARBITRO_CLUSTER_LISTEN` | `0.0.0.0:9900` | TCP address for Raft inter-node traffic. |
+
+`arbitro-server --help` also lists the limits and the TLS settings of the
+traffic between nodes.
 
 ## Observability
 
@@ -119,7 +127,7 @@ via the `ConsumerStats` action -- see the Rust/TypeScript clients for
 | `/ready` (HTTP) | the same address | `200` when every shard answers, else `503`: send it no clients for now. |
 | `/metrics` (HTTP) | `ARBITRO_METRICS_LISTEN=0.0.0.0:9091` | Prometheus text-format counters + gauges: `arbitro_publish_total`, `arbitro_deliver_total`, `arbitro_ack_total`, `arbitro_ack_not_found_total`, `arbitro_nack_total`, `arbitro_nack_not_found_total`, `arbitro_streams`, `arbitro_consumers`, `arbitro_connections`, `arbitro_ack_pending`, `arbitro_silent_drops_conn_write`. |
 | `SIGUSR1` (Unix) | `kill -USR1 <pid>` | Writes `<data dir>/arbitro-dump-<pid>-<ms>.json` with a flat diagnostic snapshot (gauges, counters, silent drops, per-stream messages/bytes). |
-| `SIGHUP` (Unix) | `kill -HUP <pid>` | Re-reads the log filter from `ARBITRO_LOG` (live log-level reload, no restart). |
+| `SIGHUP` (Unix) | `kill -HUP <pid>` | Turns the details of the broker on in the log, and the next one off again. No restart. |
 | `arbitroctl` (CLI) | `cargo install --git ... arbitroctl` | `list-streams`, `list-consumers`, `create-stream`, `delete-stream`, `purge-stream`, `drain-subject`, `delete-message`, `consumer-pending`. Talks to `ARBITRO_ADDR` (default `127.0.0.1:9898`). |
 
 ## Usage

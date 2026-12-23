@@ -26,6 +26,7 @@ use arbitro_proto::v2::egress::rep_frame::{RepErrFrame, RepOkFrame};
 use arbitro_proto::v2::header::{Header, HEADER_SIZE};
 
 use super::connection::Service;
+use crate::auth::Permission;
 use crate::common::{NameRegistry, Session};
 use crate::shard::handle::SendError;
 use crate::shard::{ShardHandle, ShardRouter};
@@ -123,6 +124,7 @@ pub(super) async fn dispatch(
         Some(action) if body.len() > MAX_COLD_BODY_BYTES && !action.is_publish() => {
             Err(ErrorCode::InvalidLength)
         }
+        Some(action) if !session.may(needed(action)) => Err(ErrorCode::PermissionDenied),
         Some(action) => carry_out(action, &request).await,
         None => Err(ErrorCode::UnknownAction),
     };
@@ -139,6 +141,48 @@ pub(super) async fn dispatch(
         }
     }
     Ok(())
+}
+
+/// What a user has to be allowed for it. `None`: everybody who got in may.
+fn needed(action: Action) -> Option<Permission> {
+    match action {
+        Action::Publish
+        | Action::PublishBatch
+        | Action::PublishWithReply
+        | Action::PublishDelayed => Some(Permission::Publish),
+
+        Action::Ack
+        | Action::AckTerm
+        | Action::BatchAck
+        | Action::Nack
+        | Action::BatchNack
+        | Action::AckStateReq
+        | Action::AckBatch
+        | Action::Subscribe
+        | Action::SubscribeBatch
+        | Action::Unsubscribe
+        | Action::CreateConsumer
+        | Action::DeleteConsumer
+        | Action::PauseConsumer
+        | Action::ResumeConsumer
+        | Action::CreateCron
+        | Action::DeleteCron
+        | Action::CronAck => Some(Permission::Consume),
+
+        Action::GetStream
+        | Action::ListStreams
+        | Action::GetConsumer
+        | Action::ListConsumers
+        | Action::ConsumerStats
+        | Action::ListCrons
+        | Action::Ping
+        | Action::Pong
+        | Action::Auth
+        | Action::Disconnect => None,
+
+        // Streams, and whatever is added without a thought about this.
+        _ => Some(Permission::Admin),
+    }
 }
 
 async fn carry_out(action: Action, request: &Request<'_>) -> Answer {

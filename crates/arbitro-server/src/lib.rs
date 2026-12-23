@@ -23,8 +23,8 @@
 //!   shard.
 //! * `delayed/`     — messages published for later.
 //! * `observe/`     — log summary, `/metrics`, `/health`, diagnostic dump.
-//! * `config`, `server` — top-level configuration and the `ArbitroServer`
-//!   accept loop.
+//! * `config`, `logging` — what the environment says.
+//! * `server`       — `ArbitroServer`: put together, started, stopped.
 
 pub mod auth;
 pub mod banner;
@@ -36,6 +36,7 @@ pub mod config;
 pub mod cron;
 pub mod delayed;
 pub mod lifecycle_trace;
+pub mod logging;
 mod observe;
 pub mod persistence;
 pub mod server;

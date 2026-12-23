@@ -9,7 +9,8 @@
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{Client, ClientConfig, ReconnectPolicy};
+use arbitro_client_tokio::{Client, ClientConfig, ClientError, ReconnectPolicy};
+use arbitro_server::auth::Permission;
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -150,6 +151,64 @@ async fn no_auth_configured_needs_no_token() {
         .await
         .expect("plain connection must work");
     assert!(TestServer::parse_id(&resp) > 0);
+}
+
+/// The code an operation was refused with, or "done".
+fn outcome<T>(result: Result<T, ClientError>) -> String {
+    match result {
+        Ok(_) => "done".to_owned(),
+        Err(ClientError::Broker { code }) => format!("{code:?}"),
+        Err(e) => panic!("no answer of the broker: {e}"),
+    }
+}
+
+/// Everything one user tries, in the same order for each.
+async fn try_everything(server: &TestServer, token: &str, stream: u32, consumer: u32) -> [String; 7] {
+    let client = Client::connect(cfg(&server.addr, Some(token))).await.unwrap();
+    let mine = token.as_bytes();
+    let subject = [b"own.", mine].concat();
+    let payload = Bytes::from_static(b"x");
+    [
+        // A client looks up its stream by name whatever it is there for.
+        outcome(client.get_stream(b"jobs").await),
+        outcome(client.publish_wait(stream, b"jobs.a", payload).await),
+        outcome(client.create_consumer(stream, mine, mine, b"", 10, 1, 0, 0, 0, 0).await),
+        outcome(client.pause_consumer(consumer).await),
+        outcome(client.create_stream(mine, &subject, 0, 0, 0, 1, 0, 0, 0, 0).await),
+        outcome(client.purge_stream(b"jobs").await),
+        outcome(client.delete_stream(mine).await),
+    ]
+}
+
+/// What `ARBITRO_AUTH_USERS` grants is all that a user can do, and a refusal
+/// does not cost the connection.
+#[tokio::test]
+async fn a_user_does_only_what_it_may() {
+    let server = TestServerBuilder::new()
+        .auth_token(TOKEN)
+        .auth_user("publisher", &[Permission::Publish])
+        .auth_user("consumer", &[Permission::Consume])
+        .auth_user("worker", &[Permission::Publish, Permission::Consume])
+        .auth_user("admin", &[Permission::Admin])
+        .spawn()
+        .await;
+    let owner = Client::connect(cfg(&server.addr, Some(TOKEN))).await.unwrap();
+    let resp = owner.create_stream(b"jobs", b"jobs.>", 0, 0, 0, 1, 0, 0, 0, 0).await;
+    let stream = TestServer::parse_id(&resp.unwrap());
+    let resp = owner.create_consumer(stream, b"c", b"c", b"", 10, 1, 0, 0, 0, 0).await;
+    let consumer = TestServer::parse_id(&resp.unwrap());
+
+    let (yes, no) = ("done", "PermissionDenied");
+    for (token, expected) in [
+        ("publisher", [yes, yes, no, no, no, no, no]),
+        ("consumer", [yes, no, yes, yes, no, no, no]),
+        ("worker", [yes, yes, yes, yes, no, no, no]),
+        ("admin", [yes; 7]),
+        // The shared token is nobody in particular, and may do everything.
+        (TOKEN, [yes; 7]),
+    ] {
+        assert_eq!(try_everything(&server, token, stream, consumer).await, expected, "{token}");
+    }
 }
 
 /// The token must survive a reconnect. This is the failure mode that hides

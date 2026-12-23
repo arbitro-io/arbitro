@@ -22,14 +22,15 @@
 
 use arbitro_proto::error::ErrorCode;
 
-/// A permission grantable to an authenticated connection.
-///
-/// Scaffold: nothing enforces these yet. The place for it is the `match
-/// action` in `transport::dispatch`, which has the session and its identity.
+/// What a user may be allowed. `transport::dispatch` says which action needs
+/// which one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
+    /// Publish, at once or later.
     Publish,
+    /// Consumers, subscriptions, acks and crons.
     Consume,
+    /// Everything, streams included.
     Admin,
 }
 
@@ -67,12 +68,8 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// `Admin` implies every other permission.
-    ///
-    /// An identity with no permissions at all is the shared-token case:
-    /// authentication succeeded and no per-user policy exists, so nothing is
-    /// denied. Returning `false` there would lock out every shared-token
-    /// deployment the moment the first authorization check lands.
+    /// `Admin` implies every other permission. Without any at all it is the
+    /// shared token, which has no policy: nothing is denied.
     pub fn has_permission(&self, perm: Permission) -> bool {
         self.permissions.is_empty()
             || self.permissions.contains(&perm)
@@ -102,10 +99,8 @@ pub enum Authenticator {
 }
 
 impl Authenticator {
-    /// Build from the configured shared token plus `ARBITRO_AUTH_USERS`.
-    /// With neither set, authentication is off and behavior is unchanged.
-    pub fn from_config(shared: Option<String>) -> Self {
-        let users = parse_users_env();
+    /// With neither a shared token nor users, authentication is off.
+    pub fn new(shared: Option<String>, users: Vec<AuthUser>) -> Self {
         if shared.is_none() && users.is_empty() {
             return Self::Disabled;
         }
@@ -184,65 +179,36 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Parse `ARBITRO_AUTH_USERS`: `user1:token1:publish,consume;user2:token2:admin`.
 ///
-/// An entry without both colons is dropped. That silence is dangerous on a
-/// *security* setting — `ARBITRO_AUTH_USERS="alicetok"` (missing colons) would
-/// otherwise boot a broker with authentication quietly off — so a set-but-
-/// unusable value screams instead.
-fn parse_users_env() -> Vec<AuthUser> {
-    let raw = match std::env::var("ARBITRO_AUTH_USERS") {
-        Ok(v) if !v.is_empty() => v,
-        _ => return Vec::new(),
-    };
-    let users = parse_users(&raw);
-    if users.is_empty() {
-        tracing::error!(
-            "ARBITRO_AUTH_USERS is set but no entry parsed — expected \
-             `user:token:perms;...`. Authentication is NOT enabled by it."
-        );
-    }
-    users
+/// Nobody who is not understood is left out: a broker without its users asks
+/// nobody who they are. The error names no part of an entry, it may be a token.
+pub(crate) fn parse_users(value: &str) -> Result<Vec<AuthUser>, String> {
+    let entries = value.split(';').map(str::trim).filter(|entry| !entry.is_empty());
+    let users = entries.enumerate().map(|(i, entry)| {
+        parse_user(entry).ok_or_else(|| {
+            format!("entry {} is not user:token:permissions (publish, consume, admin)", i + 1)
+        })
+    });
+    users.collect()
 }
 
-fn parse_users(raw: &str) -> Vec<AuthUser> {
-    raw.split(';')
-        .filter_map(|entry| {
-            let entry = entry.trim();
-            if entry.is_empty() {
-                return None;
-            }
-            let mut parts = entry.splitn(3, ':');
-            let username = parts.next()?.to_string();
-            let token = parts.next()?.to_string();
-            // An empty token would match an Auth frame with an empty body.
-            if token.is_empty() {
-                tracing::error!(user = %username, "ARBITRO_AUTH_USERS: empty token, user ignored");
-                return None;
-            }
-            let permissions = parts
-                .next()
-                .unwrap_or("")
-                .split(',')
-                .filter_map(|p| match p.trim() {
-                    "publish" => Some(Permission::Publish),
-                    "consume" => Some(Permission::Consume),
-                    "admin" => Some(Permission::Admin),
-                    "" => None,
-                    other => {
-                        tracing::warn!(
-                            permission = other,
-                            "ARBITRO_AUTH_USERS: unknown permission, skipping"
-                        );
-                        None
-                    }
-                })
-                .collect();
-            Some(AuthUser {
-                username,
-                token,
-                permissions,
-            })
-        })
-        .collect()
+fn parse_user(entry: &str) -> Option<AuthUser> {
+    let mut parts = entry.splitn(3, ':');
+    let (username, token, permissions) = (parts.next()?, parts.next()?, parts.next()?);
+    // An empty token would match an Auth frame with an empty body.
+    if username.is_empty() || token.is_empty() {
+        return None;
+    }
+    let permissions = permissions.split(',').map(|permission| match permission.trim() {
+        "publish" => Some(Permission::Publish),
+        "consume" => Some(Permission::Consume),
+        "admin" => Some(Permission::Admin),
+        _ => None,
+    });
+    Some(AuthUser {
+        username: username.to_owned(),
+        token: token.to_owned(),
+        permissions: permissions.collect::<Option<_>>()?,
+    })
 }
 
 #[cfg(test)]
@@ -267,17 +233,14 @@ mod tests {
     /// AUDIT N-18. `root::admin` parsed as a user whose token is empty, and an
     /// Auth frame with an empty body then authenticated as that admin.
     #[test]
-    fn an_empty_user_token_never_authenticates() {
-        let users = parse_users("root::admin;alice:alice-tok:publish");
-        let a = Authenticator::Token { shared: None, users };
-        assert!(
-            matches!(a.authenticate(&Credentials { token: Some(b"") }), AuthOutcome::Deny(_)),
-            "an empty Auth body authenticated as the user with an empty token"
-        );
-        assert!(matches!(
-            a.authenticate(&Credentials { token: Some(b"alice-tok") }),
-            AuthOutcome::Allow(_)
-        ));
+    fn a_user_that_is_not_understood_is_an_error() {
+        let ok = parse_users("alice:alice-tok:publish, consume; root:root-tok:admin;").unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].permissions, [Permission::Publish, Permission::Consume]);
+        for wrong in ["root::admin", ":tok:admin", "tok", "a:tok", "a:tok:", "a:to:k:admin"] {
+            let error = parse_users(&format!("root:root-tok:admin;{wrong}")).unwrap_err();
+            assert!(error.contains("entry 2"), "{wrong}: {error}");
+        }
     }
 
     #[test]

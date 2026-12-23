@@ -38,6 +38,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use super::security::ClusterSecurityConfig;
+use crate::config::env::Env;
 
 /// D3 resource-exhaustion limits for the cluster transport's INBOUND side.
 ///
@@ -105,36 +106,15 @@ impl Default for ClusterTransportLimits {
 }
 
 impl ClusterTransportLimits {
-    /// Read the limits from the environment (defaults above when unset):
-    /// `ARBITRO_CLUSTER_MAX_FRAME_SIZE`, `ARBITRO_CLUSTER_MAX_INBOUND_CONNS`,
-    /// `ARBITRO_CLUSTER_MAX_FRAMES_PER_SEC`, `ARBITRO_CLUSTER_JAIL_COOLDOWN_MS`.
-    pub fn from_env() -> Self {
-        fn parse<T: std::str::FromStr>(key: &str, default: T) -> T {
-            match std::env::var(key) {
-                Ok(raw) => match raw.parse() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        tracing::warn!(var = key, value = %raw, "unparseable env var, using default");
-                        default
-                    }
-                },
-                Err(_) => default,
-            }
-        }
-        let d = Self::default();
-        Self {
-            max_frame_body_bytes: parse("ARBITRO_CLUSTER_MAX_FRAME_SIZE", d.max_frame_body_bytes),
-            max_inbound_connections: parse(
-                "ARBITRO_CLUSTER_MAX_INBOUND_CONNS",
-                d.max_inbound_connections,
-            ),
-            max_frames_per_conn_per_sec: parse(
-                "ARBITRO_CLUSTER_MAX_FRAMES_PER_SEC",
-                d.max_frames_per_conn_per_sec,
-            ),
-            jail_cooldown_ms: parse("ARBITRO_CLUSTER_JAIL_COOLDOWN_MS", d.jail_cooldown_ms),
-            idle_timeout_ms: parse("ARBITRO_CLUSTER_IDLE_TIMEOUT_MS", d.idle_timeout_ms),
-        }
+    /// The defaults above, but for what the environment sets.
+    pub fn from_env() -> Result<Self, String> {
+        let (mut limits, mut env) = (Self::default(), Env::of_process());
+        env.set("ARBITRO_CLUSTER_MAX_FRAME_SIZE", &mut limits.max_frame_body_bytes);
+        env.set("ARBITRO_CLUSTER_MAX_INBOUND_CONNS", &mut limits.max_inbound_connections);
+        env.set("ARBITRO_CLUSTER_MAX_FRAMES_PER_SEC", &mut limits.max_frames_per_conn_per_sec);
+        env.set("ARBITRO_CLUSTER_JAIL_COOLDOWN_MS", &mut limits.jail_cooldown_ms);
+        env.set("ARBITRO_CLUSTER_IDLE_TIMEOUT_MS", &mut limits.idle_timeout_ms);
+        env.finish().map(|()| limits)
     }
 }
 

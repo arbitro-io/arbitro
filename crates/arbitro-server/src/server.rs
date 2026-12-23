@@ -149,7 +149,9 @@ impl ArbitroServer {
 
     async fn start(&mut self, listener: TcpListener, opener: Opener) -> io::Result<Running> {
         let (stop, stopping) = watch::channel(false);
-        let authenticator = Arc::new(Authenticator::from_config(self.config.auth_token.clone()));
+        let Config { auth_token, auth_users, .. } = &self.config;
+        let authenticator = Authenticator::new(auth_token.clone(), auth_users.clone());
+        let authenticator = Arc::new(authenticator);
         if authenticator.requires_credentials() {
             tracing::info!(users = authenticator.user_count(), "authentication enabled");
         }

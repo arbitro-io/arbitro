@@ -14,6 +14,8 @@ pub enum ErrorCode {
     // 0x01xx — Auth
     AuthRequired = 0x0101,
     AuthFailed = 0x0102,
+    /// The user is known, but may not do this. The connection stays open.
+    PermissionDenied = 0x0103,
 
     // 0x02xx — Stream
     StreamNotFound = 0x0201,
@@ -78,6 +80,7 @@ impl ErrorCode {
 
             0x0101 => Some(Self::AuthRequired),
             0x0102 => Some(Self::AuthFailed),
+            0x0103 => Some(Self::PermissionDenied),
 
             0x0201 => Some(Self::StreamNotFound),
             0x0202 => Some(Self::StreamAlreadyExists),

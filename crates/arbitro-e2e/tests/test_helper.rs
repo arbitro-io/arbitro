@@ -1,4 +1,5 @@
 use arbitro_client_tokio::{Client, ClientConfig};
+use arbitro_server::auth::{AuthUser, Permission};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 use std::time::Duration;
@@ -18,6 +19,7 @@ pub struct TestServerBuilder {
     max_feed_per_cycle: Option<usize>,
     max_connections: Option<u32>,
     auth_token: Option<String>,
+    auth_users: Vec<AuthUser>,
     max_consumers_per_conn: Option<u32>,
     max_subscriptions_per_conn: Option<u32>,
     metrics_listen: Option<String>,
@@ -96,6 +98,7 @@ impl TestServerBuilder {
             max_feed_per_cycle: None,
             max_connections: None,
             auth_token: None,
+            auth_users: Vec::new(),
             max_consumers_per_conn: None,
             max_subscriptions_per_conn: None,
             metrics_listen: None,
@@ -127,6 +130,13 @@ impl TestServerBuilder {
     /// Require this shared bearer token from every connection.
     pub fn auth_token(mut self, token: &str) -> Self {
         self.auth_token = Some(token.to_string());
+        self
+    }
+
+    /// Let in who has this token, to do only what it `may`.
+    pub fn auth_user(mut self, token: &str, may: &[Permission]) -> Self {
+        let (username, token) = (format!("user-of-{token}"), token.to_string());
+        self.auth_users.push(AuthUser { username, token, permissions: may.to_vec() });
         self
     }
 
@@ -248,6 +258,7 @@ impl TestServerBuilder {
         if let Some(ref token) = self.auth_token {
             config.auth_token = Some(token.clone());
         }
+        config.auth_users = self.auth_users;
         config.metrics_listen = self.metrics_listen;
 
         let mut server = ArbitroServer::new(config);

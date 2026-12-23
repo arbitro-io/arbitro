@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::auth::Identity;
+use crate::auth::{Identity, Permission};
 
 /// SEC-6: what a connection may create only so many of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +26,8 @@ pub struct Session {
     pub id: u64,
     queue: mpsc::Sender<Bytes>,
     closed: CancellationToken,
-    /// Who the peer proved to be, for a check per action in `dispatch`.
-    /// Set once, by the handshake: another identity is another connection.
+    /// Who the peer proved to be. Set once, by the handshake: another identity
+    /// is another connection.
     identity: OnceLock<Identity>,
     /// By `QuotaKind`.
     created: [AtomicU32; 3],
@@ -91,8 +91,12 @@ impl Session {
         let _already = self.identity.set(identity);
     }
 
-    pub fn identity(&self) -> Option<&Identity> {
-        self.identity.get()
+    /// Nobody was asked who they are: everybody may do everything.
+    pub(crate) fn may(&self, needed: Option<Permission>) -> bool {
+        match (self.identity.get(), needed) {
+            (Some(identity), Some(needed)) => identity.has_permission(needed),
+            _ => true,
+        }
     }
 
     /// `false`: it has `limit` of them already (0 = no limit).

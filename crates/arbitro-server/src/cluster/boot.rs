@@ -75,7 +75,8 @@ pub(crate) async fn start(
         parse_address("ARBITRO_CLUSTER_LISTEN", &config.cluster_listen)?,
         peers.clone(),
         security,
-        ClusterTransportLimits::from_env(),
+        ClusterTransportLimits::from_env()
+            .map_err(|e| failed("invalid cluster transport limits", e))?,
     )
     .await
     .map_err(|e| failed("cannot create the raft transport", e))?;

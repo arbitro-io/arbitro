@@ -22,6 +22,26 @@ oldest messages. Check the limits of your streams before you upgrade.
 - A publish with a reply address obeys the quota and the idempotency window
   like any other.
 
+### Behaviour change — settings and permissions count
+
+- **A setting that cannot be understood stops the start.** A typo in
+  `ARBITRO_FSYNC_POLICY` ran without fsync, one in a number used the default,
+  and TLS or cluster settings were ignored by a build without the feature. The
+  broker now names every wrong variable and exits with an error. An empty
+  variable is not set.
+- **`ARBITRO_AUTH_USERS` is enforced.** Its permissions were read and never
+  looked at: a user with `consume` could delete every stream. What a user may
+  not do is now refused with the new code `PermissionDenied` (`0x0103`), and the
+  connection stays open. Give `admin` to the users that create streams. The
+  shared `ARBITRO_AUTH_TOKEN` still allows everything.
+- `ARBITRO_SHARDS` is taken from the data when it is not set. A data directory
+  could not be moved to a machine with another number of CPUs.
+- `ARBITRO_LOG` counts from the start, not only after a `SIGHUP`, and the
+  default is `info` for all parts: a damaged segment was not logged.
+  `SIGHUP` turns the details on, and off again.
+- API: `Config::from_env` and `Config::validate` return a `Result`, `Config` has
+  `auth_users`, and `Authenticator::new` replaces `from_config`.
+
 ### Fixed — broker
 
 - A refused publish used up its `msg_id`, so the retry was answered

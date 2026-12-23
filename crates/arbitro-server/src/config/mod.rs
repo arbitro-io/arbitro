@@ -1,12 +1,23 @@
 //! Server configuration — from environment variables.
 
+pub(crate) mod env;
+
+use std::path::Path;
+use std::str::FromStr;
 use std::time::Duration;
+
+use arbitro_proto::v2::header::MAX_FRAME_BODY_BYTES;
+
+use crate::auth::{parse_users, AuthUser};
+use crate::persistence::shard_marker;
+use env::Env;
 
 /// Server configuration.
 pub struct Config {
     /// TCP listen address (default: "0.0.0.0:9898").
     pub listen_addr: String,
-    /// Number of engine shards (default: CPU count).
+    /// Number of engine shards (default: CPU count). From the environment: if
+    /// it is not set, as many as the data was written with.
     pub shard_count: usize,
     /// mpsc channel capacity per shard (default: 4096).
     pub channel_capacity: usize,
@@ -50,6 +61,8 @@ pub struct Config {
     pub tls_key: Option<String>,
     /// Auth token — if set, clients must send this in Hello frame (None = no auth).
     pub auth_token: Option<String>,
+    /// Users with a token each (`ARBITRO_AUTH_USERS`; none = no such users).
+    pub auth_users: Vec<AuthUser>,
     /// HTTP `/health` + `/ready` listen address (`ARBITRO_HEALTH_LISTEN`; None = off).
     pub health_listen: Option<String>,
     /// HTTP `/metrics` listen address (`ARBITRO_METRICS_LISTEN`; None = off).
@@ -102,87 +115,93 @@ pub enum FsyncPolicy {
     None,
 }
 
-impl Config {
-    pub fn from_env() -> Self {
-        Self {
-            listen_addr: env_or("ARBITRO_LISTEN", "0.0.0.0:9898"),
-            shard_count: env_parse(
-                "ARBITRO_SHARDS",
-                std::thread::available_parallelism()
-                    .map(|p| p.get())
-                    .unwrap_or(4),
-            ),
-            channel_capacity: env_parse("ARBITRO_CHANNEL_CAPACITY", 4096),
-            max_feed_per_cycle: env_parse("ARBITRO_MAX_FEED_PER_CYCLE", 256),
-            drain_stall_evict_ms: env_parse("ARBITRO_DRAIN_STALL_EVICT_MS", 5000),
-            max_connections: env_parse("ARBITRO_MAX_CONNECTIONS", 10_000),
-            write_buffer_cap: env_parse("ARBITRO_WRITE_BUFFER_CAP", 8192),
-            idle_timeout: Duration::from_secs(env_parse("ARBITRO_IDLE_TIMEOUT", 300)),
-            keepalive_interval: Duration::from_secs(env_parse("ARBITRO_KEEPALIVE_INTERVAL", 30)),
-            shutdown_timeout: Duration::from_secs(env_parse("ARBITRO_SHUTDOWN_TIMEOUT", 10)),
-            metrics_interval: Duration::from_secs(env_parse("ARBITRO_METRICS_INTERVAL", 5)),
-            data_dir: Some(std::env::var("ARBITRO_DATA_DIR").unwrap_or_else(|_| "./data".into())),
-            tls_cert: std::env::var("ARBITRO_TLS_CERT").ok(),
-            tls_key: std::env::var("ARBITRO_TLS_KEY").ok(),
-            health_listen: std::env::var("ARBITRO_HEALTH_LISTEN").ok().filter(|a| !a.is_empty()),
-            metrics_listen: std::env::var("ARBITRO_METRICS_LISTEN").ok().filter(|a| !a.is_empty()),
-            // Empty means "unset", not "auth with an empty token". `FOO=` is a
-            // routine compose idiom; treating it as configured would demand an
-            // Auth frame no client ever sends, locking everyone out.
-            auth_token: std::env::var("ARBITRO_AUTH_TOKEN")
-                .ok()
-                .filter(|t| !t.is_empty()),
-            max_frame_size: env_parse("ARBITRO_MAX_FRAME_SIZE", 64 * 1024 * 1024),
-            max_ops_per_sec: env_parse("ARBITRO_MAX_OPS_PER_SEC", 0),
-            // Durability is opt-IN, not opt-out: the default is no per-write
-            // fsync (Tolerant = "tolerant of loss"). Set ARBITRO_FSYNC_POLICY=
-            // every for strict per-write durability.
-            fsync_policy: match std::env::var("ARBITRO_FSYNC_POLICY").as_deref() {
-                Ok("every") => FsyncPolicy::Every,
-                _ => FsyncPolicy::None,
-            },
-            cluster_peers: parse_cluster_peers(),
-            cluster_node_id: env_parse("ARBITRO_CLUSTER_NODE_ID", 1),
-            cluster_listen: env_or("ARBITRO_CLUSTER_LISTEN", "0.0.0.0:9900"),
-            max_streams_per_conn: env_parse("ARBITRO_MAX_STREAMS_PER_CONN", 1000),
-            max_consumers_per_conn: env_parse("ARBITRO_MAX_CONSUMERS_PER_CONN", 1000),
-            max_crons_per_conn: env_parse("ARBITRO_MAX_CRONS_PER_CONN", 1000),
-            max_subscriptions_per_conn: env_parse("ARBITRO_MAX_SUBSCRIPTIONS_PER_CONN", 10_000),
+impl FromStr for FsyncPolicy {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "every" => Ok(Self::Every),
+            "none" => Ok(Self::None),
+            _ => Err("it is 'none' or 'every'"),
         }
     }
+}
 
-    /// Validate configuration invariants. Panics on invalid combinations
-    /// so the server fails loudly at startup rather than misbehaving at
-    /// runtime.
-    pub fn validate(&self) {
-        assert!(self.shard_count > 0, "ARBITRO_SHARDS must be > 0");
-        assert!(
-            self.channel_capacity > 0,
-            "ARBITRO_CHANNEL_CAPACITY must be > 0"
-        );
-        assert!(
-            self.max_connections > 0,
-            "ARBITRO_MAX_CONNECTIONS must be > 0"
-        );
-        assert!(
-            self.write_buffer_cap > 0,
-            "ARBITRO_WRITE_BUFFER_CAP must be > 0"
-        );
-        assert!(
-            self.max_frame_size > 0,
-            "ARBITRO_MAX_FRAME_SIZE must be > 0"
-        );
-        assert!(
-            self.max_frame_size <= arbitro_proto::v2::header::MAX_FRAME_BODY_BYTES,
-            "ARBITRO_MAX_FRAME_SIZE must be <= 256 MiB"
-        );
-        assert!(
-            self.max_feed_per_cycle > 0,
-            "ARBITRO_MAX_FEED_PER_CYCLE must be > 0"
-        );
-        if self.tls_cert.is_some() != self.tls_key.is_some() {
-            panic!("ARBITRO_TLS_CERT and ARBITRO_TLS_KEY must both be set or both unset");
+impl Config {
+    /// What the `ARBITRO_*` variables say, and the defaults for the rest. The
+    /// error names every variable that is wrong.
+    pub fn from_env() -> Result<Self, String> {
+        let mut env = Env::of_process();
+        let mut config = Self::default().data_dir("./data");
+        config.read(&mut env);
+        env.finish()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn read(&mut self, env: &mut Env) {
+        env.set("ARBITRO_LISTEN", &mut self.listen_addr);
+        self.data_dir = env.text("ARBITRO_DATA_DIR").or(self.data_dir.take());
+        // The data may come from a machine with other CPUs. What cannot be
+        // read now stops the start later.
+        let dir = self.data_dir.as_deref().map(Path::new);
+        if let Some(Ok(Some(written))) = dir.map(shard_marker::stored) {
+            self.shard_count = written;
         }
+        env.set("ARBITRO_SHARDS", &mut self.shard_count);
+        env.set("ARBITRO_CHANNEL_CAPACITY", &mut self.channel_capacity);
+        env.set("ARBITRO_MAX_FEED_PER_CYCLE", &mut self.max_feed_per_cycle);
+        env.set("ARBITRO_DRAIN_STALL_EVICT_MS", &mut self.drain_stall_evict_ms);
+        env.set("ARBITRO_MAX_CONNECTIONS", &mut self.max_connections);
+        env.set("ARBITRO_WRITE_BUFFER_CAP", &mut self.write_buffer_cap);
+        env.set_seconds("ARBITRO_IDLE_TIMEOUT", &mut self.idle_timeout);
+        env.set_seconds("ARBITRO_KEEPALIVE_INTERVAL", &mut self.keepalive_interval);
+        env.set_seconds("ARBITRO_SHUTDOWN_TIMEOUT", &mut self.shutdown_timeout);
+        env.set_seconds("ARBITRO_METRICS_INTERVAL", &mut self.metrics_interval);
+        env.set("ARBITRO_MAX_FRAME_SIZE", &mut self.max_frame_size);
+        env.set("ARBITRO_MAX_OPS_PER_SEC", &mut self.max_ops_per_sec);
+        env.set("ARBITRO_FSYNC_POLICY", &mut self.fsync_policy);
+        env.set("ARBITRO_MAX_STREAMS_PER_CONN", &mut self.max_streams_per_conn);
+        env.set("ARBITRO_MAX_CONSUMERS_PER_CONN", &mut self.max_consumers_per_conn);
+        env.set("ARBITRO_MAX_CRONS_PER_CONN", &mut self.max_crons_per_conn);
+        env.set("ARBITRO_MAX_SUBSCRIPTIONS_PER_CONN", &mut self.max_subscriptions_per_conn);
+        self.health_listen = env.text("ARBITRO_HEALTH_LISTEN");
+        self.metrics_listen = env.text("ARBITRO_METRICS_LISTEN");
+        self.tls_cert = env.text("ARBITRO_TLS_CERT");
+        self.tls_key = env.text("ARBITRO_TLS_KEY");
+        self.auth_token = env.text("ARBITRO_AUTH_TOKEN");
+        self.auth_users = env.read("ARBITRO_AUTH_USERS", parse_users).unwrap_or_default();
+        self.cluster_peers = env.read("ARBITRO_CLUSTER_PEERS", parse_peers).unwrap_or_default();
+        env.set("ARBITRO_CLUSTER_NODE_ID", &mut self.cluster_node_id);
+        env.set("ARBITRO_CLUSTER_LISTEN", &mut self.cluster_listen);
+    }
+
+    /// What no broker can run with. `from_env` checks it already.
+    pub fn validate(&self) -> Result<(), String> {
+        let positive = [
+            ("ARBITRO_SHARDS", self.shard_count),
+            ("ARBITRO_CHANNEL_CAPACITY", self.channel_capacity),
+            ("ARBITRO_MAX_CONNECTIONS", self.max_connections as usize),
+            ("ARBITRO_WRITE_BUFFER_CAP", self.write_buffer_cap),
+            ("ARBITRO_MAX_FRAME_SIZE", self.max_frame_size),
+            ("ARBITRO_MAX_FEED_PER_CYCLE", self.max_feed_per_cycle),
+        ];
+        if let Some((name, _)) = positive.iter().find(|(_, value)| *value == 0) {
+            return Err(format!("{name} must be more than 0"));
+        }
+        if self.max_frame_size > MAX_FRAME_BODY_BYTES {
+            return Err("ARBITRO_MAX_FRAME_SIZE must be at most 256 MiB".into());
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err("ARBITRO_TLS_CERT and ARBITRO_TLS_KEY go together".into());
+        }
+        if !cfg!(feature = "tls") && self.tls_cert.is_some() {
+            return Err("ARBITRO_TLS_CERT: this build has no 'tls' feature".into());
+        }
+        if !cfg!(feature = "cluster") && !self.cluster_peers.is_empty() {
+            return Err("ARBITRO_CLUSTER_PEERS: this build has no 'cluster' feature".into());
+        }
+        Ok(())
     }
 
     pub fn shard_count(mut self, count: usize) -> Self {
@@ -301,6 +320,7 @@ impl Default for Config {
             tls_cert: None,
             tls_key: None,
             auth_token: None,
+            auth_users: Vec::new(),
             health_listen: None,
             metrics_listen: None,
             max_frame_size: 64 * 1024 * 1024,
@@ -317,35 +337,37 @@ impl Default for Config {
     }
 }
 
-fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| default.to_string())
+/// `1@127.0.0.1:9900,2@127.0.0.1:9901`
+fn parse_peers(value: &str) -> Result<Vec<(u64, String)>, String> {
+    let peers = value.split(',').map(str::trim).filter(|peer| !peer.is_empty());
+    let parsed = peers.map(|peer| {
+        let (id, addr) = peer.split_once('@')?;
+        Some((id.parse().ok()?, addr.to_owned()))
+    });
+    let parsed: Option<_> = parsed.collect();
+    parsed.ok_or_else(|| format!("{value:?} is not id@ip:port,id@ip:port"))
 }
 
-fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
-    match std::env::var(key) {
-        Ok(raw) => match raw.parse() {
-            Ok(v) => v,
-            Err(_) => {
-                tracing::warn!(var = key, value = %raw, "unparseable env var, using default");
-                default
-            }
-        },
-        Err(_) => default,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Nothing else tells an operator that a variable exists.
+    #[test]
+    fn every_variable_is_in_the_help_and_in_the_readme() {
+        thread_local!(static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+        let mut env = Env::of(|name| {
+            ASKED.with_borrow_mut(|asked| asked.push(name.to_owned()));
+            Err(std::env::VarError::NotPresent)
+        });
+        Config::default().read(&mut env);
+        let asked = ASKED.take();
+        assert!(asked.len() > 20, "{asked:?}");
+        let (help, readme) = (include_str!("../help.txt"), include_str!("../../../../README.md"));
+        for name in asked {
+            assert!(help.contains(&name), "{name} is not in help.txt");
+            assert!(readme.contains(&format!("`{name}`")), "{name} is not in README.md");
+        }
     }
-}
-
-/// Parse `ARBITRO_CLUSTER_PEERS` env var.
-/// Format: `"1@127.0.0.1:9900,2@127.0.0.1:9901,3@127.0.0.1:9902"`
-fn parse_cluster_peers() -> Vec<(u64, String)> {
-    let Ok(raw) = std::env::var("ARBITRO_CLUSTER_PEERS") else {
-        return Vec::new();
-    };
-    raw.split(',')
-        .filter_map(|entry| {
-            let entry = entry.trim();
-            let (id_str, addr) = entry.split_once('@')?;
-            let id: u64 = id_str.parse().ok()?;
-            Some((id, addr.to_string()))
-        })
-        .collect()
 }

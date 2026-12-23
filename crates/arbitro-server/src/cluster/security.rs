@@ -43,6 +43,8 @@
 #[cfg(feature = "cluster-tls")]
 use std::collections::HashMap;
 
+use crate::config::env::Env;
+
 /// Security configuration for the cluster (Raft) transport.
 ///
 /// Built from environment variables via [`ClusterSecurityConfig::from_env`].
@@ -99,10 +101,14 @@ impl ClusterSecurityConfig {
     /// * `ARBITRO_CLUSTER_STRICT_FROM=1` — plaintext address-based `from`
     ///   enforcement.
     pub fn from_env() -> Result<Self, String> {
-        let cert = std::env::var("ARBITRO_CLUSTER_TLS_CERT").ok();
-        let key = std::env::var("ARBITRO_CLUSTER_TLS_KEY").ok();
-        let ca = std::env::var("ARBITRO_CLUSTER_TLS_CA").ok();
-        let strict_from = strict_from_setting(std::env::var("ARBITRO_CLUSTER_STRICT_FROM").ok().as_deref());
+        let mut env = Env::of_process();
+        let cert = env.text("ARBITRO_CLUSTER_TLS_CERT");
+        let key = env.text("ARBITRO_CLUSTER_TLS_KEY");
+        let ca = env.text("ARBITRO_CLUSTER_TLS_CA");
+        let strict_from = strict_from_setting(env.text("ARBITRO_CLUSTER_STRICT_FROM").as_deref());
+        #[cfg(feature = "cluster-tls")]
+        let peer_map = env.read("ARBITRO_CLUSTER_TLS_PEER_MAP", parse_peer_map).unwrap_or_default();
+        env.finish()?;
 
         match (cert, key, ca) {
             (None, None, None) => Ok(Self {
@@ -118,9 +124,7 @@ impl ClusterSecurityConfig {
                             cert_path: _cert,
                             key_path: _key,
                             ca_path: _ca,
-                            peer_map: parse_peer_map(
-                                &std::env::var("ARBITRO_CLUSTER_TLS_PEER_MAP").unwrap_or_default(),
-                            )?,
+                            peer_map,
                         }),
                         strict_from,
                     })
@@ -148,13 +152,8 @@ impl ClusterSecurityConfig {
 fn parse_peer_map(raw: &str) -> Result<HashMap<String, u64>, String> {
     let mut map = HashMap::new();
     for pair in raw.split(',').filter(|p| !p.trim().is_empty()) {
-        let (ident, id) = pair
-            .split_once('=')
-            .ok_or_else(|| format!("ARBITRO_CLUSTER_TLS_PEER_MAP: bad entry {pair:?}"))?;
-        let id: u64 = id
-            .trim()
-            .parse()
-            .map_err(|e| format!("ARBITRO_CLUSTER_TLS_PEER_MAP: bad id in {pair:?}: {e}"))?;
+        let (ident, id) = pair.split_once('=').ok_or_else(|| format!("bad entry {pair:?}"))?;
+        let id: u64 = id.trim().parse().map_err(|e| format!("bad id in {pair:?}: {e}"))?;
         map.insert(ident.trim().to_string(), id);
     }
     Ok(map)
