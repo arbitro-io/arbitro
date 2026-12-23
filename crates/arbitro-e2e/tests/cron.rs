@@ -1,7 +1,7 @@
 //! Crons against a live broker: who gets a fire, when, and until when.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{free_addr, TestServer, TestServerBuilder};
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -67,8 +67,8 @@ async fn each_fire_goes_to_one_of_the_workers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cron_goes_on_after_the_broker_restarts() {
-    let mut server = TestServerBuilder::new().spawn().await;
-    let addr = server.addr.clone();
+    let addr = free_addr();
+    let mut server = TestServerBuilder::new().spawn_on(&addr).await;
     let reconnect = ReconnectPolicy {
         base: Duration::from_millis(100),
         cap: Duration::from_millis(500),

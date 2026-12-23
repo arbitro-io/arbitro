@@ -3,6 +3,7 @@ use arbitro_server::auth::{AuthUser, Permission};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 use futures::future::select_all;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -28,11 +29,18 @@ pub struct TestServerBuilder {
     max_ops_per_sec: u32,
 }
 
-/// An address nobody listens on, for what the server opens itself.
+/// An address nobody listens on, that can be taken again after a stop: below
+/// the range the system gives to everybody else.
 #[allow(dead_code)]
 pub fn free_addr() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 10_000 + (std::process::id() % 1_250) as u16 * 16;
+    loop {
+        let addr = format!("127.0.0.1:{}", base + NEXT.fetch_add(1, Ordering::Relaxed));
+        if std::net::TcpListener::bind(&addr).is_ok() {
+            return addr;
+        }
+    }
 }
 
 /// Waits until `holds`, and no longer than it takes.
@@ -257,29 +265,18 @@ impl TestServerBuilder {
     }
 
     pub async fn spawn(self) -> TestServer {
-        // Bind `:0` and hand the LIVE listener to the server. Dropping the
-        // listener and letting the server re-bind the port opened a TOCTOU
-        // window where a parallel test could grab the port in the gap
-        // (intermittent "Failed to connect" / cross-server flakes under
-        // full-suite parallel load).
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        self.spawn_inner(&addr, Some(listener)).await
+        self.spawn_on("127.0.0.1:0").await
     }
 
-    /// Spawn a server on a specific address (for reconnect tests).
+    /// Spawn a server on an address of [`free_addr`], to start another one there
+    /// later. The server gets the open listener: a port that is let go and
+    /// bound again can belong to another test by then.
     pub async fn spawn_on(self, addr: &str) -> TestServer {
-        self.spawn_inner(addr, None).await
-    }
-
-    async fn spawn_inner(
-        self,
-        addr: &str,
-        listener: Option<tokio::net::TcpListener>,
-    ) -> TestServer {
+        let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
+        let addr = listener.local_addr().unwrap().to_string();
         let (tx, rx) = watch::channel(false);
         let mut config = Config::default()
-            .listen_addr(addr)
+            .listen_addr(&addr)
             .shard_count(self.shard_count)
             .max_ops_per_sec(self.max_ops_per_sec)
             .shutdown_timeout(self.shutdown_timeout);
@@ -323,18 +320,14 @@ impl TestServerBuilder {
         config.metrics_listen = self.metrics_listen;
 
         let mut server = ArbitroServer::new(config);
-
-        // Hand over the pre-bound accept socket (no drop-and-rebind gap).
-        if let Some(listener) = listener {
-            server.set_listener(listener);
-        }
+        server.set_listener(listener);
 
         let handle = tokio::spawn(async move {
             let _ = server.run_with_shutdown(rx).await;
         });
 
         TestServer {
-            addr: addr.to_string(),
+            addr,
             shutdown_tx: tx,
             handle: Some(handle),
         }

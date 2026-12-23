@@ -1,5 +1,5 @@
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{free_addr, TestServer, TestServerBuilder};
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -461,12 +461,9 @@ async fn workflow_survives_broker_restart() {
     let step1_completed = Arc::new(AtomicBool::new(false));
 
     // ── First boot ───────────────────────────────────────────────────────
-    // `spawn()` binds `:0` and hands the live listener to the server (no
-    // drop-and-rebind TOCTOU); the second boot reuses the reported address.
-    let addr;
+    let addr = free_addr();
     {
-        let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
-        addr = server.addr.clone();
+        let mut server = TestServerBuilder::new().data_dir(dir_str).spawn_on(&addr).await;
         let client = server.connect().await;
 
         // Create a user-facing stream (to prove metadata survives).

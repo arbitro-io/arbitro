@@ -138,7 +138,8 @@ fn the_shards_of_the_data_are_the_ones_it_was_written_with() {
 /// The image holds the broker and nothing else: no shell, no curl.
 #[test]
 fn the_binary_can_ask_a_broker_whether_it_is_alive() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // Below the range the system gives to everybody else.
+    let port = 30_000 + std::process::id() % 2_000;
     let settings = [("ARBITRO_HEALTH_LISTEN", &*format!("127.0.0.1:{port}"))];
     let alive = || {
         let mut check = Command::new(env!("CARGO_BIN_EXE_arbitro-server"));

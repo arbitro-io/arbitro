@@ -6,31 +6,17 @@
 #![cfg(feature = "cluster")]
 
 mod test_helper;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use arbitro_client_tokio::Client;
 use arbitro_server::{ArbitroServer, Config};
 use tempfile::TempDir;
-use test_helper::TestServer;
+use test_helper::{free_addr, TestServer};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// Far more than an election and a commit take.
 const PATIENCE: Duration = Duration::from_secs(15);
-
-/// An address for raft that its node can take again after a stop: below the
-/// range the system gives to everybody else.
-fn raft_addr() -> String {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = 10_000 + (std::process::id() % 1_250) as u16 * 16;
-    loop {
-        let addr = format!("127.0.0.1:{}", base + NEXT.fetch_add(1, Ordering::Relaxed));
-        if std::net::TcpListener::bind(&addr).is_ok() {
-            return addr;
-        }
-    }
-}
 
 struct Node {
     addr: String,
@@ -45,7 +31,7 @@ struct Cluster {
 
 impl Cluster {
     async fn start(size: u64) -> Self {
-        let peers: Vec<_> = (1..=size).map(|id| (id, raft_addr())).collect();
+        let peers: Vec<_> = (1..=size).map(|id| (id, free_addr())).collect();
         let mut cluster = Cluster { peers, nodes: Vec::new() };
         for i in 0..size as usize {
             let dir = tempfile::tempdir().unwrap();

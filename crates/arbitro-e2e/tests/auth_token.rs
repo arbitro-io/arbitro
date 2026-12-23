@@ -7,7 +7,7 @@
 //! that can actually break it — the first connect and a reconnect.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{free_addr, TestServer, TestServerBuilder};
 
 use arbitro_client_tokio::{Client, ClientConfig, ClientError, ReconnectPolicy};
 use arbitro_server::auth::Permission;
@@ -220,17 +220,12 @@ async fn a_user_does_only_what_it_may() {
 #[tokio::test]
 async fn token_is_resent_after_reconnect() {
     // A fixed address so the restarted broker is reachable at the same place.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    drop(listener);
-
+    let addr = free_addr();
     let mut server = TestServerBuilder::new()
         .auth_token(TOKEN)
         .spawn_on(&addr)
         .await;
 
-    // `spawn_on` binds asynchronously, so the first dial races the listener.
-    // The helper retries; a plain `connect` would fail on refused, not on auth.
     let client = server
         .connect_with_config(ClientConfig {
             auth_token: Some(TOKEN.to_string()),

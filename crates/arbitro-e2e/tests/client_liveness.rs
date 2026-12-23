@@ -2,7 +2,7 @@
 //! what must survive a cut connection.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{free_addr, TestServer, TestServerBuilder};
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -285,8 +285,8 @@ async fn a_dropped_batch_sibling_stays_dropped_after_a_reconnect() {
 /// its reader has to learn that instead of waiting forever.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subscription_the_broker_forgot_ends() {
-    let mut first = TestServerBuilder::new().spawn().await;
-    let addr = first.addr.clone();
+    let addr = free_addr();
+    let mut first = TestServerBuilder::new().spawn_on(&addr).await;
     let c = Client::connect(fast_reconnect(&addr)).await.expect("connect");
     let stream = create_stream(&c, b"forgot", b"forgot.>").await;
     let consumer = create_consumer(&c, stream, b"forgot_c", AckPolicy::Explicit).await;
