@@ -1,67 +1,62 @@
 # Durability Guarantees
 
-## Overview
+What survives depends on two settings: `ARBITRO_DATA_DIR` and
+`ARBITRO_FSYNC_POLICY`.
 
-Arbitro provides two persistence tiers. The guarantees differ between
-**metadata** (stream/consumer definitions) and **message payloads**.
+| `ARBITRO_DATA_DIR` | `ARBITRO_FSYNC_POLICY` | Broker restart or crash | Power loss or kernel crash |
+|---|---|---|---|
+| unset | — | everything is lost | everything is lost |
+| set | `none` (default) | everything the broker confirmed is kept | the last writes may be lost |
+| set | `every` | everything the broker confirmed is kept | everything the broker confirmed is kept |
 
-## Metadata durability
+With `none` the broker answers once the write reached the operating system;
+with `every`, once it reached the disk. `every` costs one disk sync per
+publish frame, so publish in batches when you use it.
 
-When `ARBITRO_DATA_DIR` is set:
+## What is written
 
-| Operation | Guarantee |
-|-----------|-----------|
-| CreateStream | `fdatasync` before RepOk is sent |
-| DeleteStream | `fdatasync` before RepOk is sent |
-| CreateConsumer | `fdatasync` before RepOk is sent |
-| DeleteConsumer | `fdatasync` before RepOk is sent |
+- **Metadata**: streams, consumers and consumer positions, in the command log.
+  One CRC32 per record.
+- **Messages**: one journal per shard, in 64 MB segments. One CRC32 per record.
+- **Delayed messages**: their own journal, until they mature.
 
-The command log uses CRC32 per record and tolerates trailing truncation
-on crash recovery (incomplete final write is skipped).
+A record cut in half by a crash is dropped when the broker starts; the ones
+before it are kept. If the metadata log or a journal cannot be read at all, the
+broker refuses to start: it does not come up empty and accept publishes.
 
-**Without `ARBITRO_DATA_DIR`**: all state is in-memory. A restart loses
-everything — streams, consumers, and messages.
+## What the broker deletes
 
-## Message durability
+| Stream setting | Effect |
+|---|---|
+| `max_msgs`, `max_bytes` with discard `old` (default) | a publish drops the oldest messages of that stream until it fits |
+| `max_msgs`, `max_bytes` with discard `new` | a publish that does not fit is refused with `StreamFull` |
+| `max_age_secs` | an expired message is not delivered, and is dropped within seconds |
+| retention `work_queue` | an acked message is deleted |
 
-Messages are stored in an in-memory ring (`MemoryStore`) per stream.
-**There is no message-level disk persistence.** A server restart or OOM
-kill loses all buffered messages.
+`max_bytes` counts subject and payload. A message larger than `max_bytes` is
+refused. Purging or deleting a stream takes effect at once and survives a
+restart; the disk space comes back when the whole segment is dead.
 
-Implications:
-- Publish acknowledgment (`RepOk`) means "engine accepted the message
-  into the memory store" — NOT "message is durable on disk."
-- Consumers that disconnect and reconnect within the server's lifetime
-  can resume from their last ack position (the ring retains messages
-  until eviction).
-- After a server restart, message history is empty regardless of
-  `ARBITRO_DATA_DIR`.
+A consumer position is saved every 500 ms and on a clean shutdown. After a
+crash, a message acked in the last half second can be delivered again.
 
-## Consumer delivery semantics
+## Delivery
 
-| Mode | Guarantee |
-|------|-----------|
-| At-most-once | Message delivered once; no redelivery on ack timeout |
-| At-least-once | Message redelivered after ack timeout until acked or max retries |
+| Ack policy | Guarantee |
+|---|---|
+| `none` | at most once |
+| `explicit` | at least once: delivered again after `ack_wait` until it is acked |
 
-The ack timeout and max retries are per-consumer configuration set at
-creation time.
+A handler must tolerate seeing a message twice. To make a *publish* safe to
+retry, give the stream an idempotency window and send a `msg_id`: a duplicate
+within the window is refused with `IdempotencyDuplicate`, also after a restart.
+A refused publish does not use up its id.
 
-## Planned improvements
+## Production
 
-- **Configurable fsync policy** (`ARBITRO_FSYNC_POLICY`): batch
-  metadata writes for higher throughput at the cost of a small
-  durability window.
-- **Message persistence** (segment-based append log): durable message
-  storage with configurable retention.
+1. Set `ARBITRO_DATA_DIR`, on a disk that outlives the container.
+2. Choose `ARBITRO_FSYNC_POLICY=every` if a power loss may not cost messages.
+3. Give every stream a limit. Without one it grows until memory or disk is full.
+4. Run it under a supervisor (systemd, Kubernetes) that restarts it.
 
-## Recommendations for production
-
-1. Always set `ARBITRO_DATA_DIR` — metadata survives restarts.
-2. Deploy with a process supervisor (systemd, K8s) that restarts the
-   server quickly after crashes.
-3. Treat arbitro as a **hot-path transport layer**, not a durable queue.
-   If you need cross-restart message durability, persist at the
-   publisher or use an external durable store as a fallback.
-4. Monitor the metrics log (`ARBITRO_METRICS_INTERVAL`) for memory
-   pressure — evicted messages are gone.
+Backups are described in [BACKUP.md](BACKUP.md).

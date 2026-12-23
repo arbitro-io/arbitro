@@ -267,9 +267,12 @@ src/
 
 ```
 src/
-├── store.rs          # Store trait: append, for_each, mark_tombstone, purge, info
-├── memory.rs         # in-memory arena
-├── tolerant.rs       # mmap-backed segments with 0xAF magic byte + CRC
+├── store.rs          # Store trait: append, for_each, tombstone, trim_stream, reclaim
+├── index.rs          # where each record lives and which are live, for both stores
+├── stream_usage.rs   # what each stream holds
+├── memory.rs         # segments in anonymous memory
+├── tolerant.rs       # segments in mapped files, 0xAF magic byte + CRC
+├── tolerant/         # recovery and on-disk tombstones
 ```
 
 `Entry<'a>` carries its own `stream_id` — the store is stream-agnostic.
@@ -855,21 +858,24 @@ All wire views (`PublishView`, `RepBatchView`, `BatchAckView`, etc.) are thin wr
 
 ### `MemoryStore`
 
-- `Vec<StoredEntry>` behind a `Mutex` (drain takes `&*store_guard` for iteration).
-- `append(entry_ref, timestamp)` pushes.
-- `for_each(start, end, callback)` walks the slice, handing each callback a `&Entry<'_>` that borrows subject / payload directly from the store arena. Zero copy.
-- `mark_tombstone(seq)` sets the flag bit on the entry.
-- `info()` returns `StoreInfo { messages, bytes, first_seq, last_seq }`.
+- 16 MB segments of anonymous memory plus an index of records, behind a `Mutex`.
+- `append` copies subject and payload into the active segment.
+- `for_each(start, end, callback)` hands each callback an `&Entry<'_>` that borrows subject and payload from the segment. Zero copy.
+- `tombstone(seqs)` marks messages dead. They stay readable, with the `TOMBSTONE` flag, until `reclaim` frees their segment.
+- `trim_stream(stream, keep, budget)` marks a stream's oldest messages dead until the rest fits.
+- `reclaim()` frees the segments with nothing live in them and rewrites one that is mostly dead. From then on seqs may have gaps: `seek(seq)` gives the next one stored.
+- `info()` returns `StoreInfo { messages, bytes, first_seq, last_seq }`, live messages only.
 
-Threading: the drain holds `mu.lock()` for the duration of `for_each`. This is fine because the drain thread is the only reader that needs high throughput, and the command thread's appends are batched + short.
+The drain holds the lock for the walk of one chunk, not while it delivers. Publishers and the retention sweep take the same lock for one bounded step at a time.
 
 ### `TolerantStore` (disk)
 
 - mmap-backed segments with sequential layout.
 - Each record starts with `0xAF` magic byte + 4-byte length + CRC32 + payload.
 - On startup, replay scans all segments; on corruption, truncates to the last known-good boundary (so a SIGKILL mid-write doesn't poison the journal).
-- Segment rotation at 256 MB.
+- Segment rotation at 64 MB.
 - `for_each` is identical interface to memory: the mmap pointer gives borrowed subject/payload.
+- A tombstone is patched into the record while its segment is active; for a sealed one it goes to a `.tombstones` file beside it. What `trim_stream` drops is not written: the limits are applied again when the broker starts.
 
 ### Store invariant
 

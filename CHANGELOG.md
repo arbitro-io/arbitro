@@ -5,6 +5,54 @@ All notable changes to `arbitro-server` (and the in-tree Rust reference client
 [Keep a Changelog](https://keepachangelog.com/); this project uses SemVer with
 the pre-1.0 interpretation (breaking changes may land on a minor bump).
 
+## [Unreleased]
+
+### Behaviour change — stream limits are enforced
+
+`max_msgs`, `max_bytes`, `max_age_secs` and `work_queue` were accepted, stored
+and mostly ignored. They now do what they say, **also to messages stored
+before the upgrade**: when the broker starts, a stream over its limit loses its
+oldest messages. Check the limits of your streams before you upgrade.
+
+- A stream over `max_msgs` or `max_bytes` drops its oldest messages (discard
+  `old`) or refuses the publish with `StreamFull` (discard `new`). Publishers
+  racing for the last place can no longer overshoot it.
+- An expired message is not delivered, and its space is freed.
+- Acking a message of a `work_queue` stream deletes it.
+- A publish with a reply address obeys the quota and the idempotency window
+  like any other.
+
+### Fixed — broker
+
+- A refused publish used up its `msg_id`, so the retry was answered
+  "duplicate" and the message was lost.
+- After a restart, a stream refused as duplicates the ids of other streams of
+  its shard, and those of a deleted stream with the same name.
+- Purged messages came back after a restart when their segment was sealed.
+- Purging or deleting a stream freed nothing. The space is now given back.
+- A broker that cannot read its journal or its metadata log refuses to start.
+  It used to log the error and serve without the data.
+- Deleting a cron that does not exist is no longer `InternalError`.
+
+### Fixed — Rust client
+
+- One full subscription stopped the whole connection: replies, pongs and every
+  other subscription waited behind it.
+- Acks and nacks were dropped when their queue was full or closing.
+- A reconnect lost the subscriptions past the 64th, and the crons.
+- `publish_batch_wait` returned after the first chunk of a large batch.
+- Requests and dials have deadlines.
+
+### Performance
+
+- Frames queued on a connection leave in one write: a single connection
+  publishing one message at a time went from 1.2 to 3.2 million a second.
+- Purging 5,000 messages on disk went from 10.8 s to 1.3 ms.
+
+### Added
+
+- `Client::closed()` waits until the client is closed for good.
+
 ## [0.8.0] — 2026-08-17
 
 ### Added — `SubscribeBatch`: N subscriptions in one round-trip

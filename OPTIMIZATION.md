@@ -79,16 +79,9 @@ worker and the metrics/prometheus tasks, read with `Relaxed` loads,
 drop the `Metrics` shard command entirely. ~1–2 days.
 
 ### F16 — `evict_expired` walks the whole store every 5 s under the publish lock
-**Status: partially addressed.** A bounded walk cap
-(`EVICT_WALK_CAP = 10_000` at `handlers.rs:772`) and an incremental
-resume cursor (`evict_resume_seq` at `worker.rs:386`) are already
-implemented. On each tick the scan processes at most 10 K entries,
-saves the resume position (`handlers.rs:877`), and picks up where it
-left off on the next 5 s tick (`handlers.rs:820`).
-**Remaining**: the store mutex is still held during the capped walk.
-Per-stream `oldest_ts` cache would let eviction skip streams entirely
-when no entries are expired, reducing lock hold time from O(10 K) to
-O(streams). ~1 day.
+**Status: done.** `shard/retention.rs` replaced the walk. The store knows the
+oldest message of each stream, so a stream with nothing expired costs one
+lookup, and the lock is taken anew for each stream and round.
 
 ### F34 — pool `BytesMut` for publish-reply `send_parts`
 **Status: not started.** Every successful publish replies via

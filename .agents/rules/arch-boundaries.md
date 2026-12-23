@@ -49,13 +49,15 @@ fn map_stream_config(wire: &proto::config::StreamConfig) -> engine::catalog::Str
 | `shard/ack_floor.rs` | Per-consumer contiguous-acked floor | — |
 | `shard/drain.rs` | `drain_read` / `drain_deliver` for the DrainWorker | `worker`, `arbitro-store` |
 | `shard/handlers.rs` | Per-command handler impls on `CommandWorker` | `worker`, `arbitro-engine` |
+| `shard/retention.rs` | Drops what a stream may not keep (age, quota, birth seq) and frees the space | `worker`, `arbitro-store` |
 | `shard/idempotency.rs` | Per-shard dedup tracker | `arbitro-engine` |
 | `shard/consumer_subjects.rs` | Drain-owned per-(consumer,subject) inflight | — |
 | `shard/drain_events.rs` | SPSC ring (command → drain) | — |
 | `shard/handle.rs` | `ShardHandle`: async API w/ oneshot replies | `command`, `tokio::sync` |
 | `shard/router.rs` | `ShardRouter`: spawn shards, route by stream_id | `handle`, `worker` |
 | `shard/shared.rs` | `SharedCounters` + `DrainSnapshot` + ring types | — |
-| `transport/dispatch_v2.rs` | v2 frame dispatch (HOT publishes + COLD mgmt) | `arbitro-proto`, `router` |
+| `transport/dispatch_v2.rs` | v2 frame dispatch and the COLD mgmt handlers | `arbitro-proto`, `router` |
+| `transport/publish.rs` | HOT publish frames: quota, dedup, append. The only place a client publish enters a store | `router`, `idempotency`, `arbitro-store` |
 | `transport/registry.rs` | `ConnectionRegistry` + per-conn writer tasks | `tokio::sync`, `common::session` |
 | `transport/tls.rs` | Optional TLS acceptor | `tokio-rustls` (feature-gated) |
 | `common/silent_drops.rs` | H10 silent-drop counters (Arc<atomics>) | — |
