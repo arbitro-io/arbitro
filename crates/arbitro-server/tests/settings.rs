@@ -3,64 +3,10 @@
 //! What is set wrong has to stop the start. A broker that goes on without the
 //! setting is up, but keeps, checks or logs less than its operator believes.
 
-use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+mod broker;
+use broker::Broker;
 
-struct Broker {
-    process: Child,
-    log: BufReader<std::process::ChildStdout>,
-    /// Everything it said so far.
-    said: String,
-    up: bool,
-}
-
-impl Broker {
-    fn start(dir: &Path, settings: &[(&str, &str)]) -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_arbitro-server"))
-            .env_clear()
-            .env("ARBITRO_LISTEN", "127.0.0.1:0")
-            .env("ARBITRO_DATA_DIR", dir)
-            .envs(settings.iter().copied())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let log = BufReader::new(process.stdout.take().unwrap());
-        let mut broker = Broker { process, log, said: String::new(), up: false };
-        broker.up = broker.says("broker state ready");
-        broker
-    }
-
-    /// Wait for a line with `what`. `false`: it ended without.
-    fn says(&mut self, what: &str) -> bool {
-        loop {
-            let from = self.said.len();
-            if self.log.read_line(&mut self.said).unwrap() == 0 {
-                return false;
-            }
-            if self.said[from..].contains(what) {
-                return true;
-            }
-        }
-    }
-
-    /// Whether it was up, and all it said.
-    fn end(mut self) -> (bool, String) {
-        self.process.kill().unwrap();
-        self.log.read_to_string(&mut self.said).unwrap();
-        self.process.stderr.take().unwrap().read_to_string(&mut self.said).unwrap();
-        (self.up, std::mem::take(&mut self.said))
-    }
-}
-
-/// A test that fails leaves no broker behind.
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
-}
+use std::process::{Command, Stdio};
 
 fn try_with(settings: &[(&str, &str)]) -> (bool, String) {
     let dir = tempfile::tempdir().unwrap();

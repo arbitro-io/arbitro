@@ -1,271 +1,178 @@
 //! §7.2 — arbitroctl: minimal admin CLI for the Arbitro broker.
 //!
-//! Hand-rolled argument parsing (no `clap`). Each subcommand maps to a
-//! single client call and prints a one-line summary on stdout. Exits 0
-//! on success, 1 on error with a clear message on stderr.
-//!
-//! Usage:
-//!   arbitroctl list-streams
-//!   arbitroctl list-consumers [--stream NAME]
-//!   arbitroctl create-stream NAME [--max-msgs N] [--max-bytes B] [--max-age-secs S]
-//!   arbitroctl delete-stream NAME
-//!   arbitroctl purge-stream NAME
-//!   arbitroctl drain-subject STREAM SUBJECT
-//!   arbitroctl consumer-pending STREAM CONSUMER_NAME
-//!
-//! `ARBITRO_ADDR` controls broker target (default `127.0.0.1:9898`).
+//! Hand-rolled argument parsing (no `clap`). Each command prints a one-line
+//! summary on stdout. Exits 0 on success, 1 on error with a clear message on
+//! stderr.
 
 use std::process::ExitCode;
 
-use arbitro_client_tokio::{Client, ClientConfig};
-use bytes::Bytes;
+use arbitro_client_tokio::{Client, ClientConfig, ClientError};
 
-fn usage() -> &'static str {
-    "usage: arbitroctl <command> [args]\n\
-     commands:\n\
-       list-streams\n\
-       list-consumers [--stream NAME]\n\
-       create-stream NAME [--max-msgs N] [--max-bytes B] [--max-age-secs S]\n\
-       delete-stream NAME\n\
-       purge-stream NAME\n\
-       drain-subject STREAM SUBJECT\n\
-       consumer-pending STREAM CONSUMER_NAME\n\
-     env:\n\
-       ARBITRO_ADDR (default 127.0.0.1:9898)"
-}
+const USAGE: &str = "\
+usage: arbitroctl <command> [args]
+commands:
+  list-streams
+  list-consumers [--stream NAME]
+  create-stream NAME [--filter F] [--max-msgs N] [--max-bytes B] [--max-age-secs S]
+      without --filter it takes NAME.>
+  delete-stream NAME
+  purge-stream NAME
+  drain-subject STREAM SUBJECT
+  delete-message STREAM SEQ
+  delete-consumer STREAM CONSUMER_NAME
+  consumer-pending STREAM CONSUMER_NAME
+env:
+  ARBITRO_ADDR (default 127.0.0.1:9898)
+  ARBITRO_TOKEN, for a broker that wants one";
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
-        eprintln!("{}", usage());
-        return ExitCode::from(1);
-    }
-
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(r) => r,
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match run(&words).await {
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: failed to build runtime: {e}");
-            return ExitCode::from(1);
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
         }
-    };
-
-    rt.block_on(async move {
-        match run(args).await {
-            Ok(()) => ExitCode::from(0),
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::from(1)
-            }
-        }
-    })
+    }
 }
 
-async fn run(args: Vec<String>) -> Result<(), String> {
-    let addr = std::env::var("ARBITRO_ADDR").unwrap_or_else(|_| "127.0.0.1:9898".to_string());
-    let cmd = args[0].as_str();
-    let rest = &args[1..];
+async fn run(words: &[&str]) -> Result<(), String> {
+    match *words {
+        ["list-streams"] => print_streams(&connect().await?).await,
+        ["list-consumers"] => print_consumers(&connect().await?).await,
+        ["list-consumers", "--stream", stream] => {
+            let client = connect().await?;
+            print_consumers_of(&client, stream_id(&client, stream).await?).await
+        }
+        ["create-stream", name, ref options @ ..] => create_stream(name, options).await,
+        ["delete-stream", name] => {
+            connect().await?.delete_stream(name.as_bytes()).await.map_err(refused)?;
+            say(format_args!("deleted stream={name}"))
+        }
+        ["purge-stream", name] => {
+            connect().await?.purge_stream(name.as_bytes()).await.map_err(refused)?;
+            say(format_args!("purged stream={name}"))
+        }
+        ["drain-subject", stream, subject] => {
+            let (name, of) = (stream.as_bytes(), subject.as_bytes());
+            connect().await?.drain_subject(name, of).await.map_err(refused)?;
+            say(format_args!("drained stream={stream} subject={subject}"))
+        }
+        ["delete-message", stream, seq] => {
+            let number = whole_number(seq)?;
+            connect().await?.delete_message(stream.as_bytes(), number).await.map_err(refused)?;
+            say(format_args!("deleted stream={stream} seq={seq}"))
+        }
+        ["delete-consumer", stream, consumer] => {
+            let client = connect().await?;
+            let id = consumer_id(&client, stream, consumer).await?;
+            client.delete_consumer(id).await.map_err(refused)?;
+            say(format_args!("deleted consumer={consumer} id={id}"))
+        }
+        ["consumer-pending", stream, consumer] => {
+            let client = connect().await?;
+            let id = consumer_id(&client, stream, consumer).await?;
+            let pending = client.get_pending(id).await.map_err(refused)?;
+            say(format_args!("consumer={consumer} id={id} ack_pending={pending}"))
+        }
+        _ => Err(format!("cannot read this command\n{USAGE}")),
+    }
+}
 
-    match cmd {
-        "list-streams" => {
-            let client = connect(&addr).await?;
-            let resp = client
-                .list_streams(0, 1000)
-                .await
-                .map_err(|e| format!("list-streams failed: {e:?}"))?;
-            print_stream_list(&resp);
+async fn create_stream(name: &str, options: &[&str]) -> Result<(), String> {
+    let mut filter = format!("{name}.>");
+    let (mut msgs, mut bytes, mut age_secs) = (0, 0, 0);
+    for option in options.chunks(2) {
+        match *option {
+            ["--filter", value] => filter = value.to_string(),
+            ["--max-msgs", value] => msgs = whole_number(value)?,
+            ["--max-bytes", value] => bytes = whole_number(value)?,
+            ["--max-age-secs", value] => age_secs = whole_number(value)?,
+            _ => return Err(format!("cannot read {}\n{USAGE}", option.join(" "))),
         }
-        "list-consumers" => {
-            let stream_name = parse_named_opt(rest, "--stream");
-            let client = connect(&addr).await?;
-            if let Some(name) = stream_name {
-                let stream_id = resolve_stream_id(&client, name.as_bytes()).await?;
-                let resp = client
-                    .list_consumers(stream_id, 0, 1000)
-                    .await
-                    .map_err(|e| format!("list-consumers failed: {e:?}"))?;
-                print_consumer_list(&resp);
-            } else {
-                // Walk every stream and print one block per stream.
-                let resp = client
-                    .list_streams(0, 1000)
-                    .await
-                    .map_err(|e| format!("list-streams failed: {e:?}"))?;
-                let names = stream_names(&resp);
-                for (sid, name) in names {
-                    println!("stream={} ({}):", String::from_utf8_lossy(&name), sid);
-                    let r = client
-                        .list_consumers(sid, 0, 1000)
-                        .await
-                        .map_err(|e| format!("list-consumers failed: {e:?}"))?;
-                    print_consumer_list(&r);
-                }
-            }
-        }
-        "create-stream" => {
-            let name = rest
-                .first()
-                .ok_or_else(|| "create-stream requires NAME".to_string())?;
-            let max_msgs = parse_named_u64(rest, "--max-msgs").unwrap_or(0);
-            let max_bytes = parse_named_u64(rest, "--max-bytes").unwrap_or(0);
-            let max_age_secs = parse_named_u64(rest, "--max-age-secs").unwrap_or(0);
-            let client = connect(&addr).await?;
-            let resp = client
-                .create_stream(
-                    name.as_bytes(),
-                    b">",
-                    max_msgs,
-                    max_bytes,
-                    max_age_secs,
-                    1,
-                    0,
-                    0,
-                    0,
-                    0,
-                )
-                .await
-                .map_err(|e| format!("create-stream failed: {e:?}"))?;
-            let sid = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
-            println!("created stream={name} id={sid}");
-        }
-        "delete-stream" => {
-            let name = rest
-                .first()
-                .ok_or_else(|| "delete-stream requires NAME".to_string())?;
-            let client = connect(&addr).await?;
-            client
-                .delete_stream(name.as_bytes())
-                .await
-                .map_err(|e| format!("delete-stream failed: {e:?}"))?;
-            println!("deleted stream={name}");
-        }
-        "purge-stream" => {
-            let name = rest
-                .first()
-                .ok_or_else(|| "purge-stream requires NAME".to_string())?;
-            let client = connect(&addr).await?;
-            client
-                .purge_stream(name.as_bytes())
-                .await
-                .map_err(|e| format!("purge-stream failed: {e:?}"))?;
-            println!("purged stream={name}");
-        }
-        "drain-subject" => {
-            if rest.len() < 2 {
-                return Err("drain-subject requires STREAM SUBJECT".to_string());
-            }
-            let client = connect(&addr).await?;
-            client
-                .drain_subject(rest[0].as_bytes(), rest[1].as_bytes())
-                .await
-                .map_err(|e| format!("drain-subject failed: {e:?}"))?;
-            println!("drained stream={} subject={}", rest[0], rest[1]);
-        }
-        "consumer-pending" => {
-            if rest.len() < 2 {
-                return Err("consumer-pending requires STREAM CONSUMER_NAME".to_string());
-            }
-            let client = connect(&addr).await?;
-            let stream_id = resolve_stream_id(&client, rest[0].as_bytes()).await?;
-            let resp = client
-                .get_consumer(stream_id, rest[1].as_bytes())
-                .await
-                .map_err(|e| format!("get-consumer failed: {e:?}"))?;
-            // Body layout: u32 wire_id + … . We only need the consumer id.
-            if resp.len() < 4 {
-                return Err("malformed get-consumer reply".to_string());
-            }
-            let consumer_id = u32::from_le_bytes(resp[..4].try_into().unwrap());
-            let pending = client
-                .get_pending(consumer_id)
-                .await
-                .map_err(|e| format!("consumer-pending failed: {e:?}"))?;
-            println!(
-                "consumer={} id={} ack_pending={}",
-                rest[1], consumer_id, pending
-            );
-        }
-        _ => {
-            eprintln!("{}", usage());
-            return Err(format!("unknown command: {cmd}"));
-        }
+    }
+    let (client, name_bytes) = (connect().await?, name.as_bytes());
+    let created =
+        client.create_stream(name_bytes, filter.as_bytes(), msgs, bytes, age_secs, 1, 0, 0, 0, 0);
+    let id = number_in(&created.await.map_err(refused)?)?;
+    say(format_args!("created stream={name} id={id} filter={filter}"))
+}
+
+async fn connect() -> Result<Client, String> {
+    let addr = std::env::var("ARBITRO_ADDR").unwrap_or_else(|_| "127.0.0.1:9898".into());
+    let config = ClientConfig { addr: addr.clone(), ..ClientConfig::default() };
+    Client::connect(config).await.map_err(|e| format!("connect to {addr} failed: {e}"))
+}
+
+async fn stream_id(client: &Client, name: &str) -> Result<u32, String> {
+    number_in(&client.get_stream(name.as_bytes()).await.map_err(refused)?)
+}
+
+async fn consumer_id(client: &Client, stream: &str, name: &str) -> Result<u32, String> {
+    let stream = stream_id(client, stream).await?;
+    number_in(&client.get_consumer(stream, name.as_bytes()).await.map_err(refused)?)
+}
+
+async fn print_streams(client: &Client) -> Result<(), String> {
+    let streams = streams(client).await?;
+    println!("streams ({}):", streams.len());
+    for (id, name) in streams {
+        println!("  {id:>6}  {name}");
     }
     Ok(())
 }
 
-async fn connect(addr: &str) -> Result<Client, String> {
-    Client::connect(ClientConfig {
-        addr: addr.to_string(),
-        ..ClientConfig::default()
-    })
-    .await
-    .map_err(|e| format!("connect to {addr} failed: {e:?}"))
-}
-
-fn parse_named_opt(args: &[String], flag: &str) -> Option<String> {
-    let mut iter = args.iter();
-    while let Some(a) = iter.next() {
-        if a == flag {
-            return iter.next().cloned();
-        }
+async fn print_consumers(client: &Client) -> Result<(), String> {
+    for (id, name) in streams(client).await? {
+        println!("stream={name} ({id}):");
+        print_consumers_of(client, id).await?;
     }
-    None
+    Ok(())
 }
 
-fn parse_named_u64(args: &[String], flag: &str) -> Option<u64> {
-    parse_named_opt(args, flag).and_then(|v| v.parse().ok())
+async fn print_consumers_of(client: &Client, stream: u32) -> Result<(), String> {
+    let list = client.list_consumers(stream, 0, 0).await.map_err(refused)?;
+    let count = list.first_chunk().ok_or(CUT_SHORT)?;
+    say(format_args!("  consumers ({})", u32::from_le_bytes(*count)))
 }
 
-fn print_stream_list(resp: &Bytes) {
-    let count = u32::from_le_bytes(resp[..4].try_into().unwrap()) as usize;
-    let mut pos = 4usize;
-    println!("streams ({count}):");
-    for _ in 0..count {
-        let wire_id = u32::from_le_bytes(resp[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        let name_len = u16::from_le_bytes(resp[pos..pos + 2].try_into().unwrap()) as usize;
-        pos += 2;
-        let name = &resp[pos..pos + name_len];
-        pos += name_len;
-        println!("  {wire_id:>6}  {}", String::from_utf8_lossy(name));
-    }
+async fn streams(client: &Client) -> Result<Vec<(u32, String)>, String> {
+    let list = client.list_streams(0, 0).await.map_err(refused)?;
+    streams_in(&list).ok_or(CUT_SHORT.into())
 }
 
-fn stream_names(resp: &Bytes) -> Vec<(u32, Vec<u8>)> {
-    let count = u32::from_le_bytes(resp[..4].try_into().unwrap()) as usize;
-    let mut pos = 4usize;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let wire_id = u32::from_le_bytes(resp[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        let name_len = u16::from_le_bytes(resp[pos..pos + 2].try_into().unwrap()) as usize;
-        pos += 2;
-        let name = resp[pos..pos + name_len].to_vec();
-        pos += name_len;
-        out.push((wire_id, name));
-    }
-    out
+/// `[count u32]`, then `[id u32][name_len u16][name]` for each.
+fn streams_in(list: &[u8]) -> Option<Vec<(u32, String)>> {
+    let (count, mut rest) = list.split_first_chunk()?;
+    let one = |_| {
+        let (id, after) = rest.split_first_chunk()?;
+        let (len, after) = after.split_first_chunk()?;
+        let (name, after) = after.split_at_checked(u16::from_le_bytes(*len).into())?;
+        rest = after;
+        Some((u32::from_le_bytes(*id), String::from_utf8_lossy(name).into_owned()))
+    };
+    (0..u32::from_le_bytes(*count)).map(one).collect()
 }
 
-fn print_consumer_list(resp: &Bytes) {
-    let count = u32::from_le_bytes(resp[..4].try_into().unwrap()) as usize;
-    println!("  consumers ({count})");
-    // Body layout follows the same wire pattern (id + name); we don't
-    // attempt to decode every field here — keeps arbitroctl simple.
+const CUT_SHORT: &str = "the answer of the broker is cut short";
+
+/// The id that is the whole answer.
+fn number_in(answer: &[u8]) -> Result<u32, String> {
+    let id = answer.first_chunk().ok_or(CUT_SHORT)?;
+    Ok(u32::from_le_bytes(*id))
 }
 
-async fn resolve_stream_id(client: &Client, name: &[u8]) -> Result<u32, String> {
-    let resp = client
-        .list_streams(0, 1000)
-        .await
-        .map_err(|e| format!("list-streams failed: {e:?}"))?;
-    let names = stream_names(&resp);
-    for (sid, n) in names {
-        if n == name {
-            return Ok(sid);
-        }
-    }
-    Err(format!(
-        "stream not found: {}",
-        String::from_utf8_lossy(name)
-    ))
+fn whole_number(word: &str) -> Result<u64, String> {
+    word.parse().map_err(|_| format!("{word} is not a whole number"))
+}
+
+fn refused(e: ClientError) -> String {
+    e.to_string()
+}
+
+fn say(what: std::fmt::Arguments<'_>) -> Result<(), String> {
+    println!("{what}");
+    Ok(())
 }

@@ -61,8 +61,8 @@ cargo install --path crates/arbitro-server --features tls   # with TLS
 docker compose up -d   # 127.0.0.1:9898
 ```
 
-The image is static, holds nothing but the broker (with TLS) and runs as user
-65532. It reports its health to docker by itself.
+The image holds nothing but the broker (with TLS) and the libraries it needs, no
+shell, and runs as user 65532. It reports its health to docker by itself.
 
 ### Kubernetes
 
@@ -166,7 +166,7 @@ via the `ConsumerStats` action -- see the Rust/TypeScript clients for
 | `SIGUSR1` (Unix) | `kill -USR1 <pid>` | Writes `<data dir>/arbitro-dump-<pid>-<ms>.json` with a flat diagnostic snapshot (gauges, counters, silent drops, per-stream messages/bytes). |
 | `SIGHUP` (Unix) | `kill -HUP <pid>` | Turns the details of the broker on in the log, and the next one off again. No restart. |
 | `--healthcheck` | `arbitro-server --healthcheck`, with the environment of the broker | Exits `0` when `/health` says `200`, for a container without a shell. |
-| `arbitroctl` (CLI) | Installed with the broker | `list-streams`, `list-consumers`, `create-stream`, `delete-stream`, `purge-stream`, `drain-subject`, `delete-message`, `consumer-pending`. Talks to `ARBITRO_ADDR` (default `127.0.0.1:9898`). |
+| `arbitroctl` (CLI) | Installed with the broker | `list-streams`, `list-consumers`, `create-stream`, `delete-stream`, `purge-stream`, `drain-subject`, `delete-message`, `delete-consumer`, `consumer-pending`. Talks to `ARBITRO_ADDR` (default `127.0.0.1:9898`), with `ARBITRO_TOKEN` if the broker wants one. |
 
 ## Usage
 

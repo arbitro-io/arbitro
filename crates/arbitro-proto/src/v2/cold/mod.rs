@@ -165,8 +165,8 @@ cold_body! {
 
     // ── Listing (pagination cursor) ──────────────────────────────────
     //
-    // `stream_id == 0` on ListConsumers means "every stream". Default
-    // server limit is 1000 — clients page with `offset`.
+    // `stream_id == 0` on ListConsumers means "every stream", `limit == 0`
+    // means all there are.
     Action::ListStreams => pub struct ListStreams {
         pub offset: u32,
         pub limit:  u32,
