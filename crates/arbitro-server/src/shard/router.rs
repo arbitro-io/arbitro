@@ -305,6 +305,7 @@ fn spawn_shard(
         idempotency: Arc::clone(&shard.idempotency),
         clock: clock.clone(),
         data_path,
+        fsync_policy: config.fsync_policy,
     });
     tasks.push(supervise("drain", id, tokio::spawn(drain.run())));
     tasks.push(supervise("command worker", id, tokio::spawn(worker.run())));

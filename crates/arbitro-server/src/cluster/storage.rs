@@ -104,9 +104,8 @@ use std::path::{Path, PathBuf};
 use arbitro_raft::{
     EntryPayload, HardState, LogEntry, LogIndex, PeerId, RaftError, RaftStorage, SnapshotMeta, Term,
 };
+use arbitro_store::replace_file;
 use parking_lot::Mutex;
-
-use crate::persistence::durable_file::replace_file;
 
 /// Fixed size of a WAL record header (index + term + payload_len + crc).
 const REC_HEADER: usize = 24;

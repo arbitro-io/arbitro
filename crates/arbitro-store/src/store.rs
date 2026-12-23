@@ -97,13 +97,13 @@ impl std::error::Error for StoreError {}
 /// Fsync/msync durability policy for `TolerantStore` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FsyncPolicy {
-    /// Never explicitly flush; rely on the OS page cache and the flush
-    /// that happens on segment rotation/shutdown.
+    /// Never flush on append; rely on the OS page cache. A segment is flushed
+    /// once it is full, and on shutdown.
     #[default]
     None,
-    /// Flush after every single append.
+    /// Flush after every append, or once for a batch.
     EveryWrite,
-    /// Flush after every `N` appends.
+    /// Flush once `N` messages are not flushed, at the end of a batch.
     EveryNWrites(u32),
 }
 
@@ -222,7 +222,8 @@ pub trait Store: Send + Sync {
     fn trim_stream(&mut self, stream_id: u32, keep: &Keep, budget: u64) -> u64;
 
     /// Free what tombstones left behind, a bounded amount per call. Returns
-    /// how many messages were forgotten: call again until it is 0.
+    /// how many messages were forgotten: call again until it is 0. What is
+    /// still being written out is left for a later call.
     fn reclaim(&mut self) -> u64;
 
     /// Give out no seq below `seq` from now on.

@@ -23,6 +23,7 @@ use arbitro_engine_v2::ArbitroEngine;
 use tokio::sync::mpsc;
 
 use crate::common::{Gate, NameRegistry};
+use crate::config::FsyncPolicy;
 use crate::shard::command::*;
 use crate::shard::drain_events::DrainEventProducer;
 use crate::shard::idempotency::SharedIdempotency;
@@ -94,6 +95,7 @@ pub(in crate::shard) struct CommandParts {
     pub clock: SharedClock,
     /// Where the shard keeps its files. `None` = in memory.
     pub data_path: Option<PathBuf>,
+    pub fsync_policy: FsyncPolicy,
 }
 
 pub(in crate::shard) struct CommandWorker {
@@ -111,6 +113,7 @@ pub(in crate::shard) struct CommandWorker {
     pub(super) idempotency: SharedIdempotency,
     pub(super) clock: SharedClock,
     pub(super) data_path: Option<PathBuf>,
+    pub(super) fsync_policy: FsyncPolicy,
 
     pub(super) stream_retention: HashMap<StreamId, StreamRetention, foldhash::fast::FixedState>,
     pub(super) bindings: Vec<ActiveBinding>,
@@ -148,6 +151,7 @@ impl CommandWorker {
             idempotency: parts.idempotency,
             clock: parts.clock,
             data_path: parts.data_path,
+            fsync_policy: parts.fsync_policy,
             stream_retention: HashMap::default(),
             bindings: Vec::new(),
             ledger: Ledger::default(),

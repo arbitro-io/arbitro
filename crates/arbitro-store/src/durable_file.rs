@@ -31,17 +31,33 @@ fn write_synced(
     out.get_ref().sync_all()
 }
 
-/// The rename is in the directory: a power cut can undo it until that is
-/// synced. Opened first, so that only a failing disk can fail after the rename.
+/// The names of files are in their directory: a power cut can undo a rename or
+/// take a new file until that is synced.
+#[cfg(unix)]
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    open_dir(dir)?.sync_all()
+}
+
+/// The directory is opened first, so that only a failing disk can fail after
+/// the rename.
 #[cfg(unix)]
 fn rename_synced(from: &Path, to: &Path) -> io::Result<()> {
-    let dir = to.parent().filter(|dir| !dir.as_os_str().is_empty());
-    let dir = File::open(dir.unwrap_or(Path::new(".")))?;
+    let dir = open_dir(to.parent().unwrap_or(Path::new("")))?;
     std::fs::rename(from, to)?;
     dir.sync_all()
 }
 
-/// Only Unix opens a directory; a rename on NTFS is journaled.
+#[cfg(unix)]
+fn open_dir(dir: &Path) -> io::Result<File> {
+    File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+}
+
+/// Only Unix opens a directory; NTFS journals its names.
+#[cfg(not(unix))]
+pub fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(not(unix))]
 fn rename_synced(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)

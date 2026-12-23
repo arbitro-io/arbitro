@@ -4,11 +4,13 @@
 //! `stream_lifecycle.bin`: `[stream_id: u32 LE][created_at_seq: u64 LE]` per
 //! stream.
 
-use std::io;
+use std::io::{self, Write};
 
 use arbitro_engine_v2::types::StreamId;
+use arbitro_store::replace_file;
 use tokio::sync::oneshot;
 
+use crate::config::FsyncPolicy;
 use crate::shard::retention::SWEEP_INTERVAL;
 use crate::shard::worker::CommandWorker;
 
@@ -43,9 +45,10 @@ impl CommandWorker {
         self.store.lock().skip_to(next);
     }
 
-    pub(super) fn save_stream_lifecycle(&self) {
+    /// `false`: it could not be written, and the reason is in the log.
+    pub(super) fn save_stream_lifecycle(&self) -> bool {
         let Some(dir) = self.data_path.as_deref().filter(|_| !self.replay_mode) else {
-            return;
+            return true;
         };
         let mut records = Vec::with_capacity(self.stream_retention.len() * RECORD);
         for (stream, r) in &self.stream_retention {
@@ -53,11 +56,18 @@ impl CommandWorker {
             records.extend_from_slice(&r.created_at_seq.to_le_bytes());
         }
         // Renamed into place: half a file would bring deleted streams back.
-        let tmp = dir.join(FILE).with_extension("bin.tmp");
-        let written = std::fs::write(&tmp, &records);
-        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, dir.join(FILE))) {
+        let path = dir.join(FILE);
+        let written = match self.fsync_policy {
+            FsyncPolicy::Every => replace_file(&path, |out| out.write_all(&records)),
+            FsyncPolicy::None => {
+                let tmp = path.with_extension("bin.tmp");
+                std::fs::write(&tmp, &records).and_then(|()| std::fs::rename(&tmp, &path))
+            }
+        };
+        if let Err(e) = &written {
             tracing::error!(error = %e, "failed to save stream_lifecycle sidecar");
         }
+        written.is_ok()
     }
 
     /// After the replay: it tells which streams there are.

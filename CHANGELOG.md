@@ -42,6 +42,26 @@ oldest messages. Check the limits of your streams before you upgrade.
 - API: `Config::from_env` and `Config::validate` return a `Result`, `Config` has
   `auth_users`, and `Authenticator::new` replaces `from_config`.
 
+### Behaviour change — crons
+
+- The time zone of a cron counts. It was stored and ignored: every cron ran in
+  UTC. A zone that does not exist is refused.
+- `overlap: false` holds: the next fire waits for the ack of the last one, up to
+  `timeout_ms`. It came after one interval, acked or not.
+- A schedule that cannot be read is refused with the new code `InvalidSchedule`
+  (`0x0601`) instead of `InternalError`. The cron library is stricter now: a few
+  patterns that used to pass are refused, such as a weekday of `L` alone.
+- `fire_time_ms` is the time the cron was due, not when the broker got to it.
+- A cron that is refused, deleted or created again no longer uses up a place of
+  its connection's quota.
+
+### Fixed — TLS
+
+- A program with both the broker's and the client's TLS panicked at the first
+  handshake.
+- The certificate roots of the client no longer hold the ones whose private keys
+  leaked (RUSTSEC-2026-0381, RUSTSEC-2026-0382).
+
 ### Fixed — broker
 
 - A refused publish used up its `msg_id`, so the retry was answered
@@ -63,6 +83,10 @@ oldest messages. Check the limits of your streams before you upgrade.
   back, and the consumer could not be created again.
 - `list_streams` and `list_consumers` ignored `offset` and `limit`. Clients
   that read page by page got everything on every page.
+- With `ARBITRO_FSYNC_POLICY=every`, a publish that the disk refused was
+  confirmed, and what a shard notes down about a new stream was not synced.
+- A `shards.toml` that a power cut left empty was taken for a new data
+  directory. The broker now says that it is damaged, and does not start.
 
 ### Fixed — clusters
 
@@ -94,10 +118,23 @@ oldest messages. Check the limits of your streams before you upgrade.
   0.9 to 4.4 million acks a second. What it sends next may overtake an ack: a
   publish right after one can still find a full `work_queue` stream full.
 - Purging 5,000 messages on disk went from 10.8 s to 1.3 ms.
+- A full segment is synced and indexed in the background. Publishers waited for
+  it, 50 ms for every 64 MB: batches to disk went from 2.4 to 3.4 million
+  messages a second with one connection, from 4.2 to 7.7 with four.
+- With `ARBITRO_FSYNC_POLICY=every` a batch costs one disk sync, not one for each
+  message: batches of 256 went from 770 to 33,000 messages a second.
 
 ### Added
 
 - `Client::closed()` waits until the client is closed for good.
+- `TlsConfig::root_ca_pem`: the client trusts a certificate authority of your
+  own. `TlsConfig` has a `Default`.
+
+### Dependencies
+
+- `cargo deny --all-features check` passes. arc-swap 1.9.5 fixes undefined
+  behaviour on the publish path. chrono, rustls-pemfile and aws-lc-rs are gone.
+  Rust 1.85 or newer is needed.
 
 ## [0.8.0] — 2026-08-17
 

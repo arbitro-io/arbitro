@@ -78,4 +78,6 @@ that nobody can stop. Put it in the `JoinSet` of its owner.
 - Commands never deliver. The drain never replies to a client.
 - Structural change → update the engine → publish the new snapshot. State is
   consistent before the handler returns.
-- Slow work in one role must not delay another: no `fsync` in a shard task.
+- Slow work in one role must not delay another: no `fsync` in a shard task or
+  under the store lock, unless `ARBITRO_FSYNC_POLICY=every` asks for it. A full
+  segment is synced in a thread of its own (`tolerant/sealing.rs`).

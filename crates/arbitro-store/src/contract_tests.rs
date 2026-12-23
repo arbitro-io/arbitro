@@ -1,5 +1,7 @@
 //! What both stores must do alike.
 
+use std::time::{Duration, Instant};
+
 use crate::store::flags::TOMBSTONE;
 use crate::{EntryRef, Keep, MemoryStore, Store, StreamUsage, TolerantStore};
 
@@ -44,11 +46,15 @@ fn live(store: &dyn Store) -> Vec<u64> {
     seqs
 }
 
-fn reclaim_all(store: &mut dyn Store) -> u64 {
+/// Until at least `least` messages are freed: what is still being written out
+/// is left for a later call.
+fn reclaim_all(store: &mut dyn Store, least: u64) {
+    let patience = Instant::now() + Duration::from_secs(10);
     let mut freed = 0;
-    loop {
+    while freed < least {
+        assert!(Instant::now() < patience, "{freed} of {least} freed");
         match store.reclaim() {
-            0 => return freed,
+            0 => std::thread::sleep(Duration::from_millis(1)),
             n => freed += n,
         }
     }
@@ -97,7 +103,7 @@ fn reclaiming_frees_dead_messages_behind_a_live_one() {
         fill(store, BIG, &[(7, 1); 12]);
         fill(store, BIG, &[(9, 1)]);
         assert_eq!(store.tombstone_stream(7), 14);
-        assert!(reclaim_all(store) >= 12);
+        reclaim_all(store, 12);
         assert_eq!(store.info().messages, 2);
         assert_eq!(live(store), [1, 16]);
 

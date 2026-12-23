@@ -38,6 +38,7 @@ pub(in crate::shard) fn test_shard(
         idempotency: crate::shard::idempotency::new_shared_idempotency(),
         clock: SharedClock::new(),
         data_path: None,
+        fsync_policy: Config::default().fsync_policy,
     });
     worker.replay_mode = false;
     let drain = DrainParts {

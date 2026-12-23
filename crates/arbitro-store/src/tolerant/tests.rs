@@ -683,6 +683,45 @@ fn a_reused_segment_starts_empty() {
     assert_eq!(crash_after(0), 1, "a record from before the crash is back");
 }
 
+/// `every` promises one disk sync for a publish frame, not for a message.
+#[test]
+fn a_batch_is_flushed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = TolerantStore::new(dir.path().join("flush"));
+    store.set_fsync_policy(FsyncPolicy::EveryNWrites(10));
+    store.init().unwrap();
+    store.append_batch(&[make_entry(b"s", b"v"); 25], 0).unwrap();
+    assert_eq!(store.writes_since_flush, 0, "flushed before the batch was complete");
+}
+
+/// Full segments are finished in the background. Whatever happens meanwhile,
+/// the files left are those of the segments that still hold something.
+#[test]
+fn segments_that_die_while_they_are_sealed_leave_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sealing");
+    let mut store = TolerantStore::with_segment_bytes(path.clone(), 4096);
+    store.init().unwrap();
+    for _ in 0..50 {
+        let first = store.append_batch(&[make_entry(b"s", &[7; 100]); 40], 0).unwrap();
+        let seqs: Vec<u64> = (first..first + 40).collect();
+        assert_eq!(store.tombstone(&seqs), 40);
+        store.reclaim();
+    }
+    store.append(make_entry(b"s", b"last"), 0).unwrap();
+    store.shutdown().unwrap();
+    store.reclaim();
+    let mut files: Vec<_> = fs::read_dir(&path).unwrap().map(|f| f.unwrap().path()).collect();
+    files.sort();
+    let kinds: Vec<_> = files.iter().filter_map(|f| f.extension()?.to_str()).collect();
+    assert_eq!(kinds, ["idx", "log"], "{files:?}");
+
+    let mut store = TolerantStore::with_segment_bytes(path, 4096);
+    store.init().unwrap();
+    assert_eq!(store.info().messages, 1);
+    assert_eq!(store.info().last_seq, 2001);
+}
+
 /// The sidecar index may describe records the data file no longer holds.
 #[test]
 fn an_index_past_the_end_of_its_segment_is_not_trusted() {

@@ -31,6 +31,8 @@ The server is the **async coordination layer** between transport and the sync en
 | Frames a full writer refused | `ConnectionRegistry::dropped_frames` |
 | Answering a request | `Answer` in `transport/dispatch/mod.rs`. A handler returns it; it does not send `RepOk` or `RepError` itself |
 | Changing the catalog | `catalog::apply`: one change at a time, checked, carried out and written down |
+| Replacing a file, so that a power cut leaves the old one or the new one | `arbitro_store::replace_file` |
+| Crypto provider of TLS | Named on every `builder_with_provider`: `common/pem.rs` in the broker, `conn/dial.rs` in the client. Never the process default |
 
 ## CONFIG TYPE MAPPING (proto → engine)
 
@@ -85,10 +87,11 @@ fn map_stream_config(wire: &proto::config::StreamConfig) -> engine::catalog::Str
 | `catalog/rules/` | Which filters a stream, a consumer or a subscription may have | — |
 | `catalog/{metadata_log,records,compaction}.rs` | What the next start has to know, its records, and the shortest log that says it | `persistence/command_log` |
 | `catalog/{replay,progress}.rs` | Reading the log back; writing down how far consumers got | `metadata_log` |
-| `persistence/command_log.rs` | A file of records that only grows | `durable_file` |
+| `persistence/command_log.rs` | A file of records that only grows | `arbitro-store` |
 | `persistence/recovery.rs` | The publish ids seen, from the stored messages | `router` |
-| `persistence/durable_file.rs` | Replaces a file so that a power cut leaves the old one or the new one | — |
-| `persistence/shard_marker.rs` | Refuses a directory written with another number of shards | `durable_file` |
+| `persistence/shard_marker.rs` | Refuses a directory written with another number of shards | `arbitro-store` |
+| `common/pem.rs` | Certificates and keys from their files, and the one crypto provider | `tokio-rustls` (feature-gated) |
+| `cron.rs` | Schedules, and which connection a due cron goes to | `transport/registry` |
 | `cluster/boot.rs` | Starts the raft node and the replication, when there are peers | `cluster/*` |
 | `cluster/agreement.rs` | Has the cluster agree on a change of the catalog, and carries out what it agreed on | `catalog`, `arbitro-raft` |
 | `server.rs` | Puts the broker together, starts it and stops it. No protocol, no loop of its own | every module above |

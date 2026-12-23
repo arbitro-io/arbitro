@@ -78,12 +78,12 @@ pub struct Config {
     /// metadata command log). This is the durability knob — publishing to a
     /// disk-backed stream is only bounded by fsync when this is `Every`.
     ///
-    /// - "none" (**default**): no per-write fsync. The store flushes on its own
-    ///   schedule (timer / segment rotation) and on shutdown. This matches the
-    ///   `Tolerant` journal's "tolerant of loss" semantics — fast, may lose the
-    ///   last few writes on a hard crash.
-    /// - "every": fdatasync after every write (strict durability — every write
-    ///   is on disk before the OK). Opt in via `ARBITRO_FSYNC_POLICY=every`.
+    /// - "none" (**default**): no fsync before the OK. A segment is synced once
+    ///   it is full, and on shutdown. This matches the `Tolerant` journal's
+    ///   "tolerant of loss" semantics — fast, may lose the last few writes on a
+    ///   hard crash.
+    /// - "every": one fsync per publish frame, before the OK (strict
+    ///   durability). Opt in via `ARBITRO_FSYNC_POLICY=every`.
     pub fsync_policy: FsyncPolicy,
     /// Cluster peer addresses (comma-separated). When set with the `cluster`
     /// feature enabled, the broker boots in Clustered mode. Format:

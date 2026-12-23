@@ -2,8 +2,8 @@
 //! `<first>.log` holds the records, `<first>.idx` their index once sealed,
 //! `<first>.tombstones` the seqs that died after that.
 
-use memmap2::{Mmap, MmapMut};
-use std::fs::{self, File, OpenOptions};
+use memmap2::MmapMut;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 
 pub fn log_path(base: &Path, first_seq: u64) -> PathBuf {
@@ -41,13 +41,6 @@ pub fn create_active(path: &Path, bytes: u64) -> std::io::Result<MmapMut> {
         .open(path)?;
     file.set_len(bytes)?;
     unsafe { MmapMut::map_mut(&file) }
-}
-
-pub fn seal(path: &Path, len: u32) -> std::io::Result<Mmap> {
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(len as u64)?;
-    let sealed_file = File::open(path)?;
-    unsafe { Mmap::map(&sealed_file) }
 }
 
 /// Delete a segment's files. Its mapping must be gone already: Windows does

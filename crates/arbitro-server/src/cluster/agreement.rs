@@ -13,13 +13,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arbitro_proto::error::ErrorCode;
 use arbitro_raft::{ClientHandle, CommitIndexObserver, LogIndex, PeerId, RaftError, RaftStorage};
+use arbitro_store::replace_file;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch, Notify};
 
 use super::storage::{FileRaftStorage, PAYLOAD_BUF_TOO_SMALL};
 use crate::catalog::{self, Change, Outcome};
-use crate::persistence::durable_file::replace_file;
 use crate::shard::ShardRouter;
 
 /// How long a client waits. Without a majority, or on a node that does not

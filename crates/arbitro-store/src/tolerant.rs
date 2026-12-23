@@ -2,12 +2,15 @@
 //! Strictly follows Hardware Sympathy: Zero allocations on the hot path.
 
 mod recovery;
+mod sealing;
 mod tombstones;
 
 use memmap2::{Mmap, MmapMut};
 use std::fs;
 use std::path::PathBuf;
 
+use self::sealing::Sealing;
+use crate::durable_file::sync_dir;
 use crate::index::{LogIndex, Record};
 use crate::numbered::Numbered;
 use crate::segment;
@@ -35,6 +38,8 @@ pub struct TolerantStore {
     /// Numbered `sealed.next()`. `None` before `init` and after `shutdown`.
     active: Option<Active>,
     sealed: Numbered<Sealed>,
+    /// The last one of them, until its files are complete.
+    sealing: Option<Sealing>,
     index: LogIndex,
     /// FEAT-2: durability policy applied after append writes.
     fsync_policy: FsyncPolicy,
@@ -84,6 +89,7 @@ impl TolerantStore {
             segment_bytes,
             active: None,
             sealed: Numbered::default(),
+            sealing: None,
             index: LogIndex::with_capacity(0),
             fsync_policy: FsyncPolicy::None,
             writes_since_flush: 0,
@@ -101,6 +107,9 @@ impl TolerantStore {
         // Created before the old one is sealed: if it cannot be, the store
         // still has a segment to try again from.
         let map = segment::create_active(&path, self.segment_bytes)?;
+        if self.fsync_policy != FsyncPolicy::None {
+            sync_dir(&self.base_path)?;
+        }
         self.seal_active()?;
         self.active = Some(Active {
             map,
@@ -112,6 +121,9 @@ impl TolerantStore {
 
     /// Close the active segment. Its records stay readable.
     fn seal_active(&mut self) -> Result<(), StoreError> {
+        if self.fsync_policy != FsyncPolicy::None {
+            self.flush_active()?;
+        }
         let Some(Active {
             map,
             first_seq,
@@ -120,14 +132,11 @@ impl TolerantStore {
         else {
             return Ok(());
         };
-        if let Err(e) = map.flush() {
-            tracing::error!(error = %e, "tolerant store: flush failed while sealing — segment durability lost");
-        }
-        // Drop mmap BEFORE sealing reopens the file (Windows file locking).
-        drop(map);
-        let map = segment::seal(&segment::log_path(&self.base_path, first_seq), len)?;
-        self.write_idx_sidecar(self.sealed.next(), first_seq);
+        let map = map.make_read_only()?;
         self.sealed.push(Sealed { map, first_seq });
+        // One at a time: publishers faster than the disk wait for it here.
+        self.sealing = None;
+        self.sealing = Some(Sealing::start(&self.base_path, first_seq, len));
         Ok(())
     }
 
@@ -180,31 +189,34 @@ impl TolerantStore {
             stream_id: entry.stream_id,
             flags: entry.flags,
         });
-        self.flush_if_due();
         Ok(seq)
     }
 
-    /// FEAT-2: apply the configured fsync policy after a write.
+    /// FEAT-2: apply the configured fsync policy after `writes` appends, the
+    /// first one at seq `first`. Nothing the disk refused is kept.
     #[inline]
-    fn flush_if_due(&mut self) {
-        self.writes_since_flush += 1;
+    fn flush_if_due(&mut self, first: u64, writes: usize) -> Result<(), StoreError> {
+        self.writes_since_flush = self.writes_since_flush.saturating_add(writes as u32);
         let due = match self.fsync_policy {
             FsyncPolicy::None => false,
             FsyncPolicy::EveryWrite => true,
             FsyncPolicy::EveryNWrites(n) => n > 0 && self.writes_since_flush >= n,
         };
-        if due {
-            self.flush_active();
-            self.writes_since_flush = 0;
+        if !due {
+            return Ok(());
         }
+        self.writes_since_flush = 0;
+        let flushed = self.flush_active();
+        if flushed.is_err() {
+            self.bury_from(first);
+        }
+        flushed
     }
 
-    fn flush_active(&self) {
-        if let Some(active) = &self.active {
-            if let Err(e) = active.map.flush() {
-                tracing::error!(error = %e, "tolerant store: fsync policy flush failed");
-            }
-        }
+    fn flush_active(&self) -> Result<(), StoreError> {
+        let flushed = self.active.as_ref().map_or(Ok(()), |active| active.map.flush());
+        flushed.inspect_err(|e| tracing::error!(error = %e, "tolerant store: flush failed"))?;
+        Ok(())
     }
 
     #[inline]
@@ -254,7 +266,9 @@ impl Store for TolerantStore {
     fn append(&mut self, entry: EntryRef<'_>, timestamp: u64) -> Result<u64, StoreError> {
         self.check(&entry)?;
         self.make_room(record_size(&entry))?;
-        self.write_record(&entry, timestamp)
+        let seq = self.write_record(&entry, timestamp)?;
+        self.flush_if_due(seq, 1)?;
+        Ok(seq)
     }
 
     fn append_batch(&mut self, entries: &[EntryRef<'_>], ts: u64) -> Result<u64, StoreError> {
@@ -277,6 +291,7 @@ impl Store for TolerantStore {
                 return Err(e);
             }
         }
+        self.flush_if_due(first, entries.len())?;
         Ok(first)
     }
 
@@ -317,6 +332,7 @@ impl Store for TolerantStore {
         let count = self.index.info().messages;
         let mut files: Vec<u64> = self.sealed.iter().map(|(_, s)| s.first_seq).collect();
         files.extend(self.active.take().map(|a| a.first_seq));
+        self.sealing = None;
         self.sealed.clear();
         self.index.clear();
         for first_seq in files {
@@ -351,6 +367,12 @@ impl Store for TolerantStore {
         let active = self.sealed.next();
         let mut freed = 0;
         for number in self.index.dead_segments(active) {
+            let first_seq = self.sealed.get(number).map(|sealed| sealed.first_seq);
+            let busy = |sealing: &Sealing| first_seq.is_some_and(|seq| sealing.is_busy_with(seq));
+            // Its turn comes with the next call.
+            if self.sealing.as_ref().is_some_and(busy) {
+                continue;
+            }
             freed += self.index.drop_dead(number, |_| {});
             if let Some(Sealed { map, first_seq }) = self.sealed.remove(number) {
                 drop(map);
@@ -365,7 +387,9 @@ impl Store for TolerantStore {
     }
 
     fn shutdown(&mut self) -> Result<(), StoreError> {
-        self.seal_active()
+        let sealed = self.seal_active();
+        self.sealing = None;
+        sealed
     }
 
     fn skip_to(&mut self, seq: u64) {

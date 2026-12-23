@@ -10,7 +10,7 @@ impl CommandWorker {
 
     pub(super) fn handle_create_stream(&mut self, cmd: CreateStreamCmd) {
         let stream_id = cmd.config.id;
-        let ok = self.engine.create_stream(cmd.config).is_ok();
+        let mut ok = self.engine.create_stream(cmd.config).is_ok();
         if ok {
             // Asking for a stream again changes its limits, never its birth
             // seq, which would hide the messages it already has.
@@ -28,9 +28,7 @@ impl CommandWorker {
             self.stream_retention.insert(stream_id, retention);
             self.outbox.snapshot_due();
             self.tell_drain();
-            if existing.is_none() {
-                self.save_stream_lifecycle();
-            }
+            ok = existing.is_some() || self.save_stream_lifecycle();
         }
         let _ = cmd.reply.send(ok);
     }
@@ -46,6 +44,7 @@ impl CommandWorker {
         }
         self.outbox.snapshot_due();
         self.tell_drain();
+        // Left in the file it does no harm: it is only read for streams there are.
         self.save_stream_lifecycle();
         let _ = cmd.reply.send(true);
     }

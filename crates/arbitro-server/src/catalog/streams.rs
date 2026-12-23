@@ -12,7 +12,6 @@ use super::rules::{stream_rules, Violation};
 use super::{not_written, records, Applied, MetadataLog, Outcome};
 use crate::common::NameRegistry;
 use crate::shard::command::StreamLimits;
-use crate::shard::handle::SendError;
 use crate::shard::ShardRouter;
 
 pub(super) async fn create(
@@ -58,7 +57,7 @@ pub(super) async fn restore(
         return Err("no id left for it".into());
     }
     names.set_stream_filter(id, &asked.filter);
-    establish(router, id, asked).await.map_err(|e| e.to_string())?;
+    establish(router, id, asked).await?;
     Ok(id)
 }
 
@@ -113,10 +112,13 @@ async fn establish(
     router: &ShardRouter,
     id: StreamId,
     asked: &CreateStream,
-) -> Result<(), SendError> {
+) -> Result<(), String> {
     let config = StreamConfig { id, name: asked.name.clone() };
     let limits = StreamLimits::from_wire(asked.max_age_secs, asked.retention);
-    router.shard_for(id).create_stream(config, limits).await?;
+    let taken = router.shard_for(id).create_stream(config, limits).await;
+    if !taken.map_err(|e| e.to_string())? {
+        return Err("its shard could not take it".into());
+    }
     let names = router.names();
     names.set_stream_idempotency(id, asked.idempotency_window_ms);
     names.set_stream_replicas(id, asked.replicas);
@@ -127,10 +129,10 @@ async fn establish(
 /// After a refusal: back to what is written down.
 async fn go_back(router: &ShardRouter, log: &MetadataLog, wire_id: u32, id: StreamId) {
     let back = match log.stream(id).and_then(records::read) {
-        Some(Record::CreateStream(before)) => establish(router, id, &before).await,
-        _ => router.delete_stream(wire_id, true).await.map(drop),
+        Some(Record::CreateStream(before)) => establish(router, id, &before).await.is_ok(),
+        _ => router.delete_stream(wire_id, true).await.is_ok(),
     };
-    if back.is_err() {
+    if !back {
         tracing::error!(wire_id, "a refused change of a stream stays until the restart");
     }
 }

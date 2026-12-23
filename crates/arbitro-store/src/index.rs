@@ -135,10 +135,6 @@ impl LogIndex {
         }
     }
 
-    pub fn in_segment(&self, segment: u32) -> impl Iterator<Item = &Record> {
-        self.records.range(self.segment_span(segment))
-    }
-
     fn segment_span(&self, segment: u32) -> std::ops::Range<usize> {
         let start = self.records.partition_point(|r| r.segment < segment);
         start..self.records.partition_point(|r| r.segment <= segment)

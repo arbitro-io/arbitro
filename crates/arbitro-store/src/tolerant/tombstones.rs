@@ -39,7 +39,8 @@ impl TolerantStore {
         }
         self.append_tombstones(segment, &mut sidecar);
         if patched && self.fsync_policy != FsyncPolicy::None {
-            self.flush_active();
+            // Said in the log. They are dead until the next start.
+            let _ = self.flush_active();
         }
         count
     }

@@ -18,6 +18,7 @@ publish frame, so publish in batches when you use it.
 - **Metadata**: streams, consumers and consumer positions, in the command log.
   One CRC32 per record.
 - **Messages**: one journal per shard, in 64 MB segments. One CRC32 per record.
+  A full segment is synced in the background, whatever the policy.
 - **Delayed messages**: their own journal, until they mature.
 
 A record cut in half by a crash is dropped when the broker starts; the ones

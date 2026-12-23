@@ -4,13 +4,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use arbitro_store::EntryRef;
+use arbitro_store::{replace_file, EntryRef};
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use super::journal::Waiting;
 use crate::config::FsyncPolicy;
-use crate::persistence::durable_file::replace_file;
 
 /// In front of each message's subject and payload.
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]

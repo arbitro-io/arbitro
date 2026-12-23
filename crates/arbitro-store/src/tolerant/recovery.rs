@@ -19,6 +19,33 @@ impl Record {
     fn end(&self) -> usize {
         self.offset as usize + self.data_bytes() as usize + RECORD_CRC_SIZE
     }
+
+    pub(super) fn to_idx(self) -> [u8; IDX_RECORD] {
+        let mut b = [0; IDX_RECORD];
+        b[0..8].copy_from_slice(&self.seq.to_le_bytes());
+        b[8..16].copy_from_slice(&self.ts.to_le_bytes());
+        b[16..18].copy_from_slice(&self.subj_len.to_le_bytes());
+        b[18..22].copy_from_slice(&self.payload_len.to_le_bytes());
+        b[22..26].copy_from_slice(&self.offset.to_le_bytes());
+        b[26..30].copy_from_slice(&self.subject_hash.to_le_bytes());
+        b[30..34].copy_from_slice(&self.stream_id.to_le_bytes());
+        b[34] = self.flags;
+        b
+    }
+
+    fn from_idx(b: &[u8], number: u32) -> Self {
+        Self {
+            seq: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            ts: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            subj_len: u16::from_le_bytes(b[16..18].try_into().unwrap()),
+            payload_len: u32::from_le_bytes(b[18..22].try_into().unwrap()),
+            offset: u32::from_le_bytes(b[22..26].try_into().unwrap()),
+            segment: number,
+            subject_hash: u32::from_le_bytes(b[26..30].try_into().unwrap()),
+            stream_id: u32::from_le_bytes(b[30..34].try_into().unwrap()),
+            flags: b[34],
+        }
+    }
 }
 
 impl TolerantStore {
@@ -39,11 +66,9 @@ impl TolerantStore {
         // directory): the scan goes on from where the sidecar ends.
         let mut records = self.read_idx_sidecar(first_seq, number);
         records.truncate(records.partition_point(|r| r.end() <= map.len()));
-        let mut offset = records.last().map_or(0, Record::end);
-        while let Some(record) = scan_record(&map, offset, number) {
-            offset = record.end();
-            records.push(record);
-        }
+        let end = |records: &[Record]| records.last().map_or(0, Record::end);
+        records.extend(scan_records(&map, end(&records), number));
+        let offset = end(&records);
         if map.get(offset) == Some(&MAGIC) {
             tracing::warn!(segment = first_seq, offset, "tolerant store: a record is damaged — it and what follows it in its segment are lost");
         }
@@ -58,29 +83,6 @@ impl TolerantStore {
         Ok(())
     }
 
-    /// FEAT-6: write a just-sealed segment's records as a flat sidecar, so the
-    /// next boot does not scan and checksum it.
-    pub(super) fn write_idx_sidecar(&self, number: u32, first_seq: u64) {
-        let mut buf = Vec::new();
-        for r in self.index.in_segment(number) {
-            buf.extend_from_slice(&r.seq.to_le_bytes());
-            buf.extend_from_slice(&r.ts.to_le_bytes());
-            buf.extend_from_slice(&r.subj_len.to_le_bytes());
-            buf.extend_from_slice(&r.payload_len.to_le_bytes());
-            buf.extend_from_slice(&r.offset.to_le_bytes());
-            buf.extend_from_slice(&r.subject_hash.to_le_bytes());
-            buf.extend_from_slice(&r.stream_id.to_le_bytes());
-            buf.push(r.flags);
-        }
-        if buf.is_empty() {
-            return;
-        }
-        let path = segment::idx_path(&self.base_path, first_seq);
-        if let Err(e) = fs::write(&path, &buf) {
-            tracing::warn!(error = %e, path = %path.display(), "tolerant store: failed to write .idx sidecar");
-        }
-    }
-
     /// Empty when there is none or it is malformed: the scan covers it.
     fn read_idx_sidecar(&self, first_seq: u64, number: u32) -> Vec<Record> {
         let Ok(bytes) = fs::read(segment::idx_path(&self.base_path, first_seq)) else {
@@ -89,21 +91,21 @@ impl TolerantStore {
         if bytes.len() % IDX_RECORD != 0 {
             return Vec::new();
         }
-        bytes
-            .chunks_exact(IDX_RECORD)
-            .map(|b| Record {
-                seq: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                ts: u64::from_le_bytes(b[8..16].try_into().unwrap()),
-                subj_len: u16::from_le_bytes(b[16..18].try_into().unwrap()),
-                payload_len: u32::from_le_bytes(b[18..22].try_into().unwrap()),
-                offset: u32::from_le_bytes(b[22..26].try_into().unwrap()),
-                segment: number,
-                subject_hash: u32::from_le_bytes(b[26..30].try_into().unwrap()),
-                stream_id: u32::from_le_bytes(b[30..34].try_into().unwrap()),
-                flags: b[34],
-            })
-            .collect()
+        bytes.chunks_exact(IDX_RECORD).map(|b| Record::from_idx(b, number)).collect()
     }
+}
+
+/// The records from `offset` on, up to where valid data ends.
+pub(super) fn scan_records(
+    map: &[u8],
+    mut offset: usize,
+    number: u32,
+) -> impl Iterator<Item = Record> + '_ {
+    std::iter::from_fn(move || {
+        let record = scan_record(map, offset, number)?;
+        offset = record.end();
+        Some(record)
+    })
 }
 
 /// The record at `offset`, or `None` where valid data ends: no magic byte, a

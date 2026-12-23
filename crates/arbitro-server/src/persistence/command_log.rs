@@ -11,8 +11,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
+use arbitro_store::replace_file;
+
 use crate::config::FsyncPolicy;
-use crate::persistence::durable_file::replace_file;
 
 /// Audit #10: longer than any command there is. A length beyond it is not a
 /// length, and must not be allocated.
