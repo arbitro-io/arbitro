@@ -85,7 +85,11 @@ impl CommandWorker {
         let code = match self.engine.create_consumer(cmd.config) {
             Ok(true) => {
                 for (pattern, limit) in &cmd.max_subject_inflights {
-                    let _ = self.engine.set_max_subject_inflight(stream_id, pattern, *limit);
+                    let set = self.engine.set_max_subject_inflight(stream_id, pattern, *limit);
+                    if let Err(e) = set {
+                        let stream_id = stream_id.0;
+                        tracing::error!(stream_id, limit, error = %e, "a subject limit is not kept");
+                    }
                 }
                 1
             }
