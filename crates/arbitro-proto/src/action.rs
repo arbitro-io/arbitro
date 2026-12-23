@@ -96,7 +96,7 @@ pub enum Action {
     /// Reply: RepOk on success.
     CreateCron = 0x0701,
     /// Remove a cron job by name. Body: name bytes.
-    /// Reply: RepOk.
+    /// Reply: RepOk (ref_seq = 1 if found, 0 if not found).
     DeleteCron = 0x0702,
     /// List active cron jobs. No body.
     /// Reply: RepOk with JSON array of cron definitions.

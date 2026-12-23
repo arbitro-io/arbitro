@@ -2643,12 +2643,10 @@ fn v2_delete_cron(
     registry: &ConnectionRegistry,
     cron_registry: &std::sync::Arc<crate::cron::CronRegistry>,
 ) {
-    let name = &frame[HEADER_SIZE..];
-    if cron_registry.delete(name) {
-        send_rep_ok_v2(registry, conn_id, req_seq, 0);
-    } else {
-        send_error_v2(registry, conn_id, req_seq, ErrorCode::InternalError);
-    }
+    // Workers share a cron by name, so each one that stops it after the first
+    // finds it gone. Like DeleteMessage, that is an answer and not an error.
+    let existed = cron_registry.delete(&frame[HEADER_SIZE..]);
+    send_rep_ok_v2(registry, conn_id, req_seq, u64::from(existed));
 }
 
 fn v2_list_crons(
