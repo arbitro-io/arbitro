@@ -19,6 +19,8 @@
 //! | 0x02 | DeleteStream | DeleteStreamFixed + variable (name) |
 //! | 0x03 | CreateConsumer | CreateConsumerFixed + variable (name + group + subject + limits) |
 //! | 0x04 | DeleteConsumer | DeleteConsumerAction (8B fixed) |
+//! | 0x05 | CursorUpdate | consumer_id + seq (12B fixed) |
+//! | 0x06 | ConsumerProgress | `ConsumerProgressView` |
 
 /// Command type discriminators.
 pub const CMD_CREATE_STREAM: u8 = 0x01;
@@ -27,6 +29,9 @@ pub const CMD_CREATE_CONSUMER: u8 = 0x03;
 pub const CMD_DELETE_CONSUMER: u8 = 0x04;
 /// Consumer cursor update: `[4 consumer_id LE][8 last_acked_seq LE]`.
 pub const CMD_CURSOR_UPDATE: u8 = 0x05;
+/// How far a consumer got with one set of filters. A broker that does not
+/// know it skips it, and delivers again what it would have said.
+pub const CMD_CONSUMER_PROGRESS: u8 = 0x06;
 
 /// Zero-copy view over a metadata command buffer.
 ///
@@ -124,6 +129,64 @@ pub fn build_cursor_update(consumer_id: u32, last_acked_seq: u64) -> Vec<u8> {
     body.extend_from_slice(&consumer_id.to_le_bytes());
     body.extend_from_slice(&last_acked_seq.to_le_bytes());
     build_command(CMD_CURSOR_UPDATE, &body)
+}
+
+const PROGRESS_FIXED: usize = 4 + 8 + 8;
+
+/// Build a consumer progress metadata command.
+pub fn build_consumer_progress(
+    consumer_id: u32,
+    origin: u64,
+    done: u64,
+    filters: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(PROGRESS_FIXED + filters.iter().map(|f| 2 + f.len()).sum::<usize>());
+    body.extend_from_slice(&consumer_id.to_le_bytes());
+    body.extend_from_slice(&origin.to_le_bytes());
+    body.extend_from_slice(&done.to_le_bytes());
+    for filter in filters {
+        body.extend_from_slice(&(filter.len() as u16).to_le_bytes());
+        body.extend_from_slice(filter);
+    }
+    build_command(CMD_CONSUMER_PROGRESS, &body)
+}
+
+/// View over the body of a [`CMD_CONSUMER_PROGRESS`] command:
+/// `[4 consumer_id LE][8 origin LE][8 done LE]([2 len LE][filter])*`.
+pub struct ConsumerProgressView<'a> {
+    pub consumer_id: u32,
+    /// First seq the consumer's deliver policy allowed.
+    pub origin: u64,
+    /// Everything the filters admit is finished up to here.
+    pub done: u64,
+    filters: &'a [u8],
+}
+
+impl<'a> ConsumerProgressView<'a> {
+    /// `None` when the body is not a whole record.
+    pub fn new(body: &'a [u8]) -> Option<Self> {
+        let (consumer_id, rest) = body.split_first_chunk::<4>()?;
+        let (origin, rest) = rest.split_first_chunk::<8>()?;
+        let (done, filters) = rest.split_first_chunk::<8>()?;
+        let view = Self {
+            consumer_id: u32::from_le_bytes(*consumer_id),
+            origin: u64::from_le_bytes(*origin),
+            done: u64::from_le_bytes(*done),
+            filters,
+        };
+        let named: usize = view.filters().map(|f| 2 + f.len()).sum();
+        (named == filters.len()).then_some(view)
+    }
+
+    pub fn filters(&self) -> impl Iterator<Item = &'a [u8]> {
+        let mut rest = self.filters;
+        std::iter::from_fn(move || {
+            let (len, tail) = rest.split_first_chunk::<2>()?;
+            let (filter, tail) = tail.split_at_checked(u16::from_le_bytes(*len) as usize)?;
+            rest = tail;
+            Some(filter)
+        })
+    }
 }
 
 // ── Trait — compatible with StateMachine::apply(&[u8]) ─────────────────────
@@ -242,6 +305,21 @@ mod tests {
         assert_eq!(view.command_type(), CMD_DELETE_CONSUMER);
         let dv = DeleteConsumerView::new(view.body());
         assert_eq!(dv.consumer_id(), 99);
+    }
+
+    #[test]
+    fn roundtrip_consumer_progress() {
+        for filters in [vec![], vec![b"a.>".to_vec(), b"b".to_vec()]] {
+            let cmd = build_consumer_progress(7, 3, 99, &filters);
+            let body = MetadataCommandView::new(&cmd).unwrap().body();
+            let view = ConsumerProgressView::new(body).unwrap();
+            assert_eq!((view.consumer_id, view.origin, view.done), (7, 3, 99));
+            assert_eq!(view.filters().collect::<Vec<_>>(), filters);
+            if !filters.is_empty() {
+                assert!(ConsumerProgressView::new(&body[..body.len() - 1]).is_none());
+            }
+            assert!(ConsumerProgressView::new(&body[..19]).is_none());
+        }
     }
 
     #[test]

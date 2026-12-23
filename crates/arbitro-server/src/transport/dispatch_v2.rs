@@ -341,7 +341,8 @@ async fn v2_ack_state(
             return;
         }
     };
-    let cursor = server.names().consumer_cursor(consumer_id).unwrap_or(0);
+    // 0 confirms nothing: the client keeps all it remembers.
+    let cursor = server.shard_for(seq_stream).consumer_cursor(consumer_id).await.unwrap_or(0);
     let generation = server.names().consumer_generation(consumer_id).unwrap_or(0);
     let info = server.store_for(seq_stream).lock().info();
     send_ack_state_rep_v2(
@@ -357,10 +358,7 @@ async fn v2_ack_state(
     );
 }
 
-/// AckBatch — request/reply batch ack with per-batch outcome counters.
-/// Reuses `shard.ack`'s full engine execute+cursor+persistence path;
-/// pre-counts accepted/ignored/below_retention before dispatch since
-/// `shard.ack` doesn't report per-entry outcomes.
+/// AckBatch — request/reply batch ack. The client goes by the new cursor.
 async fn v2_ack_batch(
     conn_id: u64,
     req_seq: u64,
@@ -412,14 +410,16 @@ async fn v2_ack_batch(
         }
     };
 
-    let cursor_before = server.names().consumer_cursor(consumer_id).unwrap_or(0);
+    let shard = server.shard_for(seq_stream);
+    let cursor_before = shard.consumer_cursor(consumer_id).await.unwrap_or(0);
     let low = server.store_for(seq_stream).lock().info().first_seq;
 
-    let mut accepted_entries: Vec<AckEntry> = Vec::with_capacity(seqs.len());
     let mut accepted: u32 = 0;
     let mut ignored: u32 = 0;
     let mut below_retention: u32 = 0;
-    for s in seqs {
+    // The counters only inform. The shard is told of every seq: one that was
+    // purged meanwhile may still be in flight.
+    let entry = |s: &zerocopy::little_endian::U64| {
         let seq = s.get();
         if seq <= cursor_before {
             ignored += 1;
@@ -427,19 +427,21 @@ async fn v2_ack_batch(
             below_retention += 1;
         } else {
             accepted += 1;
-            accepted_entries.push(AckEntry {
-                stream_id: seq_stream,
-                seq,
-                // This frame carries bare seqs; 0 means "unknown, scan".
-                sub_id: 0,
-            });
         }
+        AckEntry {
+            stream_id: seq_stream,
+            seq,
+            // This frame carries bare seqs; 0 means "unknown, scan".
+            sub_id: 0,
+        }
+    };
+    let entries: Vec<AckEntry> = seqs.iter().map(entry).collect();
+    let taken = shard.ack(consumer_id, conn_id, entries).await;
+    if !taken.is_ok_and(|reply| reply.rejected == 0) {
+        accepted = 0;
     }
 
-    let shard = server.shard_for(seq_stream);
-    let _ = shard.ack(consumer_id, conn_id, accepted_entries).await;
-
-    let new_cursor = server.names().consumer_cursor(consumer_id).unwrap_or(0);
+    let new_cursor = shard.consumer_cursor(consumer_id).await.unwrap_or(0);
     // still_pending: no watermark tracked yet — later server task.
     send_ack_batch_resp_v2(
         registry,

@@ -27,7 +27,8 @@ The server is the **async coordination layer** between transport and the sync en
 | Drain doorbell | `arbitro_common::Gate` |
 | Broker timers | `arbitro_common::HierarchicalTimingWheel`, tick `WHEEL_TICK_MS`. `TimingWheel` is for idempotency only. The planned replacement is `arbitro_kit::scheduler`; do not write another |
 | Channels | `arbitro_kit::{stream, route}` |
-| Lost-message counters | `common/silent_drops.rs` |
+| How far a consumer got | `shard/ledger.rs` (command worker) and `shard/drain/position.rs` (drain), both of the places in `shard/place.rs`. Saved as `arbitro_common::Progress` |
+| Frames a full writer refused | `ConnectionRegistry::dropped_frames` |
 | Reply frames | `common/reply_v2.rs` |
 
 ## CONFIG TYPE MAPPING (proto → engine)
@@ -44,11 +45,18 @@ fn map_stream_config(wire: &proto::config::StreamConfig) -> engine::catalog::Str
 | Module | Responsibility | Depends On |
 |---|---|---|
 | `shard/command.rs` | `ShardCommand` enum + reply types | `arbitro-engine` |
-| `shard/worker.rs` | `DrainWorker` + `CommandWorker`, one task each; the latter owns the engine | `arbitro-engine`, `arbitro-store` |
+| `shard/worker.rs` | `CommandWorker`: owns the engine. Its methods are spread over the modules below, by subject | `arbitro-engine`, `arbitro-store` |
+| `shard/{acks,subscriptions,handlers,lifecycle}.rs` | One method per command | `worker` |
+| `shard/deliveries.rs` | News from the drain, and what an engine change means to it | `worker`, `ledger`, `outbox` |
+| `shard/timers.rs` | Ack deadlines, delayed nacks, everything periodic | `worker` |
+| `shard/place.rs` | A *place*: where one subscriber, or one group, stands in the store | — |
+| `shard/ledger.rs`, `shard/open_seqs.rs` | Per place, what was given and is not finished | `place` |
+| `shard/outbox.rs`, `shard/snapshot.rs` | What the command worker says to the drain, in order | `drain_events`, `shared` |
+| `shard/drain/mod.rs` | `DrainWorker`: waits for the gate, runs cycles | `cycle` |
+| `shard/drain/cycle.rs` | One cycle: what is owed, who is behind, who is in step | `dispatch`, `arbitro-store` |
+| `shard/drain/dispatch.rs` | Who gets a message | `position`, `writers`, `notices`, `accumulator` |
+| `shard/drain/{position,owed}.rs` | Per place, what comes next and what has to be given again | `place` |
 | `shard/accumulator.rs` | Packs one cycle's deliveries into `RepBatch` frames | `arbitro-proto` |
-| `shard/ack_floor.rs` | Per-consumer contiguous-acked floor | — |
-| `shard/drain.rs` | `drain_read` / `drain_deliver` for the DrainWorker | `worker`, `arbitro-store` |
-| `shard/handlers.rs` | Per-command handler impls on `CommandWorker` | `worker`, `arbitro-engine` |
 | `shard/retention.rs` | Drops what a stream may not keep (age, quota, birth seq) and frees the space | `worker`, `arbitro-store` |
 | `shard/idempotency.rs` | Per-shard dedup tracker | `arbitro-engine` |
 | `shard/consumer_subjects.rs` | Drain-owned per-(consumer,subject) inflight | — |
@@ -60,7 +68,6 @@ fn map_stream_config(wire: &proto::config::StreamConfig) -> engine::catalog::Str
 | `transport/publish.rs` | HOT publish frames: quota, dedup, append. The only place a client publish enters a store | `router`, `idempotency`, `arbitro-store` |
 | `transport/registry.rs` | `ConnectionRegistry` + per-conn writer tasks | `tokio::sync`, `common::session` |
 | `transport/tls.rs` | Optional TLS acceptor | `tokio-rustls` (feature-gated) |
-| `common/silent_drops.rs` | H10 silent-drop counters (Arc<atomics>) | — |
 | `common/reply_v2.rs` | RepOk / RepError builders | `transport::registry` |
 | `common/session.rs` | `Session`, `ConnIdGen`, write-buffer cap | `tokio::sync` |
 | `persistence/command_log.rs` | Optional metadata journal | `arbitro-store` |

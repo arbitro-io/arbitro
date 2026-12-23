@@ -30,7 +30,8 @@ it. Messages are told apart by `created_at_seq`, the stream's birth seq.
 5. **Pause / Resume**: Sets `paused = true` on bindings.
    - *Invariant*: Cached on `ActiveBinding`. Paused consumers still accumulate pendings already in-flight.
 6. **Ack / Nack**: `Ack` removes pending; `Nack` flags for redelivery.
-   - *Invariant*: Client MUST echo `subject_hash`. Wrong hash = wedge.
+   - *Invariant*: An entry names its subscription (`sub_id`), or is a bare seq. A bare seq means the copy of the connection that sent it; in a group, else that of another member. Independent subscribers never answer for each other.
+   - *Invariant*: What was acked does not come back, whoever else reads the stream and whether the broker restarted or not.
 7. **Retention**: `max_age_secs`, `max_msgs`, `max_bytes`, `work_queue`. `0` is no limit.
    - *Invariant*: Delivery checks the age itself; the sweep in `shard/retention.rs` frees the space later.
    - *Invariant*: Quota check, append and eviction happen under one store lock (`transport/publish.rs`).

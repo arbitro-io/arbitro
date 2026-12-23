@@ -73,6 +73,7 @@ use parking_lot::Mutex;
 use arbitro_engine_v2::types::{ConsumerId, QueueId, StreamId, SubscriptionId};
 
 use crate::id_pool::IdPool;
+use crate::progress::{advance, Progress, Slice};
 
 /// Shared wire-id → engine-id registry.
 #[derive(Debug)]
@@ -220,9 +221,8 @@ struct Inner {
     /// Per-consumer deliver policy (0=All, 1=New, 2=ByStartSeq) + start_seq.
     /// Set at CreateConsumer time, consumed at Subscribe time for cursor positioning.
     consumer_deliver: HashMap<ConsumerId, (u8, u64), foldhash::fast::FixedState>,
-    /// Per-consumer cursor: last acked sequence number. Updated on each
-    /// ack so reconnecting consumers can resume from where they left off.
-    consumer_cursors: HashMap<ConsumerId, u64, foldhash::fast::FixedState>,
+    /// How far each consumer got. That of a group is with one of its members.
+    consumer_progress: HashMap<ConsumerId, Progress, foldhash::fast::FixedState>,
     /// Consumer ids start at 1 so `0` can keep its conventional "unset /
     /// invalid" meaning on the wire (and so client tests can sanity-check
     /// that a real id was returned). The engine indexes its per-consumer
@@ -308,7 +308,7 @@ impl Inner {
                 let _ = pool.alloc();
                 pool
             },
-            consumer_cursors: HashMap::with_capacity_and_hasher(
+            consumer_progress: HashMap::with_capacity_and_hasher(
                 PREALLOC,
                 foldhash::fast::FixedState::default(),
             ),
@@ -327,6 +327,12 @@ impl Inner {
             subscription_counts: HashMap::with_hasher(foldhash::fast::FixedState::default()),
             max_subscriptions_per_conn: 0,
         }
+    }
+
+    /// Ids are recycled: nothing may be noted for one that is free.
+    fn has_consumer(&self, id: ConsumerId) -> bool {
+        let stream = self.consumer_stream.get(id.0 as usize);
+        stream.is_some_and(|&s| s != CONSUMER_STREAM_UNSET)
     }
 }
 
@@ -851,7 +857,7 @@ impl NameRegistry {
                 *slot = CONSUMER_STREAM_UNSET;
             }
             g.consumer_deliver.remove(&removed);
-            g.consumer_cursors.remove(&removed);
+            g.consumer_progress.remove(&removed);
             let _ = g.consumer_pool.free(removed.0);
             Some(removed)
         })
@@ -916,7 +922,7 @@ impl NameRegistry {
                 *slot = CONSUMER_STREAM_UNSET;
             }
             g.consumer_deliver.remove(&id);
-            g.consumer_cursors.remove(&id);
+            g.consumer_progress.remove(&id);
             let _ = g.consumer_pool.free(id.0);
             Some(name)
         })
@@ -1130,40 +1136,42 @@ impl NameRegistry {
             .copied()
     }
 
-    // ── Consumer cursor persistence ───────────────────────────────────────
+    // ── Consumer progress ─────────────────────────────────────────────────
 
-    /// Update the persisted cursor for a consumer. Called on each ack
-    /// with the highest acked sequence number. The cursor is used on
-    /// reconnect to resume delivery from where the consumer left off.
-    pub fn set_consumer_cursor(&self, consumer: ConsumerId, last_acked_seq: u64) {
-        self.inner
-            .lock()
-            .consumer_cursors
-            .insert(consumer, last_acked_seq);
+    /// How far `consumer` got, in full: a slice that is not in `now` is
+    /// forgotten. None of the others goes back.
+    pub fn set_consumer_progress(&self, consumer: ConsumerId, mut now: Progress) {
+        let mut g = self.inner.lock();
+        if !g.has_consumer(consumer) {
+            return;
+        }
+        let before = g.consumer_progress.entry(consumer).or_default();
+        for (slice, done) in &mut now {
+            *done = before.get(slice).map_or(*done, |&known| known.max(*done));
+        }
+        *before = now;
     }
 
-    /// Look up the last acked sequence for a consumer. Returns `None`
-    /// if the consumer has never acked or has been removed.
-    pub fn consumer_cursor(&self, consumer: ConsumerId) -> Option<u64> {
-        self.inner
-            .lock()
-            .consumer_cursors
-            .get(&consumer)
-            .copied()
+    /// What one record of the command log says about it.
+    pub fn restore_consumer_progress(&self, consumer: ConsumerId, slice: Slice, done: u64) {
+        let mut g = self.inner.lock();
+        if g.has_consumer(consumer) {
+            advance(g.consumer_progress.entry(consumer).or_default(), slice, done);
+        }
     }
 
-    /// Snapshot every consumer cursor as `(consumer_id, last_acked_seq)`.
-    ///
-    /// Used by the server's periodic cursor persister to append
-    /// `CMD_CURSOR_UPDATE` records for cursors that advanced. Cold path —
-    /// one short lock, one Vec allocation per sweep.
-    pub fn consumer_cursors_snapshot(&self) -> Vec<(ConsumerId, u64)> {
-        self.inner
-            .lock()
-            .consumer_cursors
-            .iter()
-            .map(|(&id, &seq)| (id, seq))
-            .collect()
+    pub fn consumer_progress(&self, consumer: ConsumerId) -> Progress {
+        let g = self.inner.lock();
+        g.consumer_progress.get(&consumer).cloned().unwrap_or_default()
+    }
+
+    /// `(consumer, generation of its id, progress)` for all of them. Cold:
+    /// one short lock per sweep of the persister.
+    pub fn progress_snapshot(&self) -> Vec<(ConsumerId, u32, Progress)> {
+        let g = self.inner.lock();
+        let generation = |id: ConsumerId| g.consumer_pool.generation(id.0).unwrap_or(0);
+        let all = g.consumer_progress.iter();
+        all.map(|(&id, progress)| (id, generation(id), progress.clone())).collect()
     }
 }
 
@@ -1376,5 +1384,35 @@ mod tests {
         assert!(refused > 0, "past capacity the registry must refuse, not wrap");
         // A group that already has an id keeps getting it at capacity.
         assert!(r.get_or_create_queue(stream, b"job-0").is_some());
+    }
+
+    fn progress(of: &[(&str, u64)]) -> Progress {
+        let slice = |filter: &str| Slice {
+            filters: vec![filter.as_bytes().to_vec()].into(),
+            origin: 1,
+        };
+        of.iter().map(|&(filter, done)| (slice(filter), done)).collect()
+    }
+
+    #[test]
+    fn progress_goes_forward_and_ends_with_its_consumer() {
+        let r = NameRegistry::new();
+        let (stream, _) = r.get_or_create_stream(7);
+        let (id, _) = r.get_or_create_consumer(stream, b"c");
+        r.set_consumer_progress(id, progress(&[("a", 5)]));
+        assert!(r.consumer_progress(id).is_empty(), "not a consumer yet");
+
+        r.set_consumer_stream(id, stream);
+        for (slice, done) in progress(&[("a", 9), ("b", 7), ("gone", 1)]) {
+            r.restore_consumer_progress(id, slice, done);
+        }
+        r.set_consumer_progress(id, progress(&[("a", 5), ("b", 8)]));
+        assert_eq!(r.consumer_progress(id), progress(&[("a", 9), ("b", 8)]));
+
+        r.remove_consumer(stream, b"c");
+        let (again, _) = r.get_or_create_consumer(stream, b"other");
+        r.set_consumer_stream(again, stream);
+        assert_eq!(again, id, "the id is recycled");
+        assert!(r.consumer_progress(again).is_empty());
     }
 }

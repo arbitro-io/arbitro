@@ -1,0 +1,267 @@
+//! What a consumer acked never comes back to it: not after a restart, not
+//! when the shard walks its store again for another consumer.
+
+mod test_helper;
+use std::time::Duration;
+
+use arbitro_client_tokio::{Client, Message, SubscriptionHandle};
+use bytes::Bytes;
+use test_helper::{TestServer, TestServerBuilder};
+
+const QUIET: Duration = Duration::from_millis(400);
+
+async fn stream(client: &Client, name: &[u8]) -> u32 {
+    let filter = [name, b".>"].concat();
+    let resp = client.create_stream(name, &filter, 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
+    TestServer::parse_id(&resp)
+}
+
+/// Consumer `name` on `stream`, taking what `filter` admits, from the oldest.
+async fn consumer(client: &Client, stream: u32, name: &[u8], filter: &[u8], inflight: u16) -> u32 {
+    let resp = client
+        .create_consumer(stream, name, name, filter, inflight, 1, 0, 0, 30_000, 0)
+        .await
+        .unwrap();
+    TestServer::parse_id(&resp)
+}
+
+/// One message to every subject, `rounds` times over.
+async fn publish(client: &Client, rounds: u32, to: &[(u32, &[u8])]) {
+    for n in 0..rounds {
+        for &(stream, subject) in to {
+            client.publish(stream, subject, Bytes::from(n.to_string())).unwrap();
+        }
+    }
+    let &(stream, subject) = to.last().unwrap();
+    client.publish_wait(stream, subject, Bytes::from_static(b"end")).await.unwrap();
+}
+
+/// What arrives until nothing does for a while.
+async fn take_all(sub: &mut SubscriptionHandle) -> Vec<Message> {
+    let mut got = Vec::new();
+    while let Ok(Some(m)) = tokio::time::timeout(QUIET, sub.recv()).await {
+        got.push(m);
+    }
+    got
+}
+
+/// Take and ack everything there is. Returns how many.
+async fn work(sub: &mut SubscriptionHandle) -> usize {
+    let mut done = 0;
+    while let Ok(Some(m)) = tokio::time::timeout(QUIET, sub.recv()).await {
+        m.ack();
+        done += 1;
+    }
+    done
+}
+
+/// One shard, on the files in `dir`.
+async fn start(dir: &tempfile::TempDir) -> TestServer {
+    TestServerBuilder::new()
+        .data_dir(dir.path().to_str().unwrap())
+        .shard_count(1)
+        .spawn()
+        .await
+}
+
+/// Run `consumer` to the end of its stream, restart the broker, and count what
+/// it is given again.
+async fn given_again_after_a_restart(
+    subjects: &[(&[u8], &[u8])],
+    reads: &[u8],
+    filter: &[u8],
+) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = start(&dir).await;
+    let client = server.connect().await;
+    let mut to = Vec::new();
+    for &(name, subject) in subjects {
+        to.push((stream(&client, name).await, subject));
+    }
+    let at = stream(&client, reads).await;
+    publish(&client, 50, &to).await;
+    let id = consumer(&client, at, b"worker", filter, 1000).await;
+    let mut sub = client.subscribe(at, id, b"").await.unwrap();
+    let done = work(&mut sub).await;
+    assert!(done >= 50, "only {done} arrived the first time");
+    drop((sub, client));
+    server.shutdown().await;
+
+    let mut server = start(&dir).await;
+    let client = server.connect().await;
+    let id = consumer(&client, at, b"worker", filter, 1000).await;
+    let mut sub = client.subscribe(at, id, b"").await.unwrap();
+    let again = take_all(&mut sub).await.len();
+    server.shutdown().await;
+    again
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_beside_another_stream() {
+    let subjects: &[(&[u8], &[u8])] = &[(b"mine", b"mine.a"), (b"other", b"other.a")];
+    assert_eq!(given_again_after_a_restart(subjects, b"mine", b"").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_of_a_consumer_with_a_filter() {
+    let subjects: &[(&[u8], &[u8])] = &[(b"mine", b"mine.a"), (b"mine", b"mine.b")];
+    assert_eq!(given_again_after_a_restart(subjects, b"mine", b"mine.a").await, 0);
+}
+
+/// How far the shard got is not how far each consumer got.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_beside_a_consumer_that_never_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = start(&dir).await;
+    let client = server.connect().await;
+    let mine = stream(&client, b"mine").await;
+    let done = consumer(&client, mine, b"done", b"", 1000).await;
+    consumer(&client, mine, b"idle", b"", 1000).await;
+    let mut sub = client.subscribe(mine, done, b"").await.unwrap();
+    publish(&client, 50, &[(mine, b"mine.a")]).await;
+    assert_eq!(work(&mut sub).await, 51);
+    drop((sub, client));
+    server.shutdown().await;
+
+    let mut server = start(&dir).await;
+    let client = server.connect().await;
+    let done = consumer(&client, mine, b"done", b"", 1000).await;
+    let idle = consumer(&client, mine, b"idle", b"", 1000).await;
+    let mut done = client.subscribe(mine, done, b"").await.unwrap();
+    let mut idle = client.subscribe(mine, idle, b"").await.unwrap();
+    assert_eq!(work(&mut idle).await, 51);
+    assert_eq!(take_all(&mut done).await.len(), 0);
+    server.shutdown().await;
+}
+
+/// The first subscription a consumer ever has to a subject reads its history,
+/// however far another one got before the restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_and_then_a_subscription_to_something_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = start(&dir).await;
+    let client = server.connect().await;
+    let mine = stream(&client, b"mine").await;
+    let id = consumer(&client, mine, b"worker", b"", 1000).await;
+    let mut sub = client.subscribe(mine, id, b"mine.a").await.unwrap();
+    publish(&client, 50, &[(mine, b"mine.b"), (mine, b"mine.a")]).await;
+    assert_eq!(work(&mut sub).await, 51);
+    drop((sub, client));
+    server.shutdown().await;
+
+    let mut server = start(&dir).await;
+    let client = server.connect().await;
+    let id = consumer(&client, mine, b"worker", b"", 1000).await;
+    let mut other = client.subscribe(mine, id, b"mine.b").await.unwrap();
+    assert_eq!(work(&mut other).await, 50);
+    let mut same = client.subscribe(mine, id, b"mine.a").await.unwrap();
+    assert_eq!(take_all(&mut same).await.len(), 0);
+    server.shutdown().await;
+}
+
+/// Ids are recycled. What the old owner of one had acked is nothing the new
+/// one did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_with_the_id_of_a_deleted_consumer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = start(&dir).await;
+    let client = server.connect().await;
+    let mine = stream(&client, b"mine").await;
+    let old = consumer(&client, mine, b"old", b"", 1000).await;
+    let mut sub = client.subscribe(mine, old, b"").await.unwrap();
+    publish(&client, 50, &[(mine, b"mine.a")]).await;
+    assert_eq!(work(&mut sub).await, 51);
+    // Its progress is written down twice a second.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(sub);
+    client.delete_consumer(old).await.unwrap();
+    let new = consumer(&client, mine, b"new", b"", 1000).await;
+    assert_eq!(new, old, "the id was not recycled: this test proves nothing");
+    drop(client);
+    server.shutdown().await;
+
+    let mut server = start(&dir).await;
+    let client = server.connect().await;
+    let new = consumer(&client, mine, b"new", b"", 1000).await;
+    let mut sub = client.subscribe(mine, new, b"").await.unwrap();
+    assert_eq!(work(&mut sub).await, 51);
+    server.shutdown().await;
+}
+
+/// A late consumer reads from the beginning: everything is walked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_consumer_beside_a_finished_one() {
+    let mut server = TestServerBuilder::new().shard_count(1).spawn().await;
+    let client = server.connect().await;
+    let mine = stream(&client, b"mine").await;
+    let other = stream(&client, b"other").await;
+    publish(&client, 6_000, &[(mine, b"mine.a"), (other, b"other.a")]).await;
+
+    let first = consumer(&client, mine, b"first", b"", 10_000).await;
+    let mut first = client.subscribe(mine, first, b"").await.unwrap();
+    assert_eq!(work(&mut first).await, 6_000);
+
+    let late = consumer(&client, mine, b"late", b"", 10_000).await;
+    let mut late = client.subscribe(mine, late, b"").await.unwrap();
+    assert_eq!(work(&mut late).await, 6_000);
+    assert_eq!(take_all(&mut first).await.len(), 0, "acked messages came back");
+    server.shutdown().await;
+}
+
+/// Two subscriptions share a consumer, each with its own filter. What arrives
+/// for one while it is away is still owed to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_that_was_away_gets_what_it_missed() {
+    let mut server = TestServerBuilder::new().shard_count(1).spawn().await;
+    let client = server.connect().await;
+    let mine = stream(&client, b"mine").await;
+    let id = consumer(&client, mine, b"worker", b"", 1000).await;
+    let mut stays = client.subscribe(mine, id, b"mine.a").await.unwrap();
+    let leaves = client.subscribe(mine, id, b"mine.b").await.unwrap();
+    drop(leaves);
+    tokio::time::sleep(QUIET).await;
+
+    publish(&client, 50, &[(mine, b"mine.b"), (mine, b"mine.a")]).await;
+    assert_eq!(work(&mut stays).await, 51);
+    let mut back = client.subscribe(mine, id, b"mine.b").await.unwrap();
+    assert_eq!(work(&mut back).await, 50, "messages lost while it was away");
+    server.shutdown().await;
+}
+
+/// Members of a queue group with a consumer each: a message goes to one of
+/// them, also when another had no room for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_member_without_room_does_not_get_a_second_copy() {
+    let mut server = TestServerBuilder::new().shard_count(1).spawn().await;
+    let client = server.connect().await;
+    let mine = stream(&client, b"mine").await;
+    let mut members = Vec::new();
+    for (name, inflight) in [(b"slow", 1), (b"fast", 1000)] {
+        let resp = client
+            .create_consumer(mine, name, b"team", b"", inflight, 1, 0, 1, 30_000, 0)
+            .await
+            .unwrap();
+        members.push(TestServer::parse_id(&resp));
+    }
+    let mut slow = client.subscribe(mine, members[0], b"").await.unwrap();
+    let mut fast = client.subscribe(mine, members[1], b"").await.unwrap();
+    publish(&client, 200, &[(mine, b"mine.a")]).await;
+
+    let slow = tokio::spawn(async move {
+        let mut seqs = Vec::new();
+        while let Ok(Some(m)) = tokio::time::timeout(QUIET * 2, slow.recv()).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            seqs.push(m.seq);
+            m.ack();
+        }
+        seqs
+    });
+    // Not acked: they stay in flight while the slow one goes on.
+    let mut seqs: Vec<u64> = take_all(&mut fast).await.iter().map(|m| m.seq).collect();
+    seqs.extend(slow.await.unwrap());
+    let given = seqs.len();
+    seqs.sort_unstable();
+    seqs.dedup();
+    assert_eq!((given, seqs.len()), (201, 201), "(deliveries, messages)");
+    server.shutdown().await;
+}

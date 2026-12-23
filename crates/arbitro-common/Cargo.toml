@@ -12,7 +12,3 @@ foldhash          = "0.1"
 arc-swap          = { workspace = true }
 tokio             = { workspace = true }
 parking_lot       = { workspace = true }
-
-[[bench]]
-name = "consumer_cursor"
-harness = false

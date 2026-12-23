@@ -7,12 +7,15 @@ description: Shard ownership, channels, Gate, shutdown — INVIOLABLE
 `arbitro-server` is the only crate with async tasks and channels. Routing is
 `stream_id.raw() % shard_count`: every operation on a stream lands on one shard.
 
-## Each shard is two tasks (`shard/worker.rs`, spawned in `shard/router.rs`)
+## Each shard is two tasks (spawned in `shard/router.rs`)
 
 | Task | Owns | Never does |
 |---|---|---|
-| `CommandWorker` | `ArbitroEngine`, bindings, ack floors, the timing wheel, DLQ counts | deliver frames |
-| `DrainWorker` | `DrainScratch`, per-(consumer, subject) inflight | touch the engine or the command channel |
+| `CommandWorker` (`shard/worker.rs`) | `ArbitroEngine`, bindings, `Ledger`, `Outbox`, the timing wheel, nack counts | deliver frames |
+| `DrainWorker` (`shard/drain/`) | `Positions`, `Writers`, open frames, per-(consumer, subject) inflight | touch the engine or the command channel |
+
+There is no cursor of the shard. Each subscriber stands at its own *place*
+(`shard/place.rs`): nothing one of them does moves another.
 
 What a task owns is a plain field. No `Arc<Engine>`, no lock around the engine,
 no accessor or `Option` standing in for a field. If something cannot be
@@ -33,8 +36,14 @@ lock and then rings the Gate.
 
 - Commands use `send().await`. A full channel blocks the sender on purpose:
   never `try_send` to drop a command, never raise the capacity to hide slowness.
-- A refused `try_send` on either ring must be handled or counted in
-  `SilentDrops`. It is never discarded.
+- Nothing said on either ring may be lost: a message nobody accounts for is
+  never given again. The drain waits for room (`drain/notices.rs`), the command
+  worker keeps what does not fit, in order (`outbox.rs`).
+- A snapshot is published only when everything said before it is in the ring,
+  and the drain loads it before it empties the ring. Both orders matter.
+- The drain sends its notices before the frames: an ack never overtakes the
+  news of what it acks. A command that reads what is in flight calls
+  `drain_notifications()` first.
 - Never shard → shard. The router never buffers and never reads payloads.
 
 ## Gate (`arbitro_common::Gate`)
@@ -42,11 +51,12 @@ lock and then rings the Gate.
 An `AtomicBool` plus `tokio::sync::Notify`. No threads, no worker registration.
 
 - `release()` rings it: every append (publish, delayed, replication) and every
-  command that can unblock a delivery (ack, nack, bind, resume, rewind).
+  command that can unblock a delivery (ack, nack, bind, resume). The command
+  worker rings it in one spot, `tell_drain`, when there is news.
 - `acquire().await` waits at 0% CPU. No spin loops.
-- `lock()` closes it. **Only the drain closes it**, and only after a cycle that
-  found nothing to deliver. Everyone else only rings.
-- Release after an ack or nack only if work was accepted or requeued.
+- `lock()` closes it. **Only the drain closes it**, at the top of a cycle and
+  before it reads anything, `running` included: whoever opens it later wrote
+  first. Everyone else only rings.
 
 ## Shutdown
 

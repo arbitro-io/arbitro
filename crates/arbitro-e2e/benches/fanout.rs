@@ -6,9 +6,7 @@
 //!   - pub/sub : subscribe first (DeliverPolicy::New), publish after →
 //!               live drain with all N consumers in the snapshot.
 //!   - replay  : publish first, then one consumer joins with
-//!               DeliverPolicy::All → drain walks the backlog. Single
-//!               consumer because the shard rewinds the global cursor on
-//!               every subscribe.
+//!               DeliverPolicy::All → drain walks the backlog.
 //!   - single  : one `publish()` per message.
 //!   - batch   : `publish_batch(BATCH_SIZE)`.
 //!

@@ -11,7 +11,6 @@ use arbitro_engine_v2::types::*;
 use arbitro_engine_v2::{ConsumerStateSnapshot, EngineMetrics, MetricsSnapshot};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::common::Gate;
 use crate::shard::command::*;
 
 /// Async handle to a shard worker.
@@ -19,8 +18,6 @@ use crate::shard::command::*;
 pub struct ShardHandle {
     shard_id: u32,
     tx: mpsc::Sender<ShardCommand>,
-    /// Released on shutdown, so that a parked drain sees it.
-    gate: Arc<Gate>,
     /// Shared metrics — read directly via atomic loads (F9), no shard round-trip.
     metrics: Arc<EngineMetrics>,
 }
@@ -29,13 +26,11 @@ impl ShardHandle {
     pub fn new(
         shard_id: u32,
         tx: mpsc::Sender<ShardCommand>,
-        gate: Arc<Gate>,
         metrics: Arc<EngineMetrics>,
     ) -> Self {
         Self {
             shard_id,
             tx,
-            gate,
             metrics,
         }
     }
@@ -270,23 +265,6 @@ impl ShardHandle {
         rx.await.map_err(|_| SendError::SHARD_DOWN)
     }
 
-    // ── Bind ────────────────────────────────────────────────────────────
-
-    pub async fn bind(
-        &self,
-        connection_id: ConnectionId,
-        subscription_id: SubscriptionId,
-    ) -> Result<(), SendError> {
-        let (tx, rx) = oneshot::channel();
-        self.send(ShardCommand::Bind(BindCmd {
-            connection_id,
-            subscription_id,
-            reply: tx,
-        }))
-        .await?;
-        rx.await.map_err(|_| SendError::SHARD_DOWN)
-    }
-
     // ── Query ───────────────────────────────────────────────────────────
 
     pub async fn list_streams(&self) -> Result<ListStreamsReply, SendError> {
@@ -343,6 +321,17 @@ impl ShardHandle {
         rx.await.map_err(|_| SendError::SHARD_DOWN)
     }
 
+    /// Up to which seq everything this consumer was given is finished.
+    pub async fn consumer_cursor(&self, consumer_id: ConsumerId) -> Result<u64, SendError> {
+        let (tx, rx) = oneshot::channel();
+        self.send(ShardCommand::ConsumerCursor(ConsumerCursorCmd {
+            consumer_id,
+            reply: tx,
+        }))
+        .await?;
+        rx.await.map_err(|_| SendError::SHARD_DOWN)
+    }
+
     // ── Admin ───────────────────────────────────────────────────────────
 
     pub async fn pause_consumer(&self, consumer_id: ConsumerId) -> Result<bool, SendError> {
@@ -382,9 +371,9 @@ impl ShardHandle {
         rx.await.map_err(|_| SendError::SHARD_DOWN)
     }
 
-    pub fn send_shutdown(&self) {
-        let _ = self.tx.try_send(ShardCommand::Shutdown);
-        self.gate.release();
+    /// Waits for room: the shard still has to write down where everybody is.
+    pub async fn send_shutdown(&self) -> Result<(), SendError> {
+        self.send(ShardCommand::Shutdown).await
     }
 }
 

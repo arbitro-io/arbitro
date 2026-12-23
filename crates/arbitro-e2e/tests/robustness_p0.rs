@@ -4,9 +4,8 @@
 //! * F1 — blind inflight decrement on ack: a double-ack drives the shared
 //!   consumer/queue inflight counter below zero, wrapping to ~u32::MAX and
 //!   permanently wedging the consumer (audit 2.2 P0-2, invariant A4).
-//! * F2 — phantom inflight on redelivery: the drain increments the shared
-//!   inflight per delivery with no dedup while the engine skips already
-//!   pending seqs (ROB-12), so a cursor rewind permanently leaks capacity
+//! * F2 — phantom inflight on redelivery: giving a message again that was
+//!   still pending counted it twice, and one ack took back only one of them
 //!   (audit 2.2 P0-1, invariant A3).
 //! * F3 — consumer ack cursors are never written to the command log, so a
 //!   full broker restart replays fully-acked history (audit 2.4 P1,
@@ -88,11 +87,9 @@ async fn double_ack_does_not_wedge_consumer() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// With max_inflight = 8: deliver 6, ack the two lowest, nack the third.
-/// The nack rewinds the shard cursor, and the drain re-walks the window —
-/// redelivering seqs that are STILL pending (unacked tail). The drain
-/// increments the shared inflight for each redelivery, but the engine's
-/// ROB-12 dedup skips re-adding them, so acking everything once leaves a
-/// permanent phantom inflight and the consumer loses capacity forever.
+/// Only that one comes again. Seqs that are STILL pending (the unacked tail)
+/// do not: counted twice and acked once, they would leave a permanent phantom
+/// inflight and the consumer would lose capacity forever.
 ///
 /// After settling (every seq acked exactly once, engine pending empty),
 /// a burst of 8 unacked deliveries must fit in max_inflight = 8.
@@ -138,8 +135,7 @@ async fn redelivery_does_not_leak_inflight_capacity() {
     }
     initial.sort_by_key(|m| m.seq);
 
-    // Ack the two lowest seqs, nack the third. The rewind re-walks the
-    // still-pending tail (the three highest seqs).
+    // Ack the two lowest seqs, nack the third. The three highest stay pending.
     let mut acked: HashSet<u64> = HashSet::new();
     initial[0].ack();
     acked.insert(initial[0].seq);

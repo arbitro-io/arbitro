@@ -1,8 +1,7 @@
 //! Reproduction for the "temporal isolation" gap flagged by the robustness
-//! audit (Part B): the shard has ONE shared drain cursor and no per-consumer
-//! delivery floor, so a late-joining consumer with DeliverPolicy::All rewinds
-//! the shard cursor and re-delivers already-acked messages to EVERY sibling
-//! consumer on the shard — not just to the late joiner.
+//! audit (Part B): a late-joining consumer with DeliverPolicy::All made the
+//! shard re-deliver already-acked messages to EVERY sibling consumer — not
+//! just to the late joiner.
 //!
 //! Two tests:
 //!   1. `distinct_names_each_get_own_copy` — the WORKING invariant (both
@@ -10,8 +9,7 @@
 //!      queues, each receives its own full copy. This must PASS.
 //!   2. `late_join_all_does_not_redeliver_to_acked_sibling` — the GAP: A acks
 //!      everything, then sibling B late-joins with DeliverPolicy::All; A must
-//!      NOT receive any already-acked message again. If the gap is real, this
-//!      assertion FAILS.
+//!      NOT receive any already-acked message again.
 
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
@@ -112,11 +110,8 @@ async fn distinct_names_each_get_own_copy() {
 /// THE GAP (now closed): after A acks everything, sibling B late-joins with
 /// DeliverPolicy::All. A must NOT be re-delivered its already-acked messages.
 ///
-/// Fixed by the per-consumer contiguous-acked floor
-/// (`arbitro-server/src/shard/ack_floor.rs` + the floor check in
-/// `dispatch_recipients`): B's rewind still replays the store, but the drain
-/// skips every seq at or below A's floor. See ROBUSTNESS_AUDIT.md Part B
-/// (D5 / A7 temporal isolation).
+/// Each stands at a place of its own (`arbitro-server/src/shard/place.rs`).
+/// See ROBUSTNESS_AUDIT.md Part B (D5 / A7 temporal isolation).
 #[tokio::test(flavor = "multi_thread")]
 async fn late_join_all_does_not_redeliver_to_acked_sibling() {
     let mut server = TestServerBuilder::new().spawn().await;
@@ -278,8 +273,8 @@ async fn deliver_new_skips_an_undrained_backlog() {
 /// the create record carries the stamped floor (not the client's
 /// start_seq) and recovery restores it (AUDIT-6b). The idempotent re-join
 /// after the restart must keep the recovered stamp, not re-stamp at
-/// re-join time. If the floor were lost, the subscribe-time rewind would
-/// replay the entire pre-creation history.
+/// re-join time. If the floor were lost, it would get the entire pre-creation
+/// history.
 #[tokio::test(flavor = "multi_thread")]
 async fn deliver_new_floor_survives_restart() {
     let dir = tempfile::tempdir().unwrap();

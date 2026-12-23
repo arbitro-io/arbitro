@@ -163,10 +163,8 @@ struct Inner {
     /// channel allocated `CONN_WRITE_CAP` (4096) regardless of
     /// `ARBITRO_WRITE_BUFFER_CAP`. Now honoured at `register()` time.
     write_buffer_cap: usize,
-    /// H10: counter bumped every time an `enqueue()` dropped a frame
-    /// because the per-connection mpsc was full. Optional so tests can
-    /// continue to construct a registry without wiring it up.
-    silent_drops: Option<Arc<crate::common::SilentDrops>>,
+    /// H10: frames for connections that had no room or were just closed.
+    dropped_frames: AtomicU64,
     /// SEC-6: per-connection_id creation counters for streams,
     /// consumers, and crons. Entries are created lazily on first use
     /// and removed in `remove()`.
@@ -189,7 +187,7 @@ impl ConnectionRegistry {
                 conn_id_gen: ConnIdGen::new(),
                 clock: parking_lot::RwLock::new(None),
                 write_buffer_cap: cap,
-                silent_drops: None,
+                dropped_frames: AtomicU64::new(0),
                 quotas: parking_lot::Mutex::new(HashMap::with_hasher(
                     foldhash::fast::FixedState::default(),
                 )),
@@ -251,16 +249,9 @@ impl ConnectionRegistry {
         *counter = counter.saturating_sub(1);
     }
 
-    /// H10: wire the silent-drop counters. Called by the server after
-    /// construction so the registry can bump `conn_write` on every
-    /// dropped outbound frame.
-    pub fn set_silent_drops(&mut self, sd: Arc<crate::common::SilentDrops>) {
-        // We hold the only Arc<Inner> at this point (called from
-        // `ArbitroServer::new` before any clone). Use `get_mut` for a
-        // safe in-place update.
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.silent_drops = Some(sd);
-        }
+    /// H10: how many outbound frames were dropped since the broker started.
+    pub fn dropped_frames(&self) -> u64 {
+        self.inner.dropped_frames.load(Relaxed)
     }
 
     /// Wire a shared millisecond clock so `touch` / sweeps avoid a
@@ -494,12 +485,7 @@ impl ConnectionRegistry {
                 None => return false,
             }
         };
-        // H10: count every dropped frame so operators see the
-        // slow-consumer signal in the metrics line instead of guessing
-        // from broken application logs.
-        if let Some(sd) = &self.inner.silent_drops {
-            sd.inc_conn_write();
-        }
+        self.inner.dropped_frames.fetch_add(1, Relaxed);
         // ROB-22: a full outbound queue means the peer isn't draining —
         // further frames would silently pile up and get dropped one by
         // one, hiding how far behind the connection actually is. Close
@@ -532,7 +518,7 @@ async fn conn_writer_task(
     let mut buf = Vec::new();
     let mut err = false;
     while let Some(first) = rx.recv().await {
-        let Ok(frames) = write_queued(first, &mut rx, &mut w, &mut buf, conn_id).await else {
+        let Ok(frames) = write_queued(first, &mut rx, &mut w, &mut buf).await else {
             // M8: signal the drain path that this connection is dead.
             tracing::debug!(conn_id, "socket write failed");
             write_failed.store(true, Relaxed);
@@ -560,17 +546,10 @@ async fn write_queued(
     rx: &mut mpsc::Receiver<Bytes>,
     w: &mut ConnWriter,
     buf: &mut Vec<u8>,
-    conn_id: u64,
 ) -> std::io::Result<u64> {
     let mut frames = 0;
     let mut next = Some(first);
     while let Some(frame) = next {
-        // The last point the broker owns these bytes. `[FLUSH-OK]` says the
-        // drain handed a frame to this channel; this says it is on its way
-        // to the socket.
-        if crate::shard::drain::chaos_debug() {
-            eprintln!("[SOCKET-WRITE] conn={conn_id} len={}", frame.len());
-        }
         let alone = frame.len() >= WRITE_ALONE_BYTES;
         if !buf.is_empty() && (alone || buf.len() + frame.len() > COALESCE_BYTES) {
             w.write_all(buf).await?;
@@ -610,14 +589,32 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
 
-    /// Joined, written alone or split across writes, the peer reads the bytes
-    /// in the order they were queued.
-    #[tokio::test]
-    async fn joined_frames_keep_their_order_and_bytes() {
+    async fn connected() -> (tokio::net::TcpStream, ConnWriter) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let connecting = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
         let (peer, accepted) = tokio::join!(connecting, listener.accept());
         let (_, writer) = accepted.unwrap().0.into_split();
+        (peer.unwrap(), ConnWriter::Plain(writer))
+    }
+
+    /// The shards have clones of the registry before the server is set up.
+    #[tokio::test]
+    async fn a_frame_without_room_is_counted_and_closes_the_connection() {
+        let registry = ConnectionRegistry::new(MIN_WRITE_BUFFER_CAP);
+        let clone = registry.clone();
+        let (_peer, writer) = connected().await;
+        let conn = registry.register(writer);
+        // The writer task does not run in between: nothing is taken out.
+        let sent = (0..).take_while(|_| clone.send_bytes(conn, Bytes::from_static(b"x")));
+        assert_eq!(sent.count(), MIN_WRITE_BUFFER_CAP);
+        assert_eq!((registry.dropped_frames(), registry.active_count()), (1, 0));
+    }
+
+    /// Joined, written alone or split across writes, the peer reads the bytes
+    /// in the order they were queued.
+    #[tokio::test]
+    async fn joined_frames_keep_their_order_and_bytes() {
+        let (mut peer, mut w) = connected().await;
 
         let sizes = [1, WRITE_ALONE_BYTES, 9, WRITE_ALONE_BYTES - 1, 5]
             .into_iter()
@@ -632,13 +629,12 @@ mod tests {
         }
         drop(tx);
 
-        let writing = async {
-            let mut w = ConnWriter::Plain(writer);
+        // The socket goes with it: the peer reads until it is closed.
+        let writing = async move {
             let first = rx.recv().await.unwrap();
-            write_queued(first, &mut rx, &mut w, &mut Vec::new(), 1).await
+            write_queued(first, &mut rx, &mut w, &mut Vec::new()).await
         };
         let mut wire = Vec::new();
-        let mut peer = peer.unwrap();
         let (frames, read) = tokio::join!(writing, peer.read_to_end(&mut wire));
         assert_eq!(frames.unwrap(), 12);
         assert_eq!(read.unwrap(), expected.len());

@@ -1,44 +1,39 @@
 //! `retire_binding` primitive — shared by `delete_stream`,
-//! `delete_consumer`, `mark_connection_dead`.
+//! `delete_consumer`, `mark_connection_dead` and `unsubscribe`.
 //!
 //! Level 7 — depends on context, catalog, inflight.
-//!
-//! Walks the binding's `pending` map, decrements consumer/queue
-//! inflight counters, emits each pending `(consumer, subject_hash)` so
-//! the server can release its drain-side `ConsumerSubjects` slot,
-//! removes the binding from catalog indices, emits `bindings_retired`
-//! in `DeltaEvents`.
 
 use crate::context::EngineContext;
-use crate::events::DeltaEvents;
+use crate::events::{DeltaEvents, Released};
 use crate::types::BindingId;
 
-/// Retire a single binding: release inflight credits for all pending
-/// entries, remove from catalog indices, emit event.
-pub fn retire_binding(ctx: &mut EngineContext, binding_id: BindingId, events: &mut DeltaEvents) {
-    // Catalog removes the binding from all maps/indices and returns it.
+/// Take a binding out of the catalog and release what it held in flight.
+/// Its subscription stays, ready for another connection.
+pub fn unbind(ctx: &mut EngineContext, binding_id: BindingId, events: &mut DeltaEvents) {
     let Some(binding) = ctx.catalog.retire_binding(binding_id, events) else {
         return;
     };
-
-    // Release inflight for every pending entry on this binding.
-    let consumer_raw = binding.consumer_id.raw();
-    let queue_raw = binding.queue_id.raw();
-    let released = binding.pending.len() as u32;
     for pending in binding.pending.values() {
-        events
-            .subject_hashes_acked
-            .push((consumer_raw, pending.subject_hash, pending.seq));
-        events.pending_seqs_released.push(pending.seq);
-        ctx.inflight.dec_pending(consumer_raw, queue_raw);
+        events.released.push(Released {
+            binding_id,
+            consumer_id: binding.consumer_id,
+            queue_id: binding.queue_id,
+            subject_hash: pending.subject_hash,
+            seq: pending.seq,
+        });
+        ctx.inflight
+            .dec_pending(binding.consumer_id.raw(), binding.queue_id.raw());
     }
-    // Report the release so the server can mirror it into its atomic
-    // counters. The engine's own count is now correct; the server's is
-    // not until it applies this. See `DeltaEvents::inflight_released`.
-    if released > 0 {
-        events
-            .inflight_released
-            .push((consumer_raw, queue_raw, released));
+}
+
+/// `unbind`, and forget the subscription too: whoever comes back subscribes
+/// under a new id, so its match entries would be walked for nothing.
+pub fn retire_binding(ctx: &mut EngineContext, binding_id: BindingId, events: &mut DeltaEvents) {
+    let subscription = ctx.catalog.binding(binding_id).map(|b| b.subscription_id);
+    unbind(ctx, binding_id, events);
+    if let Some(id) = subscription {
+        // Absent only when the subscription was never registered: nothing to forget.
+        let _ = ctx.catalog.remove_subscription_entity(id);
     }
 }
 

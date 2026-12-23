@@ -1,17 +1,13 @@
 //! Invariant: a consumer receives its ENTIRE backlog, whatever its sibling
 //! consumers on the same shard were doing when it subscribed.
 //!
-//! The drain cursor is shared per shard, not per stream. One walk feeds every
-//! stream that shard owns, and `process_drain_entry` skips entries belonging
-//! to a stream with no demand. Whether that skip is allowed to move the shared
-//! cursor is the whole question: if it is, entries of a not-yet-subscribed
-//! stream are stepped over and only a later rewind can recover them. These
-//! tests pin the observable contract — every message published before a
-//! consumer existed still reaches it — so a regression shows up as a short
-//! count instead of a hung benchmark.
+//! One walk of the store feeds every stream of a shard, and steps over what is
+//! for nobody yet. These tests pin the observable contract — every message
+//! published before a consumer existed still reaches it — so a regression
+//! shows up as a short count instead of a hung benchmark.
 //!
 //! Every scenario runs on `shard_count(1)` so all streams provably share one
-//! cursor. With the default shard count the streams hash across shards and the
+//! store. With the default shard count the streams hash across shards and the
 //! interaction under test may not be exercised at all.
 //!
 //! A stalled drain is observed as a per-message receive timeout, never as a
@@ -314,9 +310,8 @@ async fn backlog_is_complete_when_all_consumers_subscribe_together() {
 }
 
 /// The siblings join WHILE the first consumer's walk is already in flight.
-/// This is the interleaving the shared cursor is most exposed to: the walk is
-/// mid-store, three of four streams still have zero demand, and their entries
-/// are being skipped as the cursor moves.
+/// This is the interleaving a walk is most exposed to: it is mid-store, three
+/// of four streams still have zero demand, and their entries are stepped over.
 #[tokio::test(flavor = "multi_thread")]
 async fn backlog_is_complete_when_siblings_join_mid_walk() {
     let fx = fixture("midwalk", Setup::invariant()).await;
@@ -356,9 +351,9 @@ async fn backlog_is_complete_when_siblings_join_mid_walk() {
     drop(fx);
 }
 
-/// Every join rewinds the walk the previous one started, so each subscribe
-/// lands on a running drain. A drain that takes the rewind but not yet the new
-/// binding steps over one feed window, and the joiner ends that much short.
+/// Every subscribe lands on a running drain. One that starts to walk before it
+/// has the new binding steps over what it reads, and the joiner ends that much
+/// short.
 #[tokio::test(flavor = "multi_thread")]
 async fn backlog_is_complete_for_consumers_joining_a_running_drain() {
     // Ten per connection: a client can lease 12 producers at once, and one more
@@ -398,8 +393,8 @@ async fn backlog_is_complete_for_consumers_joining_a_running_drain() {
 }
 
 /// Strictly sequential late joiners: each consumer subscribes only after the
-/// previous one has drained everything, so the cursor has already reached the
-/// end of the store — every join must rewind it back.
+/// previous one has drained everything, so the drain has already reached the
+/// end of the store — every join has to start over for itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn backlog_is_complete_for_sequential_late_joiners() {
     let fx = fixture("sequential", Setup::invariant()).await;

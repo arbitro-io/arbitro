@@ -12,9 +12,10 @@
 use std::sync::atomic::Ordering;
 
 use crate::catalog::Pending;
-use crate::command::{Command, DropReason};
+use crate::command::{AckEntry, Command, DeliveredEntry, DropReason};
 use crate::context::EngineContext;
-use crate::events::DeltaEvents;
+use crate::events::{DeltaEvents, Released};
+use crate::types::{BindingId, ConnectionId, ConsumerId, QueueId};
 
 /// Dispatch a single command. Returns events for the worker.
 ///
@@ -22,7 +23,6 @@ use crate::events::DeltaEvents;
 #[inline]
 pub fn apply(ctx: &mut EngineContext, cmd: &Command<'_>) -> DeltaEvents {
     let mut events = DeltaEvents::default();
-    let m = &ctx.metrics;
 
     match *cmd {
         Command::Delivered {
@@ -30,44 +30,10 @@ pub fn apply(ctx: &mut EngineContext, cmd: &Command<'_>) -> DeltaEvents {
             entries,
             ..
         } => {
-            m.claim_entries_delivered
+            ctx.metrics
+                .claim_entries_delivered
                 .fetch_add(entries.len() as u64, Ordering::Relaxed);
-
-            // Get binding metadata before mutating.
-            let meta = ctx
-                .catalog
-                .binding(binding_id)
-                .map(|b| (b.consumer_id.raw(), b.queue_id.raw(), b.fire_and_forget));
-
-            if let Some((consumer_raw, queue_raw, fire_and_forget)) = meta {
-                // Fire-and-forget bindings (AckPolicy::None) skip inflight
-                // tracking and pending list — acks never arrive, so the
-                // Vec would grow unbounded (500k × 16B = 8MB) causing
-                // cache pollution and realloc spikes. retire_binding is
-                // a correct no-op when pending is empty and inflight = 0.
-                if !fire_and_forget {
-                    if let Some(binding) = ctx.catalog.binding_mut(binding_id) {
-                        for entry in entries.iter() {
-                            // ROB-12: skip if this seq is already pending on
-                            // this binding — avoids a duplicate entry (and a
-                            // duplicate inflight increment) on redelivery.
-                            if binding.pending.contains_key(&entry.seq) {
-                                continue;
-                            }
-                            binding.pending.insert(
-                                entry.seq,
-                                Pending {
-                                    seq: entry.seq,
-                                    subject_hash: entry.subject_hash,
-                                    deliveries: 1,
-                                    _pad: 0,
-                                },
-                            );
-                            ctx.inflight.inc_pending(consumer_raw, queue_raw);
-                        }
-                    }
-                }
-            }
+            delivered(ctx, binding_id, entries);
         }
 
         Command::Ack {
@@ -75,63 +41,11 @@ pub fn apply(ctx: &mut EngineContext, cmd: &Command<'_>) -> DeltaEvents {
             consumer_id,
             entries,
         } => {
+            let missing = release(ctx, conn_id, consumer_id, entries, &mut events);
+            let m = &ctx.metrics;
             m.ack_accepted
                 .fetch_add(entries.len() as u64, Ordering::Relaxed);
-
-            // F3+F4: SmallVec<[BindingId; 4]> — most consumers have 1-3 bindings,
-            // avoids a heap alloc per ack batch.
-            let binding_ids: smallvec::SmallVec<[crate::types::BindingId; 4]> =
-                smallvec::SmallVec::from_slice(ctx.catalog.bindings_for_consumer(consumer_id));
-            let mut matched = 0u64;
-            for ack in entries.iter() {
-                // Named entry: (connection, subscription) is a key, so the
-                // binding comes back in one hash. Nothing else in this arm
-                // can reach a binding the connection does not own.
-                if ack.sub_id != 0 {
-                    if let Some(bid) = ctx.catalog.binding_id_for_subscription(conn_id, ack.sub_id)
-                    {
-                        if let Some(binding) = ctx.catalog.binding_mut(bid) {
-                            if binding.stream_id == ack.stream_id {
-                                if let Some(pending) = binding.pending.remove(&ack.seq) {
-                                    let queue_raw = binding.queue_id.raw();
-                                    events.subject_hashes_acked.push((
-                                        consumer_id.raw(),
-                                        pending.subject_hash,
-                                        pending.seq,
-                                    ));
-                                    ctx.inflight.dec_pending(consumer_id.raw(), queue_raw);
-                                    matched += 1;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                // Unnamed entry (`AckBatchReq`, broker-side auto-nack).
-                // Invariant: each entry is matched at most once across bindings.
-                for &bid in &binding_ids {
-                    if let Some(binding) = ctx.catalog.binding_mut(bid) {
-                        if binding.stream_id != ack.stream_id {
-                            continue;
-                        }
-                        if let Some(pending) = binding.pending.remove(&ack.seq) {
-                            let queue_raw = binding.queue_id.raw();
-                            events.subject_hashes_acked.push((
-                                consumer_id.raw(),
-                                pending.subject_hash,
-                                pending.seq,
-                            ));
-                            ctx.inflight.dec_pending(consumer_id.raw(), queue_raw);
-                            matched += 1;
-                            break;
-                        }
-                    }
-                }
-            }
-            let not_found = entries.len() as u64 - matched;
-            if not_found > 0 {
-                m.ack_not_found.fetch_add(not_found, Ordering::Relaxed);
-            }
+            m.ack_not_found.fetch_add(missing, Ordering::Relaxed);
         }
 
         Command::Nack {
@@ -139,79 +53,28 @@ pub fn apply(ctx: &mut EngineContext, cmd: &Command<'_>) -> DeltaEvents {
             consumer_id,
             entries,
         } => {
+            let missing = release(ctx, conn_id, consumer_id, entries, &mut events);
+            let m = &ctx.metrics;
             m.nack_accepted
                 .fetch_add(entries.len() as u64, Ordering::Relaxed);
-
-            // Release inflight — redelivery handled by drain.
-            let binding_ids: smallvec::SmallVec<[crate::types::BindingId; 4]> =
-                smallvec::SmallVec::from_slice(ctx.catalog.bindings_for_consumer(consumer_id));
-            let mut matched = 0u64;
-            for ack in entries.iter() {
-                // Named entry: (connection, subscription) is a key, so the
-                // binding comes back in one hash. Nothing else in this arm
-                // can reach a binding the connection does not own.
-                if ack.sub_id != 0 {
-                    if let Some(bid) = ctx.catalog.binding_id_for_subscription(conn_id, ack.sub_id)
-                    {
-                        if let Some(binding) = ctx.catalog.binding_mut(bid) {
-                            if binding.stream_id == ack.stream_id {
-                                if let Some(pending) = binding.pending.remove(&ack.seq) {
-                                    let queue_raw = binding.queue_id.raw();
-                                    events.subject_hashes_acked.push((
-                                        consumer_id.raw(),
-                                        pending.subject_hash,
-                                        pending.seq,
-                                    ));
-                                    ctx.inflight.dec_pending(consumer_id.raw(), queue_raw);
-                                    matched += 1;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-                // Unnamed entry (`AckBatchReq`, broker-side auto-nack).
-                // Invariant: each entry is matched at most once across bindings.
-                for &bid in &binding_ids {
-                    if let Some(binding) = ctx.catalog.binding_mut(bid) {
-                        if binding.stream_id != ack.stream_id {
-                            continue;
-                        }
-                        if let Some(pending) = binding.pending.remove(&ack.seq) {
-                            let queue_raw = binding.queue_id.raw();
-                            events.subject_hashes_acked.push((
-                                consumer_id.raw(),
-                                pending.subject_hash,
-                                pending.seq,
-                            ));
-                            ctx.inflight.dec_pending(consumer_id.raw(), queue_raw);
-                            matched += 1;
-                            break;
-                        }
-                    }
-                }
-            }
-            let not_found = entries.len() as u64 - matched;
-            if not_found > 0 {
-                m.nack_not_found.fetch_add(not_found, Ordering::Relaxed);
-            }
+            m.nack_not_found.fetch_add(missing, Ordering::Relaxed);
         }
 
         Command::PublishAccepted { .. } => {
-            m.publish_entries_accepted.fetch_add(1, Ordering::Relaxed);
+            ctx.metrics
+                .publish_entries_accepted
+                .fetch_add(1, Ordering::Relaxed);
         }
 
-        Command::Tombstone { reason, .. } => match reason {
-            DropReason::Expired => {
-                m.entries_expired.fetch_add(1, Ordering::Relaxed);
-            }
-            DropReason::Tombstoned => {
-                m.entries_tombstoned.fetch_add(1, Ordering::Relaxed);
-            }
-            DropReason::NoSubscribers => {
-                m.publish_no_match.fetch_add(1, Ordering::Relaxed);
-            }
-        },
+        Command::Tombstone { reason, .. } => {
+            let m = &ctx.metrics;
+            let counter = match reason {
+                DropReason::Expired => &m.entries_expired,
+                DropReason::Tombstoned => &m.entries_tombstoned,
+                DropReason::NoSubscribers => &m.publish_no_match,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     events
@@ -225,4 +88,112 @@ pub fn apply_batch(ctx: &mut EngineContext, cmds: &[Command<'_>]) -> DeltaEvents
         events.merge(apply(ctx, cmd));
     }
     events
+}
+
+/// Put `entries` in flight on `binding_id`. A fire-and-forget binding holds
+/// nothing: its acks never arrive.
+#[inline]
+fn delivered(ctx: &mut EngineContext, binding_id: BindingId, entries: &[DeliveredEntry]) {
+    let Some(binding) = ctx.catalog.binding_mut(binding_id) else {
+        return;
+    };
+    if binding.fire_and_forget {
+        return;
+    }
+    let (consumer, queue) = (binding.consumer_id.raw(), binding.queue_id.raw());
+    for entry in entries {
+        // ROB-12: a seq already in flight here is not in flight twice.
+        if binding.pending.contains_key(&entry.seq) {
+            continue;
+        }
+        binding.pending.insert(
+            entry.seq,
+            Pending {
+                seq: entry.seq,
+                subject_hash: entry.subject_hash,
+                round: entry.round,
+            },
+        );
+        ctx.inflight.inc_pending(consumer, queue);
+    }
+}
+
+/// Take `entries` out of flight. Returns how many were not in flight.
+#[inline]
+fn release(
+    ctx: &mut EngineContext,
+    conn_id: ConnectionId,
+    consumer_id: ConsumerId,
+    entries: &[AckEntry],
+    events: &mut DeltaEvents,
+) -> u64 {
+    // F3+F4: most consumers have 1-3 bindings, no heap alloc per ack batch.
+    let mut holders: smallvec::SmallVec<[BindingId; 4]> = smallvec::SmallVec::new();
+    if entries.iter().any(|e| e.sub_id == 0) {
+        bare_holders(ctx, conn_id, consumer_id, &mut holders);
+    }
+    let before = events.released.len();
+    for entry in entries {
+        if entry.sub_id != 0 {
+            // (connection, subscription) is a key: no way to reach a binding
+            // the connection does not own.
+            if let Some(id) = ctx.catalog.binding_id_for_subscription(conn_id, entry.sub_id) {
+                release_from(ctx, id, entry, events);
+            }
+            continue;
+        }
+        for &id in &holders {
+            if release_from(ctx, id, entry, events) {
+                break;
+            }
+        }
+    }
+    (entries.len() - (events.released.len() - before)) as u64
+}
+
+/// Where to look for a seq that names no subscription (`AckBatchReq`, nacks):
+/// the connection's own bindings, then the others of a group. Independent
+/// subscribers have a copy each, and one never answers for another.
+fn bare_holders(
+    ctx: &EngineContext,
+    conn_id: ConnectionId,
+    consumer_id: ConsumerId,
+    holders: &mut smallvec::SmallVec<[BindingId; 4]>,
+) {
+    let bindings = || {
+        let ids = ctx.catalog.bindings_for_consumer(consumer_id).iter();
+        ids.filter_map(|&id| ctx.catalog.binding(id))
+    };
+    let own = bindings().filter(|b| b.connection_id == conn_id);
+    holders.extend(own.map(|b| b.binding_id));
+    let others = bindings().filter(|b| b.connection_id != conn_id && b.queue_id != QueueId(0));
+    holders.extend(others.map(|b| b.binding_id));
+}
+
+#[inline]
+fn release_from(
+    ctx: &mut EngineContext,
+    binding_id: BindingId,
+    entry: &AckEntry,
+    events: &mut DeltaEvents,
+) -> bool {
+    let Some(binding) = ctx.catalog.binding_mut(binding_id) else {
+        return false;
+    };
+    if binding.stream_id != entry.stream_id {
+        return false;
+    }
+    let Some(pending) = binding.pending.remove(&entry.seq) else {
+        return false;
+    };
+    events.released.push(Released {
+        binding_id,
+        consumer_id: binding.consumer_id,
+        queue_id: binding.queue_id,
+        subject_hash: pending.subject_hash,
+        seq: pending.seq,
+    });
+    ctx.inflight
+        .dec_pending(binding.consumer_id.raw(), binding.queue_id.raw());
+    true
 }

@@ -45,7 +45,7 @@ pub struct MatchEntry {
     pub subscription_id: SubscriptionId,
     pub connection_id: ConnectionId,
     /// Server-layer index into snapshot bindings. `BINDING_IDX_UNBOUND`
-    /// until stamped by `rebuild_and_swap_snapshot`.
+    /// until the server stamps it in a snapshot.
     pub binding_idx: u32,
 }
 
@@ -83,10 +83,8 @@ impl std::hash::Hash for MatchEntry {
 /// only by management-path calls (`add_exact`, literal-pattern
 /// `add_max_subject_inflight`), so their size is bounded by the number
 /// of literal subscriptions / limit patterns on this stream — never by
-/// publish traffic. Pattern resolution for unknown subjects happens via
-/// `resolve_patterns_readonly` into caller-owned scratch (see
-/// `crates/arbitro-server/src/shard/drain.rs:DrainScratch`), which the
-/// drain clears every cycle.
+/// publish traffic. What a subject resolves to by pattern goes through
+/// `resolve_patterns_readonly` into a bounded cache of the caller.
 #[derive(Clone)]
 pub struct MatchTable {
     /// Exact subject_hash → matched consumers.
@@ -500,14 +498,13 @@ impl MatchTable {
     /// `(consumer_id, connection_id, subscription_id)`.
     ///
     /// Semantics: a binding is one SUBSCRIPTION. A consumer may hold several
-    /// on one connection, each with its own filters, its own `deliver_floor`
-    /// and its own pendings — so they must NOT share a binding slot. Keying
-    /// on `(consumer, connection)` alone would let the last stamp win and
-    /// charge every subscription's deliveries to one arbitrary binding.
+    /// on one connection, each with its own filters, its own place in the
+    /// store and its own pendings — so they must NOT share a binding slot.
+    /// Keying on `(consumer, connection)` alone would let the last stamp win
+    /// and charge every subscription's deliveries to one arbitrary binding.
     ///
-    /// Called by the server during `rebuild_and_swap_snapshot` on the
-    /// **cloned** match table (not the engine's canonical copy) so the
-    /// drain can fetch the binding with a direct `bindings[idx]` Vec
+    /// Called by the server while it builds a snapshot, on the **cloned**
+    /// match table (not the engine's canonical copy) so the drain can fetch the binding with a direct `bindings[idx]` Vec
     /// access instead of a HashMap lookup per match. O(S + C + P) per binding.
     pub fn set_binding_idx_for(
         &mut self,

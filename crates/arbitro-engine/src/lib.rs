@@ -21,15 +21,13 @@
 //!   append-only command log (`arbitro-server/src/persistence/command_log.rs`).
 //!   Replayed at startup by `ReplayApplier`.
 //!
-//! - **Consumer cursor** (last-acked sequence): persisted via
-//!   `CMD_CURSOR_UPDATE` in the command log. Restored into
-//!   `NameRegistry::consumer_cursors` during replay.
+//! - **Consumer progress** (per filter, up to where everything is
+//!   acked): persisted in the command log, restored into
+//!   `NameRegistry` during replay.
 //!
-//! - **In-flight pending set**: memory-only. On restart, the consumer
-//!   resumes from its persisted cursor; messages between the cursor and
-//!   the stream head are eligible for redelivery. Pending entries and
-//!   redelivery-wheel timers are rebuilt from the consumer's position
-//!   in the store, not from a journal.
+//! - **In-flight pending set**: memory-only. On restart, a subscription
+//!   goes on from the progress of its filter, and what was in flight
+//!   beyond it is delivered again.
 
 // Level 0 — no internal deps
 pub mod common;
@@ -60,7 +58,7 @@ pub mod runtime;
 // ── Re-exports for ergonomic access ─────────────────────────────────────────
 
 pub use command::{AckEntry, Command, DeliveredEntry, DropReason};
-pub use events::DeltaEvents;
+pub use events::{DeltaEvents, Released};
 pub use inflight::InFlightScope;
 pub use metrics::{EngineMetrics, MetricsSnapshot};
 
@@ -243,6 +241,9 @@ impl ArbitroEngine {
         subscription_id: SubscriptionId,
     ) -> (error::EngineResult<BindingId>, DeltaEvents) {
         let mut events = DeltaEvents::default();
+        if let Some(old) = self.ctx.catalog.binding_id_of(subscription_id) {
+            runtime::retire::unbind(&mut self.ctx, old, &mut events);
+        }
         let result = self
             .ctx
             .catalog
@@ -421,7 +422,7 @@ mod engine_tests {
         let delivered = [command::DeliveredEntry {
             seq: 1,
             subject_hash: 0xBEEF,
-            _pad: 0,
+            round: 1,
         }];
         let _events = engine.execute(&command::Command::Delivered {
             stream_id: StreamId(1),
@@ -499,6 +500,139 @@ mod engine_tests {
         assert_eq!(events.bindings_retired.len(), 1);
     }
 
+    /// Consumer 1 with subscription 1 on connection 1, one message in flight.
+    fn one_in_flight() -> (ArbitroEngine, BindingId) {
+        let mut engine = ArbitroEngine::new();
+        let stream_id = StreamId(1);
+        let consumer_id = ConsumerId(1);
+        engine
+            .create_stream(catalog::StreamConfig { id: stream_id, name: b"s".to_vec() })
+            .unwrap();
+        engine
+            .create_consumer(catalog::ConsumerConfig {
+                id: consumer_id,
+                queue_id: QueueId(1),
+                stream_id,
+                durable: true,
+                ack_policy: AckPolicy::Explicit,
+                max_inflight: 100,
+                ack_wait_ms: 0,
+                max_nack: 0,
+                filter: Box::default(),
+            })
+            .unwrap();
+        engine
+            .create_subscription(catalog::SubscriptionConfig {
+                id: SubscriptionId(1),
+                external_id: 1,
+                stream_id,
+                consumer_id,
+                filters: vec![],
+            })
+            .unwrap();
+        engine.open_connection(ConnectionId(1), NodeId(1));
+        let binding_id = engine.subscribe(ConnectionId(1), SubscriptionId(1)).0.unwrap();
+        let entries = [command::DeliveredEntry { seq: 7, subject_hash: 0xABC, round: 1 }];
+        let _ = engine.execute(&command::Command::Delivered { stream_id, binding_id, entries: &entries });
+        assert_eq!(engine.consumer_inflight(consumer_id), 1);
+        (engine, binding_id)
+    }
+
+    #[test]
+    fn subscribing_again_gives_back_what_the_old_binding_held() {
+        let (mut engine, old) = one_in_flight();
+        let (new, events) = engine.subscribe(ConnectionId(1), SubscriptionId(1));
+        assert_ne!(new.unwrap(), old);
+        assert_eq!(engine.consumer_inflight(ConsumerId(1)), 0);
+        assert_eq!(events.bindings_retired, [old]);
+        assert_eq!(engine.ctx().catalog.match_table(StreamId(1)).unwrap().lookup(0).iter().count(), 1);
+    }
+
+    /// Every reconnect is a new subscription: what a closed one leaves in the
+    /// match table is walked for every message from then on.
+    #[test]
+    fn a_closed_subscription_leaves_the_match_table() {
+        let entries = |e: &ArbitroEngine| {
+            let table = e.ctx().catalog.match_table(StreamId(1)).unwrap();
+            table.lookup(0).iter().count()
+        };
+        let (mut engine, _) = one_in_flight();
+        assert_eq!(entries(&engine), 1);
+        let _ = engine.mark_connection_dead(ConnectionId(1));
+        assert_eq!(entries(&engine), 0);
+
+        let (mut engine, binding) = one_in_flight();
+        let _ = engine.unsubscribe(binding);
+        assert_eq!(entries(&engine), 0);
+        assert!(engine.ctx().catalog.subscriptions_for_consumer(ConsumerId(1)).is_empty());
+    }
+
+    /// Two connections of consumer 1 have message 7 in flight, the first of
+    /// them since longer. Who has it once `conn` acks it by its seq alone?
+    fn holders_after_bare_ack(queue_id: QueueId, holders: &[u64], conn: u64) -> Vec<u64> {
+        let mut engine = ArbitroEngine::new();
+        let (stream_id, consumer_id) = (StreamId(1), ConsumerId(1));
+        engine
+            .create_stream(catalog::StreamConfig { id: stream_id, name: b"s".to_vec() })
+            .unwrap();
+        engine
+            .create_consumer(catalog::ConsumerConfig {
+                id: consumer_id,
+                queue_id,
+                stream_id,
+                durable: true,
+                ack_policy: AckPolicy::Explicit,
+                max_inflight: 100,
+                ack_wait_ms: 0,
+                max_nack: 0,
+                filter: Box::default(),
+            })
+            .unwrap();
+        for n in 1..=2 {
+            engine
+                .create_subscription(catalog::SubscriptionConfig {
+                    id: SubscriptionId(n),
+                    external_id: n,
+                    stream_id,
+                    consumer_id,
+                    filters: vec![],
+                })
+                .unwrap();
+            let conn = ConnectionId(u64::from(n));
+            engine.open_connection(conn, NodeId(1));
+            let binding_id = engine.subscribe(conn, SubscriptionId(n)).0.unwrap();
+            if holders.contains(&conn.0) {
+                let entries = [command::DeliveredEntry { seq: 7, subject_hash: 0xABC, round: 1 }];
+                let given = command::Command::Delivered { stream_id, binding_id, entries: &entries };
+                let _ = engine.execute(&given);
+            }
+        }
+        let _ = engine.execute(&command::Command::Ack {
+            conn_id: ConnectionId(conn),
+            consumer_id,
+            entries: &[command::AckEntry { stream_id, seq: 7, sub_id: 0 }],
+        });
+        let catalog = &engine.ctx().catalog;
+        let bindings = catalog.bindings_for_consumer(consumer_id).iter();
+        let holding = bindings.filter_map(|&id| catalog.binding(id)).filter(|b| b.is_pending(7));
+        holding.map(|b| b.connection_id.0).collect()
+    }
+
+    #[test]
+    fn a_bare_ack_releases_the_copy_of_its_own_connection() {
+        assert_eq!(holders_after_bare_ack(QueueId(0), &[1, 2], 2), [1]);
+        assert_eq!(holders_after_bare_ack(QueueId(0), &[1, 2], 1), [2]);
+    }
+
+    /// A worker that reconnected says what it had done: if another one has the
+    /// message by now, it does not have to do it again. An independent
+    /// subscriber does.
+    #[test]
+    fn a_bare_ack_reaches_another_connection_only_in_a_group() {
+        assert_eq!(holders_after_bare_ack(QueueId(1), &[1], 2), [0u64; 0]);
+        assert_eq!(holders_after_bare_ack(QueueId(0), &[1], 2), [1]);
+    }
+
     #[test]
     fn delete_stream_cascades() {
         let mut engine = ArbitroEngine::new();
@@ -542,7 +676,7 @@ mod engine_tests {
             entries: &[command::DeliveredEntry {
                 seq: 1,
                 subject_hash: 0xABC,
-                _pad: 0,
+                round: 1,
             }],
         });
         assert_eq!(engine.consumer_inflight(ConsumerId(1)), 1);

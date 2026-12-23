@@ -6,11 +6,9 @@
 //!
 //! Queue mode promises each seq goes to exactly one member. That alone is
 //! satisfied by handing everything to one worker and leaving the rest idle,
-//! which is the failure these tests are written to catch. `drain.rs:745`
-//! rotates the candidate start by `entry.seq`, so an even spread is the
-//! claim; and `drain.rs:877` skips a member with no capacity WITHOUT marking
-//! the queue served, so a saturated worker should hand over rather than
-//! block the queue.
+//! which is the failure these tests are written to catch. The members take
+//! turns by seq, so an even spread is the claim; and one without capacity is
+//! passed over, so a saturated worker hands over rather than block the queue.
 //!
 //! Each consumer gets its OWN connection. Deliveries carry `consumer_id` and
 //! nothing finer, so co-locating them would only re-test the client demux

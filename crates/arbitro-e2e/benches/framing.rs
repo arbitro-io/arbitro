@@ -113,7 +113,7 @@ fn encode_rust(buf: &mut [u8], f: &Frame) -> usize {
 
 // ── 3. bytes::BufMut ENCODE ──────────────────────────────────────────────
 //
-// What arbitro-server/shard/drain.rs actually uses on the hot path.
+// What the drain (`arbitro-server/src/shard/accumulator.rs`) uses.
 #[inline(never)]
 fn encode_bytes(buf: &mut Vec<u8>, f: &Frame) -> usize {
     buf.clear();

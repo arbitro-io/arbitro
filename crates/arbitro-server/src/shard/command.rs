@@ -41,9 +41,6 @@ pub enum ShardCommand {
     OpenConnection(OpenConnectionCmd),
     DrainConnection(DrainConnectionCmd),
 
-    // Bind (subscribe a subscription to a connection)
-    Bind(BindCmd),
-
     // Admin
     PauseConsumer(PauseConsumerCmd),
     ResumeConsumer(ResumeConsumerCmd),
@@ -59,6 +56,7 @@ pub enum ShardCommand {
     StoreInfo(StoreInfoCmd),
     ConsumerStates(ConsumerStatesCmd),
     ConsumerPending(ConsumerPendingCmd),
+    ConsumerCursor(ConsumerCursorCmd),
 
     // System
     Shutdown,
@@ -89,7 +87,7 @@ pub struct NackCmd {
     pub consumer_id: ConsumerId,
     pub conn_id: u64,
     pub entries: Vec<AckEntry>,
-    /// Delay in ms before redelivery. 0 = immediate cursor rewind.
+    /// Delay in ms before redelivery. 0 = at once.
     pub delay_ms: u32,
     pub reply: oneshot::Sender<NackReply>,
 }
@@ -108,7 +106,7 @@ pub struct SubscribeCmd {
     pub consumer_config: ConsumerConfig,
     pub subscription_config: SubscriptionConfig,
     pub connection_id: ConnectionId,
-    /// Deliver policy — determines cursor positioning for this consumer.
+    /// Deliver policy — from which message on this subscription reads.
     pub deliver_policy: u8,
     /// Start sequence for `DeliverPolicy::ByStartSeq`.
     pub start_seq: u64,
@@ -233,6 +231,13 @@ pub struct ConsumerPendingCmd {
     pub reply: oneshot::Sender<u64>,
 }
 
+/// Up to which seq everything a consumer was given is finished. Its group
+/// counts as one. Replies with 0 if the consumer doesn't exist on this shard.
+pub struct ConsumerCursorCmd {
+    pub consumer_id: ConsumerId,
+    pub reply: oneshot::Sender<u64>,
+}
+
 // ── Connection lifecycle ────────────────────────────────────────────────────
 
 pub struct OpenConnectionCmd {
@@ -243,14 +248,6 @@ pub struct OpenConnectionCmd {
 
 pub struct DrainConnectionCmd {
     pub connection_id: ConnectionId,
-    pub reply: oneshot::Sender<()>,
-}
-
-// ── Bind ────────────────────────────────────────────────────────────────────
-
-pub struct BindCmd {
-    pub connection_id: ConnectionId,
-    pub subscription_id: SubscriptionId,
     pub reply: oneshot::Sender<()>,
 }
 

@@ -7,11 +7,13 @@
 
 use crate::shard::command::StreamLimits;
 use crate::shard::router::ShardRouter;
+use arbitro_common::Slice;
 use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig};
 use arbitro_engine_v2::types::*;
 use arbitro_proto::metadata::{
-    MetadataApplier, MetadataCommandView, CMD_CREATE_CONSUMER, CMD_CREATE_STREAM,
-    CMD_CURSOR_UPDATE, CMD_DELETE_CONSUMER, CMD_DELETE_STREAM,
+    ConsumerProgressView, MetadataApplier, MetadataCommandView, CMD_CONSUMER_PROGRESS,
+    CMD_CREATE_CONSUMER, CMD_CREATE_STREAM, CMD_CURSOR_UPDATE, CMD_DELETE_CONSUMER,
+    CMD_DELETE_STREAM,
 };
 use arbitro_proto::wire::manager::CreateConsumerView;
 use arbitro_proto::wire::stream::CreateStreamView;
@@ -35,10 +37,6 @@ enum ReplayCommand {
     DeleteConsumer {
         stream_id: StreamId,
         consumer_id: ConsumerId,
-    },
-    CursorUpdate {
-        consumer_id: ConsumerId,
-        last_acked_seq: u64,
     },
 }
 
@@ -135,16 +133,6 @@ impl ReplayApplier {
                             tracing::error!(?consumer_id, error = %e, "replay DeleteConsumer failed")
                         }
                     }
-                }
-                ReplayCommand::CursorUpdate {
-                    consumer_id,
-                    last_acked_seq,
-                } => {
-                    // Restore the persisted cursor into NameRegistry.
-                    self.server
-                        .names()
-                        .set_consumer_cursor(consumer_id, last_acked_seq);
-                    tracing::debug!(?consumer_id, last_acked_seq, "replayed CursorUpdate");
                 }
             }
         }
@@ -407,21 +395,36 @@ impl MetadataApplier for ReplayApplier {
                     consumer_id,
                 });
             }
+            // Applied here and not in `flush`: by then the id may already be
+            // that of a later consumer.
             CMD_CURSOR_UPDATE => {
                 // Body: [4 consumer_id LE][8 last_acked_seq LE]
                 let body = view.body();
                 if body.len() >= 12 {
                     let consumer_id =
                         ConsumerId(u32::from_le_bytes([body[0], body[1], body[2], body[3]]));
-                    let last_acked_seq = u64::from_le_bytes([
+                    let done = u64::from_le_bytes([
                         body[4], body[5], body[6], body[7], body[8], body[9], body[10], body[11],
                     ]);
-                    self.commands.push(ReplayCommand::CursorUpdate {
-                        consumer_id,
-                        last_acked_seq,
-                    });
+                    let everything = Slice {
+                        filters: Vec::new().into(),
+                        origin: 1,
+                    };
+                    let names = self.server.names();
+                    names.restore_consumer_progress(consumer_id, everything, done);
                 }
             }
+            CMD_CONSUMER_PROGRESS => match ConsumerProgressView::new(view.body()) {
+                Some(pv) => {
+                    let slice = Slice {
+                        filters: pv.filters().map(<[u8]>::to_vec).collect(),
+                        origin: pv.origin,
+                    };
+                    let names = self.server.names();
+                    names.restore_consumer_progress(ConsumerId(pv.consumer_id), slice, pv.done);
+                }
+                None => tracing::warn!("replay ConsumerProgress: broken record, skipping"),
+            },
             _ => {
                 tracing::warn!(
                     cmd_type = view.command_type(),
@@ -476,6 +479,7 @@ pub async fn rebuild_idempotency(server: &ShardRouter) {
             let tracker_arc =
                 crate::shard::idempotency::idempotency_for_stream(shared_idemp, stream_id);
             let mut tracker = tracker_arc.lock();
+            tracker.advance_to(now_ms);
             let store = server.store_for(stream_id).lock();
             let info = store.info();
 
@@ -520,10 +524,7 @@ pub async fn rebuild_idempotency(server: &ShardRouter) {
 
             drop(store);
             drop(tracker);
-            if stream_recovered > 0 {
-                server.mark_idempotency_allocated(stream_id);
-                total_recovered += stream_recovered;
-            }
+            total_recovered += stream_recovered;
         }
     }
 

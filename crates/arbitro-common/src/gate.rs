@@ -1,8 +1,7 @@
 //! Gate — drain delivery signal for the shard task.
 //!
-//! The shard calls `release()` after publish/ack/nack to signal new work.
-//! The drain loop checks `is_open()` to decide whether to run drain_cycle.
-//! When drain_cycle finds nothing, it calls `lock()` — the drain awaits.
+//! Whoever leaves work for the drain calls `release()` after writing it. The
+//! drain awaits `acquire()`, calls `lock()` and only then looks for work.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
@@ -56,11 +55,12 @@ impl Gate {
         self.notify.notify_one();
     }
 
-    /// Clear the "work available" signal. Called by drain when a cycle
-    /// found nothing to deliver.
+    /// Clear the "work available" signal. The drain does it before it looks:
+    /// it sees whatever was written ahead of a `release` this one clears.
     #[inline]
     pub fn lock(&self) {
-        self.open.store(false, Ordering::Release);
+        // A plain store would not take part in that order.
+        self.open.swap(false, Ordering::AcqRel);
     }
 
     /// `true` if there is pending work.

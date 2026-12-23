@@ -7,9 +7,9 @@
 //! format is `arbitro-proto` envelopes. `Command` is the single vocabulary
 //! `ArbitroEngine::execute` accepts, designed to carry zero-copy references.
 //!
-//! Key difference from the legacy engine: `Delivered` is emitted AFTER
-//! `try_send` succeeds in the drain loop. The engine bumps credits/inflight
-//! AFTER the send worked — never speculatively.
+//! `Delivered` is emitted once the frame has its slot in the connection's
+//! writer, before it leaves: an ack never finds a message the engine does
+//! not know to be in flight.
 
 use crate::types::{BindingId, ConnectionId, ConsumerId, StreamId};
 
@@ -21,7 +21,8 @@ pub struct DeliveredEntry {
     pub seq: u64,
     /// FNV-1a hash of the subject — for O(1) credit arithmetic on ack.
     pub subject_hash: u32,
-    pub _pad: u32,
+    /// Tells two deliveries of one seq apart. The caller's own count.
+    pub round: u32,
 }
 const _: () = assert!(core::mem::size_of::<DeliveredEntry>() == 16);
 

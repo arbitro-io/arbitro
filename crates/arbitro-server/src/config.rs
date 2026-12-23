@@ -27,26 +27,18 @@ pub struct Config {
     /// acks, drops, and active streams/consumers/connections. Useful for
     /// observability without scraping a metrics endpoint.
     pub metrics_interval: Duration,
-    /// Max messages fed into the engine ready queue per drain cycle (default: 256).
+    /// Messages the drain reads before it sends what it has (default: 256).
     pub max_feed_per_cycle: usize,
-    /// Entries per RepBatch frame in the drain (default: 256).
-    /// Batching reduces frames from N to N/batch_size, cutting try_send
-    /// calls and TCP writes proportionally.
-    pub drain_batch_size: u16,
     /// ROB-23: evict a delivery-stalled connection after its writer channel
     /// has been continuously full for this many milliseconds (default: 5000,
     /// 0 = never evict).
     ///
-    /// Mirror of ROB-22 (reply path) on the DELIVERY path: a connected
-    /// client that stops reading its socket fills its outbound channel and
-    /// would otherwise pin the shard's drain cursor at its first
-    /// undeliverable seq forever — starving every healthy sibling consumer
-    /// on the same shard (the primary authenticated-client DoS surface).
-    /// After the window elapses with zero flush progress, the drain treats
-    /// the connection like a dead writer: its bindings are retired and the
-    /// cursor advances past it. No stored message is lost — an evicted
-    /// consumer's undelivered entries stay in the store, gated by its
-    /// per-consumer ack floor for redelivery on resubscribe.
+    /// Mirror of ROB-22 (reply path) on the DELIVERY path: a client that
+    /// stops reading its socket keeps what it was given in flight, and a
+    /// group it belongs to waits for it. After the window with nothing
+    /// written, it is treated like one that is gone: its subscriptions are
+    /// retired and what it had goes to the others, or waits for it to come
+    /// back.
     pub drain_stall_evict_ms: u64,
     /// Data directory for persistence (default: "./data").
     pub data_dir: Option<String>,
@@ -120,7 +112,6 @@ impl Config {
             ),
             channel_capacity: env_parse("ARBITRO_CHANNEL_CAPACITY", 4096),
             max_feed_per_cycle: env_parse("ARBITRO_MAX_FEED_PER_CYCLE", 256),
-            drain_batch_size: env_parse("ARBITRO_DRAIN_BATCH_SIZE", 256),
             drain_stall_evict_ms: env_parse("ARBITRO_DRAIN_STALL_EVICT_MS", 5000),
             max_connections: env_parse("ARBITRO_MAX_CONNECTIONS", 10_000),
             write_buffer_cap: env_parse("ARBITRO_WRITE_BUFFER_CAP", 8192),
@@ -186,10 +177,6 @@ impl Config {
         assert!(
             self.max_feed_per_cycle > 0,
             "ARBITRO_MAX_FEED_PER_CYCLE must be > 0"
-        );
-        assert!(
-            self.drain_batch_size > 0,
-            "ARBITRO_DRAIN_BATCH_SIZE must be > 0"
         );
         if self.tls_cert.is_some() != self.tls_key.is_some() {
             panic!("ARBITRO_TLS_CERT and ARBITRO_TLS_KEY must both be set or both unset");
@@ -301,7 +288,6 @@ impl Default for Config {
                 .unwrap_or(4),
             channel_capacity: 4096,
             max_feed_per_cycle: 256,
-            drain_batch_size: 256,
             drain_stall_evict_ms: 5000,
             max_connections: 10_000,
             write_buffer_cap: 8192,

@@ -103,14 +103,13 @@ const _: () = assert!(REP_BATCH_FIXED_SIZE == 4);
 /// 24B — Per-entry header inside a RepBatch.
 ///
 /// ```text
-/// [4 consumer_id][8 seq][2 subj_len][2 reply_len][4 data_len][4 subject_hash]
+/// [4 consumer_id][8 seq][2 subj_len][2 reply_len][4 data_len][4 sub_id]
 /// ```
 /// * `data_len` = subj_len + reply_len + payload_len (total variable bytes).
 /// * `reply_len` = length of the reply_to subject (0 for non-RPC messages).
 ///   When > 0, the data section is `[subject][reply_to][payload]`.
-/// * `subject_hash` = foldhash (fixed seed) u32 of the subject bytes. Client echoes this
-///   back in the ack frame so the server performs O(1) credit arithmetic
-///   on ack without touching the store.
+/// * `sub_id` = the id the client chose for the subscription this copy is for.
+///   It echoes it in the ack.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Clone, Copy)]
 #[repr(C)]
 pub struct DeliveryEntryHeader {
@@ -501,7 +500,7 @@ pub struct RepBatchEntryIter<'a> {
 pub struct RepBatchEntry<'a> {
     pub consumer_id: u32,
     pub seq: u64,
-    pub subject_hash: u32,
+    pub sub_id: u32,
     pub subject: &'a [u8],
     /// Reply-to subject for request/reply. Empty slice when not an RPC message.
     pub reply_to: &'a [u8],
@@ -534,7 +533,7 @@ impl<'a> Iterator for RepBatchEntryIter<'a> {
         let subj_len = header.subj_len.get() as usize;
         let reply_len = header.reply_len.get() as usize;
         let data_len = header.data_len.get() as usize;
-        let subject_hash = header.sub_id.get();
+        let sub_id = header.sub_id.get();
 
         let entry_total = DELIVERY_ENTRY_HEADER_SIZE.checked_add(data_len)?;
         if entry_total > rest.len() {
@@ -559,7 +558,7 @@ impl<'a> Iterator for RepBatchEntryIter<'a> {
         Some(RepBatchEntry {
             consumer_id,
             seq,
-            subject_hash,
+            sub_id,
             subject,
             reply_to,
             payload,

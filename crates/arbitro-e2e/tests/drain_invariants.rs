@@ -561,11 +561,9 @@ async fn ack_policy_none_drains_without_acks() {
     // hundreds of ms at a time and the drain task may not be scheduled
     // for similar stretches.
     //
-    // The contract we lock in is LOSSLESSNESS, not latency: the broker
-    // records backpressure with `FlushOutcome::Backpressured(first_seq)`
-    // and does NOT advance the cursor past undelivered entries (see
-    // shard/drain.rs:298-304). Every published message will eventually
-    // arrive. So the deadline must be generous enough that "eventually"
+    // The contract we lock in is LOSSLESSNESS, not latency: a consumer whose
+    // writer is full stays where it is, and every published message will
+    // eventually arrive. So the deadline must be generous enough that "eventually"
     // fits within the test's wall-clock budget even on a contended host.
     //
     // 30s for 50 msgs is overkill in isolation (test runs in 50ms when
@@ -1783,14 +1781,8 @@ async fn dead_reading_consumer_does_not_starve_healthy_sibling() {
 // ═══════════════════════════════════════════════════════════════════════════
 // Nack racing an ACTIVE drain → the nacked seq must always be redelivered
 //
-// BUG3/M3 regression gate. `handle_nack` used to rewind the cursor with a
-// bare `set_cursor(min-1)` + unconditional `clear_rewind()`. A drain cycle
-// already past its top-of-cycle `take_rewind` writes `new_cursor` forward
-// at cycle end, clobbering the bare set_cursor — and the `clear_rewind()`
-// wiped any co-pending rewind signal — so a nacked message could silently
-// never be redelivered until an unrelated rewind happened to occur. The
-// fix mirrors handle_bind's protocol (`set_cursor` + durable
-// `signal_rewind`), which a mid-flight cycle cannot erase.
+// BUG3/M3 regression gate: a nack that arrived in the middle of a cycle was
+// overwritten when the cycle ended, and the message never came back.
 //
 // This is a RACE with no deterministic repro: the test's job is to hammer
 // the interleaving (small max_inflight so drain cycles constantly overlap
@@ -1888,7 +1880,7 @@ async fn nack_during_active_drain_always_redelivers() {
                 assert!(
                     d >= 2,
                     "iter {iter}: nacked payload {i} was never redelivered \
-                     (delivered {d} time(s)) — nack rewind lost to a \
+                     (delivered {d} time(s)) — nack lost to a \
                      concurrent drain cycle (BUG3)",
                 );
             } else {
@@ -1914,11 +1906,8 @@ async fn nack_during_active_drain_always_redelivers() {
 // that already acked everything. Neither has a sibling still OWED messages
 // below the new consumer's start offset.
 //
-// The concern (flagged by audit, unproven until this test): the forward-skip
-// branch does a bare `set_cursor(target)` on the SHARD-wide cursor. If a
-// sibling is pinned by max_inflight at a low seq, jumping the shared cursor
-// past its owed range would mean those entries are never walked again — loss,
-// not just late delivery.
+// Where one consumer starts says nothing about what a sibling, held by its
+// max_inflight at a low seq, has still to get.
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1986,7 +1975,7 @@ async fn by_start_seq_join_does_not_skip_a_pinned_siblings_backlog() {
     assert_eq!(
         a_seen, N,
         "A was owed all {N}; a ByStartSeq sibling joining at 25 must not \
-         move the shared cursor past what A had not yet been served"
+         take from it what it had not yet been served"
     );
     server.shutdown().await;
 }

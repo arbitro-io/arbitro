@@ -16,6 +16,7 @@ pub mod gate;
 pub mod hierarchical_wheel;
 pub mod id_pool;
 pub mod name_registry;
+pub mod progress;
 pub mod wheel;
 
 pub use clock::SharedClock;
@@ -23,7 +24,8 @@ pub use gate::Gate;
 pub use hierarchical_wheel::{HierarchicalTimingWheel, Insert};
 pub use id_pool::{IdPool, PoolError, PoolSnapshot};
 pub use name_registry::NameRegistry;
-pub use wheel::{TimingWheel, WheelEntry, WheelEntryKind};
+pub use progress::{Progress, Slice};
+pub use wheel::TimingWheel;
 
 /// Re-export of the foldhash crate so downstream crates can build
 /// HashMaps with the same hasher choice we already pull transitively.

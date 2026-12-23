@@ -236,6 +236,16 @@ impl SharedCommandLog {
         self.inner.lock().unwrap().record(command)
     }
 
+    /// Record a command unless it stopped being true. `holds` is asked with
+    /// the log at hand, so nothing recorded after its answer can come first.
+    pub fn record_if(&self, command: &[u8], holds: impl FnOnce() -> bool) -> std::io::Result<bool> {
+        let mut log = self.inner.lock().unwrap();
+        if !holds() {
+            return Ok(false);
+        }
+        log.record(command).map(|()| true)
+    }
+
     /// Replay all commands into the applier.
     pub fn replay(&self, applier: &mut dyn MetadataApplier) -> std::io::Result<u32> {
         self.inner.lock().unwrap().replay(applier)

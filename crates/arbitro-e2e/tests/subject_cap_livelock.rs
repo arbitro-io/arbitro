@@ -1,19 +1,11 @@
-//! Redelivery livelock: a per-subject cap that blocks a LOW seq pins the
-//! shard cursor, and the frozen contiguous ack-floor cannot cover the
-//! acked seqs ABOVE the pin — so every drain cycle re-walks the pinned
-//! window and re-delivers messages the consumer already acked.
+//! Redelivery livelock: a message held back by a per-subject cap must not
+//! make the drain read, and deliver, everything after it again and again.
 //!
-//! Measured on master before the fix: 911,294 deliveries for 300
-//! published messages. This test reproduces the same mechanism with a
-//! bounded-deliveries assertion:
+//! It once did: 911,294 deliveries for 300 published messages.
 //!
-//!   1. Publish CAP hot messages — delivered, held UNACKED (cap full,
-//!      floor frozen at 0).
-//!   2. Publish one more hot message — capped, skipped, cursor pinned
-//!      just below it (`lowest_skipped`).
-//!   3. Publish ~300 cold messages — delivered and acked, but every seq
-//!      is above the frozen floor, so nothing shields them from the
-//!      re-walk: each drain cycle re-delivers the whole cold range.
+//!   1. Publish CAP hot messages — delivered, held UNACKED (cap full).
+//!   2. Publish one more hot message — held back.
+//!   3. Publish ~300 cold messages — delivered and acked, all behind it.
 //!
 //! The invariant under test: total deliveries stay bounded (each
 //! published message delivered at most ~once while the cap is engaged),

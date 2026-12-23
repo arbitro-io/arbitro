@@ -178,8 +178,7 @@ fn admit(
     }
     let tracker = idempotency_for_stream(server.idempotency_for(rules.stream), rules.stream);
     let mut tracker = tracker.lock();
-    server.mark_idempotency_allocated(rules.stream);
-    tracker.record_all(rules.stream, ids, rules.window_ms)?;
+    tracker.record_all(rules.stream, ids, rules.window_ms, server.now_ms())?;
     let outcome = store();
     if outcome.is_err() {
         tracker.forget_all(rules.stream, ids);

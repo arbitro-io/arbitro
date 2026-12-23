@@ -119,10 +119,8 @@ pub struct SubscriptionInfo {
 pub struct Pending {
     pub seq: u64,
     pub subject_hash: u32,
-    /// Number of times this entry has been (re)delivered. Incremented on
-    /// each nack-driven redelivery; compared against `ConsumerInfo::max_nack`.
-    pub deliveries: u16,
-    pub _pad: u16,
+    /// See [`crate::command::DeliveredEntry::round`].
+    pub round: u32,
 }
 const _: () = assert!(core::mem::size_of::<Pending>() == 16);
 
@@ -149,10 +147,15 @@ pub struct Binding {
 }
 
 impl Binding {
-    /// O(1) pending lookup for wheel-tick / ack-timeout path.
     #[inline]
     pub fn is_pending(&self, seq: u64) -> bool {
         self.pending.contains_key(&seq)
+    }
+
+    /// `seq` is in flight since delivery `round`, not since a later one.
+    #[inline]
+    pub fn is_pending_since(&self, seq: u64, round: u32) -> bool {
+        self.pending.get(&seq).is_some_and(|p| p.round == round)
     }
 }
 
@@ -474,10 +477,7 @@ impl Catalog {
         );
 
         // Update match table.
-        // `binding_idx` is stamped by the server's `rebuild_and_swap_snapshot`
-        // when it clones the match table into the drain's snapshot — see
-        // `crates/arbitro-server/src/shard/worker.rs`. Engine catalog
-        // itself stays server-agnostic and stores the unbound sentinel.
+        // `binding_idx` means something in a snapshot of the server only.
         let match_entry = MatchEntry {
             consumer_id: config.consumer_id,
             queue_id,
@@ -691,6 +691,12 @@ impl Catalog {
     #[inline]
     pub fn binding(&self, id: BindingId) -> Option<&Binding> {
         self.bindings.get(&id)
+    }
+
+    /// The live binding of a subscription.
+    #[inline]
+    pub fn binding_id_of(&self, subscription_id: SubscriptionId) -> Option<BindingId> {
+        self.by_subscription.get(&subscription_id).copied()
     }
 
     /// Get mutable binding by ID.

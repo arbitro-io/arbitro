@@ -1,32 +1,43 @@
-//! shard/ — drain thread + command thread per shard, **zero Mutex**.
+//! A shard: the streams that share a store, and the two tasks that serve them.
 //!
-//! * `command` — owned command types crossing the mpsc boundary.
-//! * `drain` — reactive linear-walk drain cycle (atomics + snapshot).
-//! * `drain_probe` — zero-cost drain observability (monomorph at spawn).
-//! * `handle` — async `ShardHandle` (tx + unpark).
-//! * `handlers` — command handler implementations (ack, subscribe, admin).
-//! * `retention` — what a stream may keep, and freeing the rest.
-//! * `router` — `ShardRouter` spawns shard threads and routes by stream_id.
-//! * `shared` — lock-free shared state (SharedCounters, SnapshotSwap).
-//! * `worker` — `DrainWorker` (pure drain) + `CommandWorker` (owns engine).
+//! * The **command worker** owns the engine. It takes commands and keeps what
+//!   was given to whom.
+//! * The **drain** reads the store and gives messages to subscribers.
+//!
+//! They share atomics and a snapshot (`shared`), and talk over two rings: the
+//! drain's notices one way, `drain_events` the other. Publishers write to the
+//! store themselves and release the shard's `Gate`.
+//!
+//! * `router`, `handle`, `command`: how the rest of the broker reaches a shard.
+//! * `worker`: the command worker, split over `acks`, `subscriptions`,
+//!   `handlers`, `deliveries`, `snapshot`, `timers`, `retention`, `lifecycle`.
+//! * `place`: where a subscriber stands in the store. `ledger` is the command
+//!   worker's side of it, `drain` the other. `outbox` keeps them in order.
+//! * `accumulator`, `consumer_subjects`: what the drain batches and counts.
+//! * `idempotency`: the publish ids seen, per stream.
 
 pub mod accumulator;
-pub mod ack_floor;
+mod acks;
 pub mod command;
 pub mod consumer_subjects;
-pub(crate) mod credit_exit;
-pub mod drain;
-pub mod drain_events;
-pub mod drain_probe;
-pub(crate) mod ff_floor;
+mod deliveries;
+mod drain;
+mod drain_events;
 pub mod handle;
-pub mod handlers;
+mod handlers;
 pub mod idempotency;
-pub(crate) mod retention;
+mod ledger;
+mod lifecycle;
+mod open_seqs;
+mod outbox;
+mod place;
+mod retention;
 pub mod router;
 pub mod shared;
-pub mod worker;
+mod snapshot;
+mod subscriptions;
+mod timers;
+mod worker;
 
 pub use handle::ShardHandle;
 pub use router::ShardRouter;
-pub use worker::{CommandWorker, DrainWorker};

@@ -57,22 +57,28 @@ docker compose up -d   # default port: 9898
 | `ARBITRO_LISTEN` | `0.0.0.0:9898` | TCP listen address |
 | `ARBITRO_MAX_CONNECTIONS` | `10000` | Max concurrent TCP connections |
 | `ARBITRO_WRITE_BUFFER_CAP` | `8192` | Write channel capacity per connection |
-| `ARBITRO_DRAIN_STALL_EVICT_MS` | `5000` | Evict a connection whose delivery writer channel has been continuously full (client not reading) for this long. Unpins the shard cursor so healthy consumers keep flowing; no stored message is deleted. `0` disables. |
+| `ARBITRO_DRAIN_STALL_EVICT_MS` | `5000` | Give up on a connection that has not read a delivery for this long: its subscriptions end, and what it had in flight goes to the rest of its group or waits for it. `0` disables. |
 | `ARBITRO_IDLE_TIMEOUT` | `300` | Idle timeout (s) |
 | `ARBITRO_KEEPALIVE_INTERVAL` | `30` | Keepalive ping interval (s) |
 | `ARBITRO_METRICS_INTERVAL` | `5` | Periodic metrics log interval (s). `0` disables. |
 | `ARBITRO_AUTH_TOKEN` | _unset_ | If set, every connection must send `Auth` (shared bearer token) before any other frame. |
-| `ARBITRO_DATA_DIR` | _unset_ | Directory for the persistent journal + command log. Disables in-memory store when set. |
+| `ARBITRO_DATA_DIR` | `./data` | Directory for the message journal and the command log. |
 | `ARBITRO_TLS_CERT` | _unset_ | Path to a PEM cert. Enables TLS; `ARBITRO_TLS_KEY` required. |
 | `ARBITRO_TLS_KEY` | _unset_ | Path to the matching PEM private key. |
-| `ARBITRO_SHARDS` | `num_cpus` | Number of shard workers (one OS thread each). |
+| `ARBITRO_SHARDS` | CPU count | Number of shards. Each is two tasks and a store; a stream lives on one. |
 | `ARBITRO_SHUTDOWN_TIMEOUT` | `10` | Grace period (s) for in-flight writes before force-close on shutdown. |
 | `ARBITRO_CHANNEL_CAPACITY` | `4096` | Per-shard command channel capacity. |
-| `ARBITRO_MAX_FEED_PER_CYCLE` | `256` | Max store entries fed into the drain per cycle. |
-| `ARBITRO_DRAIN_BATCH_SIZE` | `256` | Entries per `RepBatch` frame emitted by the drain. |
+| `ARBITRO_MAX_FEED_PER_CYCLE` | `256` | Messages the drain reads before it sends what it has. |
 | `ARBITRO_MAX_FRAME_SIZE` | `67108864` | Max frame body bytes (64 MiB). Rejects oversized frames. |
 | `ARBITRO_MAX_OPS_PER_SEC` | `0` | Max frames/sec per connection (`0` = unlimited). |
-| `ARBITRO_FSYNC_POLICY` | `every` | Metadata fsync policy: `every` (default) or `none`. |
+| `ARBITRO_FSYNC_POLICY` | `none` | `none`: writes reach the disk on the store's own schedule and on shutdown, so a power cut may lose the last ones. `every`: nothing is confirmed before it is on disk. |
+| `ARBITRO_MAX_STREAMS_PER_CONN` | `1000` | Streams one connection may create (`0` = unlimited). |
+| `ARBITRO_MAX_CONSUMERS_PER_CONN` | `1000` | Consumers one connection may create (`0` = unlimited). |
+| `ARBITRO_MAX_CRONS_PER_CONN` | `1000` | Crons one connection may create (`0` = unlimited). |
+| `ARBITRO_MAX_SUBSCRIPTIONS_PER_CONN` | `10000` | Subscriptions one connection may hold (`0` = unlimited). |
+| `ARBITRO_AUTH_USERS` | _unset_ | Users with permissions: `user1:token1:publish,consume;user2:token2:admin`. |
+| `ARBITRO_HEALTH_LISTEN` | _unset_ | HTTP address for `/health` and `/ready`. |
+| `ARBITRO_METRICS_LISTEN` | _unset_ | HTTP address for `/metrics`. |
 | `ARBITRO_CLUSTER_PEERS` | _unset_ | Comma-separated peer list: `1@host:port,2@host:port,3@host:port`. Enables Raft clustering (requires `cluster` feature). |
 | `ARBITRO_CLUSTER_NODE_ID` | `1` | This node's peer ID in the cluster. |
 | `ARBITRO_CLUSTER_LISTEN` | `0.0.0.0:9900` | TCP address for Raft inter-node traffic. |
@@ -110,7 +116,7 @@ via the `ConsumerStats` action -- see the Rust/TypeScript clients for
 | Surface | Trigger | Output |
 |---------|---------|--------|
 | `/health` (HTTP) | `ARBITRO_HEALTH_LISTEN=0.0.0.0:9090` | `200 OK` / `503` based on shard liveness. |
-| `/metrics` (HTTP) | `ARBITRO_METRICS_LISTEN=0.0.0.0:9091` | Prometheus text-format counters + gauges: `arbitro_publish_total`, `arbitro_deliver_total`, `arbitro_ack_total`, `arbitro_nack_total`, `arbitro_streams`, `arbitro_consumers`, `arbitro_connections`, `arbitro_ack_pending`, `arbitro_silent_drops_*`. |
+| `/metrics` (HTTP) | `ARBITRO_METRICS_LISTEN=0.0.0.0:9091` | Prometheus text-format counters + gauges: `arbitro_publish_total`, `arbitro_deliver_total`, `arbitro_ack_total`, `arbitro_nack_total`, `arbitro_streams`, `arbitro_consumers`, `arbitro_connections`, `arbitro_ack_pending`, `arbitro_silent_drops_conn_write`. |
 | `SIGUSR1` (Unix) | `kill -USR1 <pid>` | Writes `/tmp/arbitro-dump-<pid>.json` with a flat diagnostic snapshot (gauges, silent drops, per-stream messages/bytes). |
 | `SIGHUP` (Unix) | `kill -HUP <pid>` | Re-reads the log filter from `ARBITRO_LOG` (live log-level reload, no restart). |
 | `arbitroctl` (CLI) | `cargo install --git ... arbitroctl` | `list-streams`, `list-consumers`, `create-stream`, `delete-stream`, `purge-stream`, `drain-subject`, `delete-message`, `consumer-pending`. Talks to `ARBITRO_ADDR` (default `127.0.0.1:9898`). |

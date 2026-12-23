@@ -58,7 +58,7 @@ impl ArbitroServer {
         if let Some(dir) = config.data_dir.as_deref() {
             check_or_persist_shard_count(dir, config.shard_count);
         }
-        let mut registry = ConnectionRegistry::new(config.write_buffer_cap);
+        let registry = ConnectionRegistry::new(config.write_buffer_cap);
         let server = ShardRouter::spawn(&config, &registry);
         // F8: hook the registry up to the shared millisecond clock so
         // `touch()` / sweeps don't need per-call `SystemTime::now()`.
@@ -70,9 +70,6 @@ impl ArbitroServer {
             max_crons_per_conn: config.max_crons_per_conn,
         });
         server.names().set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
-        // H10: wire the shared SilentDrops so `enqueue()` can bump the
-        // conn-write counter and the metrics loop can read deltas.
-        registry.set_silent_drops(server.silent_drops());
 
         let services: Vec<Box<dyn LifeCycle>> = vec![Box::new(registry.clone())];
 
@@ -270,11 +267,9 @@ impl ArbitroServer {
             }))
         };
 
-        // Consumer-cursor persistence sweep (A7): every 500 ms, append a
-        // CMD_CURSOR_UPDATE for each cursor that advanced. Runs on a
-        // background task — never on a shard worker thread — so the shard
-        // hot path pays zero cost. A final flush runs on graceful
-        // shutdown (see below) so restart tests are deterministic.
+        // A7: every 500 ms, record how far each consumer got if it moved.
+        // Apart from the shards, which must not wait for the log. The last
+        // time is after they stopped (see below).
         let cursor_persister = if let Some(ref log) = self.command_log {
             let persister = std::sync::Arc::new(parking_lot::Mutex::new(
                 crate::persistence::cursor_persist::CursorPersister::new(),
@@ -968,10 +963,8 @@ impl ArbitroServer {
         // Shutdown shard workers
         self.server.shutdown().await;
 
-        // A7: final consumer-cursor flush. Shard workers have stopped, so
-        // every processed ack's cursor is visible in the NameRegistry.
-        // Record any cursor that advanced past the last periodic sweep so
-        // a restart resumes exactly where consumers left off.
+        // A7: the shards put down where everybody was before they stopped. A
+        // restart goes on exactly there.
         if let (Some(persister), Some(log)) = (&cursor_persister, &self.command_log) {
             let written = persister.lock().persist_changed(self.server.names(), log);
             if written > 0 {
@@ -1595,8 +1588,7 @@ async fn metrics_loop(
     // Skip the first immediate tick — first emission is one interval in.
     ticker.tick().await;
     let mut prev = MetricsSnapshot::default();
-    let silent_drops = server.silent_drops();
-    let mut prev_drops = silent_drops.snapshot();
+    let mut prev_dropped = registry.dropped_frames();
 
     loop {
         tokio::select! {
@@ -1693,12 +1685,8 @@ async fn metrics_loop(
         }
         let connections = registry.active_count();
 
-        // H10: per-tick silent-drop deltas.
-        let drops_now = silent_drops.snapshot();
-        let drop_conn_write = drops_now.conn_write.saturating_sub(prev_drops.conn_write);
-        let drop_notify_ring = drops_now.notify_ring.saturating_sub(prev_drops.notify_ring);
-        let drop_drain_evt = drops_now.drain_evt.saturating_sub(prev_drops.drain_evt);
-        prev_drops = drops_now;
+        let dropped = registry.dropped_frames();
+        let drop_conn_write = dropped - std::mem::replace(&mut prev_dropped, dropped);
 
         tracing::info!(
             interval_s = interval.as_secs(),
@@ -1730,10 +1718,8 @@ async fn metrics_loop(
             held_subject = acc
                 .claim_skipped_subject_limit
                 .saturating_sub(prev.claim_skipped_subject_limit),
-            // H10: silent drops at the conn-write / drain-event / notify-ring sites.
+            // H10: frames a slow connection had no room for.
             drop_conn_write = drop_conn_write,
-            drop_notify_ring = drop_notify_ring,
-            drop_drain_evt = drop_drain_evt,
             "metrics",
         );
 
@@ -1974,31 +1960,13 @@ async fn build_prometheus_text(server: &ShardRouter, registry: &ConnectionRegist
     let _ = writeln!(out, "arbitro_ack_pending {total_ack_pending}");
 
     // ── Silent drops ────────────────────────────────────────────────
-    let drops = server.silent_drops().snapshot();
+    let dropped = registry.dropped_frames();
     let _ = writeln!(
         out,
         "# HELP arbitro_silent_drops_conn_write Frames dropped at conn writer queue."
     );
     let _ = writeln!(out, "# TYPE arbitro_silent_drops_conn_write counter");
-    let _ = writeln!(out, "arbitro_silent_drops_conn_write {}", drops.conn_write);
-
-    let _ = writeln!(
-        out,
-        "# HELP arbitro_silent_drops_notify_ring Drain notify-ring drops."
-    );
-    let _ = writeln!(out, "# TYPE arbitro_silent_drops_notify_ring counter");
-    let _ = writeln!(
-        out,
-        "arbitro_silent_drops_notify_ring {}",
-        drops.notify_ring
-    );
-
-    let _ = writeln!(
-        out,
-        "# HELP arbitro_silent_drops_drain_evt Drain-event drops."
-    );
-    let _ = writeln!(out, "# TYPE arbitro_silent_drops_drain_evt counter");
-    let _ = writeln!(out, "arbitro_silent_drops_drain_evt {}", drops.drain_evt);
+    let _ = writeln!(out, "arbitro_silent_drops_conn_write {dropped}");
 
     out
 }
@@ -2023,7 +1991,6 @@ async fn build_diagnostic_dump(server: &ShardRouter, registry: &ConnectionRegist
         acc.nack_accepted += snap.nack_accepted;
         acc.nack_not_found += snap.nack_not_found;
     }
-    let drops = server.silent_drops().snapshot();
     let mut streams = 0usize;
     let mut consumers = 0usize;
     let mut total_msgs = 0u64;
@@ -2063,7 +2030,7 @@ async fn build_diagnostic_dump(server: &ShardRouter, registry: &ConnectionRegist
          \"claim_entries_delivered\":{dl},\
          \"ack_accepted\":{ak},\"ack_not_found\":{anf},\
          \"nack_accepted\":{nk},\"nack_not_found\":{nnf},\
-         \"silent_drops\":{{\"conn_write\":{cw},\"notify_ring\":{nr},\"drain_evt\":{de}}},\
+         \"silent_drops\":{{\"conn_write\":{cw}}},\
          \"per_stream\":[{ps}]}}",
         pid = std::process::id(),
         ts = std::time::SystemTime::now()
@@ -2081,9 +2048,7 @@ async fn build_diagnostic_dump(server: &ShardRouter, registry: &ConnectionRegist
         anf = acc.ack_not_found,
         nk = acc.nack_accepted,
         nnf = acc.nack_not_found,
-        cw = drops.conn_write,
-        nr = drops.notify_ring,
-        de = drops.drain_evt,
+        cw = registry.dropped_frames(),
         ps = per_stream,
     )
 }

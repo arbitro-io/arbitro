@@ -1,23 +1,18 @@
-//! Per-shard message-id dedup with bounded-window expiration.
+//! Message-id dedup with bounded-window expiration, per stream.
 //!
-//! Each shard worker owns one optional `IdempotencyTracker` allocated
-//! lazily on the first stream that opts in (via `CreateStream` with a
-//! non-zero `idempotency_window_ms`). Shards without any
-//! idempotent stream pay literal zero cost — the field is `None`,
-//! the HashMap is never built, the wheel never ticks.
+//! A stream that asked for it (`idempotency_window_ms` in `CreateStream`)
+//! gets an `IdempotencyTracker` with its first message id.
 //!
 //! ## Contract
 //!
 //! For a stream with `idempotency_window_ms = W`:
-//!  - `contains(stream, msg_id_hash)` returns `true` iff the broker
-//!    has seen this `(stream, msg_id_hash)` pair within the last W ms.
-//!  - `record(stream, msg_id_hash)` inserts the pair with an
-//!    expiration W ms in the future. Repeated record of the same key
-//!    is a no-op (the original expiration stands; we DO NOT slide the
-//!    window — that's intentional, prevents an adversary from keeping
-//!    an entry alive forever by replaying).
-//!  - `tick()` advances the wheel by one bucket (1 s) and drops
-//!    entries that crossed their expiration line. O(entries-in-bucket).
+//!  - An id is a duplicate for at least W ms after it was recorded, and for
+//!    less than `TICK_MS` more.
+//!  - Repeated record of the same id is a no-op (the original expiration
+//!    stands; we DO NOT slide the window — that's intentional, prevents an
+//!    adversary from keeping an entry alive forever by replaying).
+//!  - `advance_to(now)` drops what expired. Recording does it first. The
+//!    shard's sweep does it too, for streams nobody publishes to any more.
 //!
 //! ## Why HashMap + Wheel and not just HashMap with `expires_at`?
 //!
@@ -34,10 +29,8 @@
 //!
 //! Per entry: `(u32 stream_id, u64 msg_id_hash, u64 expires_at_ms)`
 //! plus HashMap overhead → ~48 B (entry + hash slot). At 10 k/s ×
-//! 60 s window = 600 k × 48 B ≈ 29 MB per shard. The shard owns it
-//! exclusively (no cross-shard sharing), so on an 8-shard broker
-//! the worst-case total is ~230 MB at peak — comparable to a single
-//! medium-sized message store.
+//! 60 s window = 600 k × 48 B ≈ 29 MB. `MAX_TRACKED_BYTES` is the limit
+//! per stream.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -77,10 +70,9 @@ pub(crate) fn idempotency_hash(msg_id: &[u8]) -> u64 {
 ///   2. clone the per-stream `Arc<Mutex<Tracker>>` if present,
 ///   3. drop the outer read lock, then lock the per-stream mutex.
 ///
-/// Different streams take different locks → no false sharing. The
-/// worker tick iterates the map under a read lock and `tick()`s each
-/// tracker. The outer write-lock is only taken on first publish for a
-/// given stream (lazy allocation) and on stream deletion.
+/// Different streams take different locks → no false sharing. The outer
+/// write-lock is only taken on first publish for a given stream (lazy
+/// allocation) and on stream deletion.
 pub type SharedIdempotency =
     Arc<parking_lot::RwLock<HashMap<u32, Arc<parking_lot::Mutex<IdempotencyTracker>>, FixedState>>>;
 
@@ -115,8 +107,8 @@ pub fn idempotency_for_stream(
     )
 }
 
-/// Wheel resolution: each bucket represents one second. We round
-/// `idempotency_window_ms` UP to the nearest second when inserting.
+/// Wheel resolution: each bucket represents one second. The end of a window
+/// is rounded UP to the next one.
 pub const TICK_MS: u64 = 1000;
 
 /// Maximum window the tracker accepts, in milliseconds. Streams that
@@ -128,9 +120,9 @@ pub const TICK_MS: u64 = 1000;
 /// 24-hour window and pin tens of millions of entries in RAM.
 pub const MAX_WINDOW_MS: u32 = 5 * 60 * 1000; // 300_000
 
-/// Number of wheel buckets. Equals the cap in seconds — every
-/// supported window fits in the wheel.
-pub const WHEEL_BUCKETS: usize = (MAX_WINDOW_MS as usize) / (TICK_MS as usize);
+/// Every supported window fits in the wheel: the cap in seconds, one more
+/// for a window that begins between two ticks, and the wheel's own.
+pub const WHEEL_BUCKETS: usize = (MAX_WINDOW_MS as usize) / (TICK_MS as usize) + 2;
 
 /// Memory one stream's tracker may hold. Past it a new id is refused with
 /// an explicit error: letting it through undeduplicated would be a silent
@@ -184,10 +176,12 @@ pub struct IdempotencyTracker {
     seen: HashMap<(StreamId, u64), Vec<HeldId>, RandomState>,
     wheel: TimingWheel<IdempotencyEntry>,
     next_serial: u32,
-    /// Scratch buffer reused on every `tick()` to avoid allocation.
+    /// Scratch buffer, reused to avoid allocation.
     drain_buf: Vec<IdempotencyEntry>,
-    /// Wall time since the last whole tick was consumed, in ms.
-    pending_ms: u64,
+    /// The time it was last told, in ms.
+    now_ms: u64,
+    /// Where the wheel stands, in ticks of that same clock.
+    tick: u64,
     /// `entry_cost` summed over every id held, against `MAX_TRACKED_BYTES`.
     held_bytes: usize,
 }
@@ -199,7 +193,8 @@ impl IdempotencyTracker {
             wheel: TimingWheel::new(WHEEL_BUCKETS),
             next_serial: 0,
             drain_buf: Vec::with_capacity(256),
-            pending_ms: 0,
+            now_ms: 0,
+            tick: 0,
             held_bytes: 0,
         }
     }
@@ -254,16 +249,15 @@ impl IdempotencyTracker {
             bytes: msg_id.into(),
         });
         self.held_bytes += entry_cost(msg_id);
-        // Round the window up to whole seconds, the wheel's resolution.
         // NameRegistry already clamped it at create time (F39).
-        let ticks = window_ms.min(MAX_WINDOW_MS).div_ceil(TICK_MS as u32);
+        let ends_ms = self.now_ms + u64::from(window_ms.min(MAX_WINDOW_MS));
         self.wheel.insert(
             IdempotencyEntry {
                 stream_id: stream.0,
                 serial,
                 msg_id_hash,
             },
-            ticks,
+            (ends_ms.div_ceil(TICK_MS) - self.tick) as u32,
         );
         true
     }
@@ -275,7 +269,9 @@ impl IdempotencyTracker {
         stream: StreamId,
         ids: &[&[u8]],
         window_ms: u32,
+        now_ms: u64,
     ) -> Result<(), ErrorCode> {
+        self.advance_to(now_ms);
         for (i, id) in ids.iter().enumerate() {
             if let Err(code) = self.admit(stream, id, window_ms) {
                 self.forget_all(stream, &ids[..i]);
@@ -320,24 +316,21 @@ impl IdempotencyTracker {
         }
     }
 
-    /// Retire whatever `elapsed_ms` of wall time has expired.
-    ///
-    /// The worker's timer now runs at the ack wheel's resolution, far
-    /// finer than this needs. Counting its wakeups and dividing would
-    /// desynchronise the moment one is late — and it competes in a
-    /// `select!` with command traffic, so late is normal. Elapsed time
-    /// plus a carried remainder keeps a five-minute window five minutes
-    /// long however irregular the caller is.
-    pub fn advance_by_ms(&mut self, elapsed_ms: u64) {
-        self.pending_ms += elapsed_ms;
-        while self.pending_ms >= TICK_MS {
-            self.pending_ms -= TICK_MS;
-            self.tick();
+    /// Retire what expired by `now_ms`, on the clock the ids are recorded by.
+    pub fn advance_to(&mut self, now_ms: u64) {
+        self.now_ms = now_ms.max(self.now_ms);
+        let to = self.now_ms / TICK_MS;
+        if self.is_empty() {
+            // Nothing to retire: do not walk through the time without ids.
+            self.tick = to;
+        }
+        while self.tick < to {
+            self.tick += 1;
+            self.retire_bucket();
         }
     }
 
-    /// Advance the wheel by one bucket (1 s) and drop the ids that expired.
-    pub fn tick(&mut self) {
+    fn retire_bucket(&mut self) {
         self.wheel.advance_into(&mut self.drain_buf);
         for e in self.drain_buf.drain(..) {
             let key = (StreamId(e.stream_id), e.msg_id_hash);
@@ -369,10 +362,6 @@ impl IdempotencyTracker {
         self.seen.values().map(|v| v.len()).sum()
     }
 
-    /// True when nothing is being tracked. Lets the shard worker
-    /// drop the tracker back to `None` after a long idle period if
-    /// it ever wants to (we don't do that today — the tracker stays
-    /// alive once allocated).
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.seen.is_empty()
@@ -431,24 +420,20 @@ mod tests {
         assert!(t.contains(s(2), 0xABC, b"id"));
     }
 
+    /// Whenever it begins, long after the clock did or between two ticks.
     #[test]
-    fn entry_expires_after_window() {
-        let mut t = IdempotencyTracker::new();
-        // Window 1500 ms → 2 ticks (rounded up). Should still be
-        // present after 1 tick, gone after 2.
-        t.record(s(1), 0xDEAD, b"x", 1500);
-        assert!(t.contains(s(1), 0xDEAD, b"x"));
-        t.tick();
-        assert!(
-            t.contains(s(1), 0xDEAD, b"x"),
-            "still alive after 1s of a 1.5s window"
-        );
-        t.tick();
-        assert!(
-            !t.contains(s(1), 0xDEAD, b"x"),
-            "must be gone after 2s of a 1.5s window"
-        );
-        assert_eq!(t.len(), 0);
+    fn a_window_is_never_shorter_than_asked_and_at_most_a_tick_longer() {
+        for window in [1, 1000, 1500, MAX_WINDOW_MS] {
+            for begin in [0, 1, 999, 1000, 86_400_123] {
+                let mut t = IdempotencyTracker::new();
+                let mut retry = |now| t.record_all(s(1), &[b"x"], window, now);
+                let end = begin + u64::from(window);
+                assert_eq!(retry(begin), Ok(()));
+                let duplicate = Err(ErrorCode::IdempotencyDuplicate);
+                assert_eq!(retry(end - 1), duplicate, "{window} from {begin}");
+                assert_eq!(retry(end + TICK_MS), Ok(()), "{window} from {begin}");
+            }
+        }
     }
 
     #[test]
@@ -459,9 +444,9 @@ mod tests {
         // subsequent record calls.
         let mut t = IdempotencyTracker::new();
         t.record(s(1), 0xFEED, b"a", 1500); // expires at tick 2
-        t.tick(); // tick 1
-        let _ = t.record(s(1), 0xFEED, b"a", 9999); // sliding attempt
-        t.tick(); // tick 2
+        t.advance_to(1000);
+        assert!(!t.record(s(1), 0xFEED, b"a", 9999), "sliding attempt");
+        t.advance_to(2000);
         assert!(
             !t.contains(s(1), 0xFEED, b"a"),
             "must expire on the ORIGINAL schedule"
@@ -473,10 +458,7 @@ mod tests {
         let mut t = IdempotencyTracker::new();
         // Ask for a 1-year window. Tracker must clamp to MAX_WINDOW_MS.
         t.record(s(1), 0xFFFF, b"x", u32::MAX);
-        // Advance past the clamp + 1.
-        for _ in 0..((MAX_WINDOW_MS as usize / TICK_MS as usize) + 1) {
-            t.tick();
-        }
+        t.advance_to(u64::from(MAX_WINDOW_MS) + TICK_MS);
         assert!(
             !t.contains(s(1), 0xFFFF, b"x"),
             "window must be clamped to MAX_WINDOW_MS = {MAX_WINDOW_MS}ms",
@@ -492,28 +474,19 @@ mod tests {
         t.record(s(1), 3, b"c", 3000); // tick 3
         assert_eq!(t.len(), 3);
 
-        t.tick(); // tick 1 — entry 1 expires
+        t.advance_to(1000);
         assert!(!t.contains(s(1), 1, b"a"));
         assert!(t.contains(s(1), 2, b"b"));
         assert!(t.contains(s(1), 3, b"c"));
         assert_eq!(t.len(), 2);
 
-        t.tick(); // tick 2 — entry 2 expires
+        t.advance_to(2000);
         assert!(!t.contains(s(1), 2, b"b"));
         assert!(t.contains(s(1), 3, b"c"));
         assert_eq!(t.len(), 1);
 
-        t.tick(); // tick 3 — entry 3 expires
+        t.advance_to(3000);
         assert!(!t.contains(s(1), 3, b"c"));
-        assert_eq!(t.len(), 0);
-    }
-
-    #[test]
-    fn empty_tick_is_a_noop() {
-        let mut t = IdempotencyTracker::new();
-        for _ in 0..10 {
-            t.tick();
-        }
         assert_eq!(t.len(), 0);
     }
 
@@ -559,27 +532,20 @@ mod tests {
     /// T18 — `forget()` leaves the wheel entry in place by design (see
     /// the docstring). The wheel must NOT panic or break the dedup
     /// contract when it later fires for a key that's already gone from
-    /// `seen` because the caller forgot it. The two structures are
-    /// allowed to drift on `forget`, but `tick()` must remain a
-    /// no-op-on-miss instead of corrupting state.
+    /// `seen` because the caller forgot it.
     #[test]
-    fn t18_forget_does_not_desync_wheel_tick() {
+    fn t18_forget_does_not_desync_the_wheel() {
         let mut t = IdempotencyTracker::new();
-        // Record + forget the same key immediately. The wheel still
-        // holds a phantom entry for it; `seen` is empty.
         t.record(s(1), 0xAAA1, b"x", 1000);
         t.forget(s(1), 0xAAA1, b"x");
         assert!(!t.contains(s(1), 0xAAA1, b"x"));
-        assert_eq!(t.len(), 0);
-        assert_eq!(t.id_count(), 0);
+        assert_eq!((t.len(), t.id_count()), (0, 0));
 
-        // Tick past the wheel slot — the wheel will pop the phantom
-        // entry. It must NOT panic and must NOT corrupt `seen` (which
-        // could re-introduce the forgotten id with a wrong count).
-        t.tick();
+        t.record(s(1), 0xAAA2, b"y", 2000);
+        t.advance_to(1000);
         assert!(!t.contains(s(1), 0xAAA1, b"x"));
-        assert_eq!(t.len(), 0);
-        assert_eq!(t.id_count(), 0);
+        assert!(t.contains(s(1), 0xAAA2, b"y"));
+        assert_eq!((t.len(), t.id_count()), (1, 1));
     }
 
     /// T18 follow-up — each wheel entry retires its own id, whatever else
@@ -593,25 +559,25 @@ mod tests {
         t.forget(s(1), hash, b"alpha");
         t.record(s(1), hash, b"alpha", 3000);
 
-        t.tick();
+        t.advance_to(1000);
         assert!(t.contains(s(1), hash, b"beta"));
-        t.tick();
+        t.advance_to(2000);
         assert!(!t.contains(s(1), hash, b"beta"));
         assert!(t.contains(s(1), hash, b"alpha"), "its second window is 3 s");
-        t.tick();
+        t.advance_to(3000);
         assert_eq!((t.len(), t.held_bytes), (0, 0));
     }
 
     #[test]
     fn a_refused_batch_leaves_no_id_behind() {
         let mut t = IdempotencyTracker::new();
-        t.record_all(s(1), &[b"a"], 1000).unwrap();
-        let refused = t.record_all(s(1), &[b"b", b"a"], 1000);
+        t.record_all(s(1), &[b"a"], 1000, 0).unwrap();
+        let refused = t.record_all(s(1), &[b"b", b"a"], 1000, 0);
         assert_eq!(refused, Err(ErrorCode::IdempotencyDuplicate));
         let long = vec![b'x'; MAX_MSG_ID_LEN + 1];
-        let refused = t.record_all(s(1), &[b"b", &long], 1000);
+        let refused = t.record_all(s(1), &[b"b", &long], 1000, 0);
         assert_eq!(refused, Err(ErrorCode::InvalidLength));
-        t.record_all(s(1), &[b"b"], 1000).unwrap();
+        t.record_all(s(1), &[b"b"], 1000, 0).unwrap();
         assert_eq!(t.id_count(), 2);
     }
 }

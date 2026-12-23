@@ -394,8 +394,8 @@ async fn delayed_publish_respects_discard_new_quota() {
 // nack_delay — a DIFFERENT mechanism from publish_delayed.
 //
 // publish_delayed parks the entry with a deliver_at_ms timestamp and the
-// journal matures it. nack_delay schedules a cursor rewind through the
-// shard's timing wheel instead. Nothing in this suite covered the wheel
+// journal matures it. nack_delay goes through the shard's timing wheel
+// instead. Nothing in this suite covered the wheel
 // path, so a rounding defect there went unseen until a C client test
 // measured it.
 //

@@ -1,21 +1,12 @@
 //! Drain-event ring overflow must not starve released messages.
 //!
-//! The drain's redelivery-suppression set (`ConsumerSubjects::suppressed`)
-//! is fed on delivery by the drain itself and RELEASED by the command
-//! thread via `DrainEvent::Ack { op: Released }` over a fixed-capacity
-//! (2048) SPSC ring. A binding retirement (connection death) releases
-//! EVERY pending entry of the binding in a single delta, pushed into the
-//! ring before `gate.release()` — so with more than 2048 unacked
-//! in-flight messages the ring overflows deterministically while the
-//! drain is parked.
+//! The command worker tells the drain what has to be given again over a
+//! ring of fixed capacity (2048). A connection that dies gives back every
+//! message it had in flight at once, so with more than 2048 of them the ring
+//! overflows while the drain is parked.
 //!
-//! Before the fix the overflow was silently dropped: the excess seqs
-//! stayed suppressed forever (the contiguous ack-floor cannot rise past
-//! an unacked seq, and resubscribe replays from the consumer cursor,
-//! above them) — permanent starvation of `N - 2048` messages. The fix
-//! retains overflowed events on a command-side retry queue
-//! (`pending_drain_acks`, mirroring the H11 `pending_consumer_remove`
-//! pattern) and re-signals the cursor rewind when they finally land.
+//! What does not fit has to wait at the command worker (`shard/outbox.rs`):
+//! a lost event is a message nobody gives again.
 //!
 //! This test: deliver > 2048 messages unacked, kill the connection
 //! abruptly (bulk retirement → guaranteed ring overflow), resubscribe

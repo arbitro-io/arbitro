@@ -1,818 +1,68 @@
-//! Shard command handlers — all commands processed on the command thread.
-//!
-//! The command thread **owns** the engine (`&mut self`). No Mutex.
-//! After engine mutations, handlers update `SharedCounters` atomically
-//! and swap `DrainSnapshot` for structural changes.
-
-use arbitro_engine_v2::command::{AckEntry, Command};
-use arbitro_engine_v2::types::*;
+//! Streams, consumers and their messages: what is created, deleted and asked.
 
 use crate::shard::command::*;
-use crate::shard::worker::{rewind_released, ActiveBinding, CommandWorker, StreamRetention};
+use crate::shard::deliveries::After;
+use crate::shard::subscriptions::addressee;
+use crate::shard::worker::{CommandWorker, StreamRetention};
 
 impl CommandWorker {
-    /// Tenant isolation for an ack/nack batch: may `conn` release these
-    /// entries on `consumer_id`?
-    ///
-    /// For an entry that names its subscription, isolation IS the lookup —
-    /// the index is keyed by (connection, subscription), so an id belonging
-    /// to someone else's connection MISSES instead of resolving to a
-    /// stranger's binding and being rejected afterwards. The id is
-    /// client-authored, so the connection has to be in the key, not in a
-    /// check that follows it. Every named entry must resolve: one foreign id
-    /// rejects the whole batch rather than letting a later valid entry
-    /// vouch for it.
-    ///
-    /// Entries that name no subscription (`AckBatchReq`'s bare seqs, nacks —
-    /// `NackAction` spends its spare word on `delay_ms`) can only be checked
-    /// at consumer granularity, which is the coarser `(conn, consumer)`
-    /// index. Still one hash, no walk over the shard's bindings.
-    #[inline]
-    fn connection_owns(
-        &self,
-        conn: ConnectionId,
-        consumer_id: ConsumerId,
-        entries: &[AckEntry],
-    ) -> bool {
-        let catalog = &self.engine.ctx().catalog;
-        let mut named = false;
-        for entry in entries {
-            if entry.sub_id == 0 {
-                continue;
-            }
+    // ── Streams ─────────────────────────────────────────────────────────
 
-            named = true;
-
-            let hit = catalog
-                .binding_for_subscription(conn, entry.sub_id)
-                .is_some_and(|b| b.consumer_id == consumer_id);
-
-            if !hit {
-                return false;
-            }
-        }
-        named || catalog.connection_owns_consumer(conn, consumer_id)
-    }
-
-    // ── Hot path — ack / nack ───────────────────────────────────────────
-
-    pub(in crate::shard) fn handle_ack(&mut self, cmd: AckCmd) {
-        crate::lifecycle_trace!("a10_acker_enter", 0, cmd.entries.len() as u64, "shard");
-
-        let conn = ConnectionId(cmd.conn_id);
-        if !self.connection_owns(conn, cmd.consumer_id, &cmd.entries) {
-            let _ = cmd.reply.send(AckReply {
-                accepted: 0,
-                rejected: cmd.entries.len() as u32,
-            });
-            return;
-        }
-
-        // Process pending drain notifications first so pending list is current.
-        self.drain_notifications();
-        if self.ack_deletes(cmd.consumer_id) {
-            self.tombstone_held(conn, &cmd);
-        }
-
-        // Temporal-isolation floor: advance the consumer's contiguous-
-        // acked floor with the entries that will actually match a
-        // pending delivery — the engine's exact ack criterion, checked
-        // BEFORE `Command::Ack` removes them from `pending`. Feeding raw
-        // client seqs instead would let a bogus/double ack advance the
-        // floor past an owed (undelivered or nacked) seq and lose it.
-        // The updated floor rides the `DrainEvent::Ack` events emitted
-        // in `apply_delta_and_sync` below. See `shard/ack_floor.rs`.
-        {
-            let catalog = &self.engine.ctx().catalog;
-            let floors = &mut self.ack_floors;
-            for entry in &cmd.entries {
-                // Named acks reach their binding in one hash — the gate above
-                // already proved the pair resolves to this consumer.
-                if entry.sub_id != 0 {
-                    if let Some(b) = catalog.binding_for_subscription(conn, entry.sub_id) {
-                        if b.stream_id == entry.stream_id && b.pending.contains_key(&entry.seq) {
-                            floors.record_acked(cmd.consumer_id.0, entry.seq);
-                        }
-                    }
-                    continue;
-                }
-                for &bid in catalog.bindings_for_consumer(cmd.consumer_id) {
-                    if let Some(b) = catalog.binding(bid) {
-                        if b.stream_id == entry.stream_id && b.pending.contains_key(&entry.seq) {
-                            floors.record_acked(cmd.consumer_id.0, entry.seq);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let delta = self.engine.execute(&Command::Ack {
-            conn_id: conn,
-            consumer_id: cmd.consumer_id,
-            entries: &cmd.entries,
-        });
-
-        // Clear DLQ nack counts for acked entries.
-        for entry in &cmd.entries {
-            self.dlq_nack_counts.remove(&(cmd.consumer_id.0, entry.seq));
-        }
-
-        // Persist the contiguous ack floor, never the raw max: a resume
-        // after the max skips any unacked seq below it, and a client-sent
-        // seq the engine never matched could move it anywhere.
-        let floor = self.ack_floors.floor(cmd.consumer_id.0);
-        if floor > self.names.consumer_cursor(cmd.consumer_id).unwrap_or(0) {
-            self.names.set_consumer_cursor(cmd.consumer_id, floor);
-        }
-
-        // A4: decrement the shared atomics by what the engine actually
-        // matched against pending — one `subject_hashes_acked` event is
-        // emitted per matched entry (see engine execute.rs Command::Ack).
-        // Decrementing blindly by `entries.len()` let a double-ack or a
-        // never-delivered-seq ack drive the u32 below zero (wrap), which
-        // permanently wedged the consumer and its queue group.
-        let matched = delta.subject_hashes_acked.len() as u32;
-        let accepted = cmd.entries.len() as u32;
-        crate::lifecycle_trace!("a12_engine_ack_done", 0, accepted as u64, "shard");
-
-        // Decrement atomic inflight counters.
-        // The engine already decremented its internal counters via execute().
-        // Now sync the shared atomics so drain sees freed capacity.
-        if let Some(consumer) = self.engine.consumer(cmd.consumer_id) {
-            let queue_id = consumer.queue_id;
-            if matched > 0 {
-                self.counters
-                    .dec_inflight_bulk(cmd.consumer_id.0, queue_id.0, matched);
-            }
-        }
-        // Subject inflight decremented by apply_delta_and_sync below.
-
-        if matched > 0 {
-            // Release gate so drain re-checks from current cursor.
-            // Cursor already stopped at lowest_skipped in the drain cycle,
-            // so freed capacity will be used on the next cycle.
-            crate::lifecycle_trace!("a12c_acker_gate_fire", 0, 0, "shard");
-            self.gate.release();
-            crate::lifecycle_trace!("a13_acker_gate_released", 0, 0, "shard");
-        }
-
-        // Handle delta (demand changes, binding retirements).
-        // `true`: this delta comes from `Command::Ack` — every released
-        // seq was genuinely acked and enters the drain's redelivery-
-        // suppression set (see `drain_events::SuppressOp::Acked`).
-        self.apply_delta_and_sync(&delta, true);
-
-        let _ = cmd.reply.send(AckReply {
-            accepted,
-            rejected: 0,
-        });
-        crate::lifecycle_trace!("a14_acker_reply_sent", 0, 0, "shard");
-    }
-
-    pub(in crate::shard) fn handle_nack(&mut self, mut cmd: NackCmd) {
-        let conn = ConnectionId(cmd.conn_id);
-        if !self.connection_owns(conn, cmd.consumer_id, &cmd.entries) {
-            let _ = cmd.reply.send(NackReply {
-                requeued: 0,
-                not_found: cmd.entries.len() as u32,
-            });
-            return;
-        }
-
-        // Only a message in flight to this connection can be nacked: anything
-        // else would cost a wheel timer, a DLQ counter or a shard-wide rewind.
-        self.drain_notifications();
-        let named = cmd.entries.len() as u32;
-        cmd.entries.retain(|e| self.pending_on_connection(conn, cmd.consumer_id, e));
-        let not_found = named - cmd.entries.len() as u32;
-        if cmd.entries.is_empty() {
-            let _ = cmd.reply.send(NackReply { requeued: 0, not_found });
-            return;
-        }
-
-        // ── DLQ check ──────────────────────────────────────────────────
-        // If the consumer has max_nack > 0, track per-(consumer, seq)
-        // nack counts. Entries that exceed the threshold are acked from
-        // the original stream and published to the DLQ stream.
-        let max_nack = self
-            .engine
-            .consumer(cmd.consumer_id)
-            .map(|c| c.max_nack)
-            .unwrap_or(0);
-
-        let cmd = if max_nack > 0 {
-            let mut dlq_seqs = Vec::new();
-            let mut keep = Vec::new();
-            for entry in &cmd.entries {
-                let key = (cmd.consumer_id.0, entry.seq);
-                let count = self.dlq_nack_counts.entry(key).or_insert(0);
-                *count += 1;
-                if *count > max_nack {
-                    dlq_seqs.push(*entry);
-                    self.dlq_nack_counts.remove(&key);
-                } else {
-                    keep.push(*entry);
-                }
-            }
-
-            if !dlq_seqs.is_empty() {
-                // HOTFIX (silent data loss): the broker-native DLQ publish path
-                // is NOT wired. The previous code acked these entries off the
-                // stream (destroying them) and only logged at debug — while the
-                // NackReply told the client they were "requeued". Until a real
-                // move-to-DLQ primitive exists (durable publish-then-ack to a
-                // DLQ stream), a message that exceeds max_nack MUST NOT be
-                // dropped. Redeliver it (equivalent to max_nack==0) and warn.
-                // The full DLQ implementation will replace this branch.
-                for dlq_entry in &dlq_seqs {
-                    tracing::warn!(
-                        consumer_id = cmd.consumer_id.0,
-                        seq = dlq_entry.seq,
-                        max_nack,
-                        "max_nack exceeded but broker DLQ is not implemented; \
-                         redelivering instead of dropping (no data loss)"
-                    );
-                }
-                keep.append(&mut dlq_seqs);
-            }
-
-            if keep.is_empty() {
-                let _ = cmd.reply.send(NackReply {
-                    requeued: dlq_seqs.len() as u32,
-                    not_found,
-                });
-                return;
-            }
-
-            // Continue with the surviving entries.
-            NackCmd {
-                consumer_id: cmd.consumer_id,
-                conn_id: cmd.conn_id,
-                entries: keep,
-                delay_ms: cmd.delay_ms,
-                reply: cmd.reply,
-            }
-        } else {
-            cmd
-        };
-
-        if cmd.delay_ms > 0 {
-            // ── Delayed nack: insert into timing wheel, don't rewind yet ──
-            // Engine Nack releases inflight + removes from pending NOW.
-            // The wheel tick will rewind cursor later for redelivery.
-            let delta = self.engine.execute(&Command::Nack {
-                conn_id: conn,
-                consumer_id: cmd.consumer_id,
-                entries: &cmd.entries,
-            });
-
-            let requeued = cmd.entries.len() as u32;
-
-            // A4: decrement by the engine's matched count (one
-            // `subject_hashes_acked` event per pending entry actually
-            // released), never blindly by request size — see handle_ack.
-            let matched = delta.subject_hashes_acked.len() as u32;
-            if let Some(consumer) = self.engine.consumer(cmd.consumer_id) {
-                let queue_id = consumer.queue_id;
-                if matched > 0 {
-                    self.counters
-                        .dec_inflight_bulk(cmd.consumer_id.0, queue_id.0, matched);
-                }
-            }
-
-            self.apply_delta_and_sync(&delta, false);
-
-            // The instant the caller asked for. This used to round up to
-            // whole seconds and clamp at `WHEEL_BUCKETS - 1`, because the
-            // flat ring could not express anything further out — a
-            // request for ten minutes came back after 119 seconds and
-            // nobody was told. No rounding beyond the wheel's own
-            // resolution now, and no ceiling.
-            self.ensure_wheel();
-            let deadline_ms = self.now_ms() + u64::from(cmd.delay_ms);
-            let wheel = self.wheel.as_mut().unwrap();
-            for entry in &cmd.entries {
-                let outcome = wheel.insert(
-                    arbitro_common::WheelEntry {
-                        seq: entry.seq,
-                        consumer_id: cmd.consumer_id.0,
-                        subject_hash: 0, // not needed for nack-delay rewind
-                        kind: arbitro_common::WheelEntryKind::NackDelay,
-                    },
-                    deadline_ms,
-                );
-                debug_assert_eq!(
-                    outcome,
-                    arbitro_common::Insert::Scheduled,
-                    "delay_ms > 0 guards this branch"
-                );
-            }
-            self.rearm_timer();
-
-            let _ = cmd.reply.send(NackReply {
-                requeued,
-                not_found,
-            });
-        } else {
-            // ── Immediate nack: existing behavior ─────────────────────────
-            let delta = self.engine.execute(&Command::Nack {
-                conn_id: conn,
-                consumer_id: cmd.consumer_id,
-                entries: &cmd.entries,
-            });
-
-            let requeued = cmd.entries.len() as u32;
-
-            // A4: decrement by the engine's matched count (one
-            // `subject_hashes_acked` event per pending entry actually
-            // released), never blindly by request size — see handle_ack.
-            let matched = delta.subject_hashes_acked.len() as u32;
-            if let Some(consumer) = self.engine.consumer(cmd.consumer_id) {
-                let queue_id = consumer.queue_id;
-                if matched > 0 {
-                    self.counters
-                        .dec_inflight_bulk(cmd.consumer_id.0, queue_id.0, matched);
-                }
-            }
-
-            self.apply_delta_and_sync(&delta, false);
-
-            if requeued > 0 {
-                // Rewind cursor to re-scan nacked entries.
-                //
-                // BUG3/M3: same protocol as handle_bind / retirement
-                // (`rewind_released`: set_cursor + signal_rewind), NOT a
-                // bare set_cursor + clear_rewind. A drain cycle already
-                // past its top-of-cycle `take_rewind` writes `new_cursor`
-                // forward at cycle end, clobbering a bare set_cursor — and
-                // the old unconditional `clear_rewind()` wiped any
-                // co-pending rewind signalled by a retirement or
-                // resubscribe, skipping those seqs forever (message loss).
-                // `signal_rewind` is durable (consumed at the top of the
-                // drain's next cycle) and min-composes with concurrent
-                // signals.
-                let min_seq = cmd.entries.iter().map(|e| e.seq).min().unwrap_or(0);
-                rewind_released(&self.counters, min_seq);
-                self.gate.release();
-            }
-
-            let _ = cmd.reply.send(NackReply {
-                requeued,
-                not_found,
-            });
-        }
-    }
-
-    // ── Admin — subscribe / unsubscribe ─────────────────────────────────
-
-    pub(in crate::shard) fn handle_subscribe(&mut self, cmd: SubscribeCmd) {
-        let connection_id = cmd.connection_id;
-        let consumer_id = cmd.consumer_config.id;
-        // Resolved above the shard split; a consumer may host several.
-        let subscription_id = cmd.subscription_config.id;
-
-        let stream_ok = self.engine.create_stream(cmd.stream_config).is_ok();
-        // Subscribe's ensure-consumer is best-effort — if the consumer
-        // already exists (from a prior CreateConsumer), just proceed
-        // regardless of config differences. ConfigMismatch only matters
-        // for explicit CreateConsumer requests.
-        let consumer_ok = match self.engine.create_consumer(cmd.consumer_config) {
-            Ok(_) => true,
-            Err(e) if e.code() == arbitro_engine_v2::error::ErrorCode::ConsumerConfigMismatch => {
-                true
-            }
-            Err(_) => false,
-        };
-        let sub_ok = self
-            .engine
-            .create_subscription(cmd.subscription_config)
-            .is_ok();
-
-        if stream_ok && consumer_ok && sub_ok {
-            let (result, events) = self.engine.subscribe(connection_id, subscription_id);
-
-            if let Ok(binding_id) = result {
-                let consumer = self.engine.consumer(consumer_id);
-
-                let max_inflight = consumer.map(|c| c.max_inflight).unwrap_or(u32::MAX);
-                let stream_id = consumer.map(|c| c.stream_id).unwrap_or(StreamId(0));
-                let queue_id = consumer.map(|c| c.queue_id).unwrap_or(QueueId(0));
-                let fire_and_forget = consumer
-                    .map(|c| c.ack_policy == AckPolicy::None)
-                    .unwrap_or(false);
-                let ack_wait_ms = consumer.map(|c| c.ack_wait_ms).unwrap_or(0);
-
-                // Per-binding deliver floor: seqs at or below it were never
-                // owed to this consumer. New (1) carries the journal tail
-                // stamped at consumer CREATION in `start_seq` (see
-                // `v2_create_consumer`); ByStartSeq (2) skips everything
-                // below the requested start. Carried in the DrainSnapshot so
-                // the drain sees the binding and its floor atomically — the
-                // shared cursor is never moved FORWARD to express a start
-                // position (that would skip seqs owed to siblings).
-                let deliver_floor = deliver_floor_for(cmd.deliver_policy, cmd.start_seq);
-                // Seed the contiguous-acked floor to match: nothing at or
-                // below the deliver floor can ever become pending, so the
-                // invariant holds and the first real ack (floor + 1)
-                // advances it contiguously instead of stalling forever in
-                // the out-of-order set.
-                if deliver_floor > 0 {
-                    self.ack_floors.seed(consumer_id.0, deliver_floor);
-                }
-                // Everything at or below the persisted cursor was acked
-                // contiguously, so it is a valid floor too. Without it a
-                // resumed consumer's acks start above an empty floor, wait
-                // out of order forever, and the cursor never moves again.
-                let persisted = self.names.consumer_cursor(consumer_id).unwrap_or(0);
-                if persisted > 0 {
-                    self.ack_floors.seed(consumer_id.0, persisted);
-                }
-
-                // Skip binding if connection disappeared before subscribe
-                // applied — stale demand cleaned up by mark_connection_dead.
-                let external_sub_id = self
-                    .engine
-                    .ctx()
-                    .catalog
-                    .binding(binding_id)
-                    .map(|b| b.external_sub_id)
-                    .unwrap_or(0);
-                if let Some(write_tx) = self.registry.get_write_tx(connection_id.0) {
-                    let write_failed = self
-                        .registry
-                        .get_write_failed(connection_id.0)
-                        .unwrap_or_else(|| {
-                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))
-                        });
-                    self.bindings.push(ActiveBinding {
-                        binding_id,
-                        connection_id,
-                        consumer_id,
-                        subscription_id,
-                        // Assigned by the snapshot rebuild below.
-                        group_idx: u32::MAX,
-                        external_sub_id,
-                        stream_id,
-                        queue_id,
-                        max_inflight,
-                        fire_and_forget,
-                        ack_wait_ms,
-                        deliver_floor,
-                        resume_seq: resume_seq_for(cmd.deliver_policy, cmd.start_seq, persisted),
-                        write_tx,
-                        write_failed,
-                    });
-                }
-
-                // Increment demand atomic (but DON'T release gate yet).
-                self.counters.inc_demand(stream_id.raw());
-            }
-
-            // Apply delta (bindings_retired cleanup).
-            // NOTE: gate.release() inside apply_delta_and_sync is safe because
-            // we rebuild snapshot below before returning.
-            let _had_demand_event = !events.demand_became_available.is_empty();
-            for &bid in &events.bindings_retired {
-                self.bindings.retain(|b| b.binding_id != bid);
-            }
-
-            // Rebuild snapshot BEFORE gate release — drain must see new binding.
-            self.rebuild_and_swap_snapshot();
-
-            // LAST: release gate — everything is ready.
-            self.gate.release();
-        }
-
-        let _ = cmd.reply.send(stream_ok && consumer_ok && sub_ok);
-    }
-
-    pub(in crate::shard) fn handle_unsubscribe(&mut self, cmd: UnsubscribeCmd) {
-        let consumer_id = cmd.consumer_id;
-        let binding_ids: Vec<_> = self
-            .bindings
-            .iter()
-            .filter(|b| b.consumer_id == consumer_id && b.connection_id == cmd.connection_id)
-            .filter(|b| cmd.only.is_none_or(|sid| b.subscription_id == sid))
-            .map(|b| (b.binding_id, b.stream_id))
-            .collect();
-
-        for (bid, stream_id) in binding_ids {
-            let events = self.engine.unsubscribe(bid);
-            // Decrement demand.
-            self.counters.dec_demand(stream_id.raw());
-            self.apply_delta_and_sync(&events, false);
-        }
-
-        self.rebuild_and_swap_snapshot();
-        let _ = cmd.reply.send(true);
-    }
-
-    // ── Admin — stream lifecycle ────────────────────────────────────────
-
-    pub(in crate::shard) fn handle_create_stream(&mut self, cmd: CreateStreamCmd) {
+    pub(super) fn handle_create_stream(&mut self, cmd: CreateStreamCmd) {
         let stream_id = cmd.config.id;
         let ok = self.engine.create_stream(cmd.config).is_ok();
-        let StreamLimits { max_age_ms, retention: policy } = cmd.limits;
-        // ensure_stream is idempotent (Ok for both new and existing): asking
-        // again changes the limits, never the birth seq, which would hide the
-        // messages the stream already has.
-        let existing = self.stream_retention.get(&stream_id).map(|r| r.created_at_seq);
         if ok {
+            // Asking for a stream again changes its limits, never its birth
+            // seq, which would hide the messages it already has.
+            let existing = self.stream_retention.get(&stream_id).map(|r| r.created_at_seq);
             let created_at_seq = match existing {
                 Some(seq) => seq,
                 None if self.replay_mode => 0,
                 None => self.store.lock().info().last_seq + 1,
             };
-            let retention = StreamRetention { max_age_ms, policy, created_at_seq };
+            let retention = StreamRetention {
+                max_age_ms: cmd.limits.max_age_ms,
+                policy: cmd.limits.retention,
+                created_at_seq,
+            };
             self.stream_retention.insert(stream_id, retention);
-            self.rebuild_and_swap_snapshot();
-            if existing.is_none() && !self.replay_mode {
+            self.outbox.snapshot_due();
+            self.tell_drain();
+            if existing.is_none() {
                 self.save_stream_lifecycle();
             }
         }
         let _ = cmd.reply.send(ok);
     }
 
-    pub(in crate::shard) fn handle_delete_stream(&mut self, cmd: DeleteStreamCmd) {
-        // Decrement demand for all bindings on this stream.
-        let stream_binding_count = self
-            .bindings
-            .iter()
-            .filter(|b| b.stream_id == cmd.stream_id)
-            .count();
-        for _ in 0..stream_binding_count {
-            self.counters.dec_demand(cmd.stream_id.raw());
-        }
-
+    pub(super) fn handle_delete_stream(&mut self, cmd: DeleteStreamCmd) {
         let events = self.engine.delete_stream(cmd.stream_id);
-        self.apply_delta_and_sync(&events, false);
+        self.apply(&events, After::GiveAgain);
         self.stream_retention.remove(&cmd.stream_id);
-        self.idempotency_tracker
-            .write()
-            .remove(&cmd.stream_id.raw());
+        self.idempotency.write().remove(&cmd.stream_id.raw());
         if cmd.purge_disk {
             self.store.lock().tombstone_stream(cmd.stream_id.raw());
             self.sweep_soon();
         }
-        self.rebuild_and_swap_snapshot();
-        if !self.replay_mode {
-            self.save_stream_lifecycle();
-        }
+        self.outbox.snapshot_due();
+        self.tell_drain();
+        self.save_stream_lifecycle();
         let _ = cmd.reply.send(true);
     }
 
-    // ── Admin — consumer lifecycle ──────────────────────────────────────
-
-    pub(in crate::shard) fn handle_create_consumer(&mut self, cmd: CreateConsumerCmd) {
-        let stream_id = cmd.config.stream_id;
-        // Tail read BEFORE the engine create: a publish racing with the
-        // creation then lands ABOVE a DeliverPolicy::New consumer's floor
-        // and is still delivered — over-delivery to a brand-new consumer
-        // is benign, silently skipping a message published after creation
-        // would be loss.
-        let journal_tail = self.store.lock().info().last_seq;
-        match self.engine.create_consumer(cmd.config) {
-            Ok(true) => {
-                // Newly created — apply subject limits.
-                for (pattern, limit) in &cmd.max_subject_inflights {
-                    let _ = self
-                        .engine
-                        .set_max_subject_inflight(stream_id, pattern, *limit);
-                }
-                let _ = cmd.reply.send(CreateConsumerReply {
-                    code: 1,
-                    journal_tail,
-                });
-            }
-            Ok(false) => {
-                // Already existed, same config — idempotent.
-                let _ = cmd.reply.send(CreateConsumerReply {
-                    code: 0,
-                    journal_tail,
-                });
-            }
-            // Config mismatch and any other error → rejection.
-            Err(_) => {
-                let _ = cmd.reply.send(CreateConsumerReply {
-                    code: 2,
-                    journal_tail,
-                });
-            }
-        }
-    }
-
-    pub(in crate::shard) fn handle_delete_consumer(&mut self, cmd: DeleteConsumerCmd) {
-        // Decrement demand for all bindings of this consumer.
-        let consumer_bindings: Vec<_> = self
-            .bindings
-            .iter()
-            .filter(|b| b.consumer_id == cmd.consumer_id)
-            .map(|b| b.stream_id)
-            .collect();
-        for stream_id in consumer_bindings {
-            self.counters.dec_demand(stream_id.raw());
-        }
-
-        let events = self.engine.delete_consumer(cmd.consumer_id);
-        self.apply_delta_and_sync(&events, false);
-
-        // Audit #10: drop this consumer's per-(consumer, seq) DLQ nack
-        // counters. They were only removed on ack or on reaching the
-        // max_nack threshold, so deleting a nack-heavy consumer leaked
-        // its entries forever.
-        crate::shard::worker::clear_consumer_nack_counts(
-            &mut self.dlq_nack_counts,
-            cmd.consumer_id.0,
-        );
-
-        // Tell the drain to release this consumer's per-subject state.
-        // H11: if the ring is full now, queue the cleanup on
-        // `pending_consumer_remove` so the worker's main loop retries
-        // it on the next iteration — leaving the slot allocated would
-        // wedge the ConsumerSubjects index forever once the consumer
-        // is gone (no future Ack will arrive to dec the count).
-        if self
-            .drain_evt_tx
-            .try_send(crate::shard::drain_events::DrainEvent::ConsumerRemoved {
-                consumer_id: cmd.consumer_id,
-            })
-            .is_err()
-        {
-            self.silent_drops.inc_drain_evt();
-            self.pending_consumer_remove.push(cmd.consumer_id);
-        }
-        self.gate.release();
-
-        self.rebuild_and_swap_snapshot();
-        let _ = cmd.reply.send(true);
-    }
-
-    // ── Admin — connection lifecycle ────────────────────────────────────
-
-    pub(in crate::shard) fn handle_open_connection(&mut self, cmd: OpenConnectionCmd) {
-        self.engine.open_connection(cmd.connection_id, cmd.node_id);
-        let _ = cmd.reply.send(());
-    }
-
-    pub(in crate::shard) fn handle_drain_connection(&mut self, cmd: DrainConnectionCmd) {
-        // Apply queued `Delivered` notifications BEFORE retiring the
-        // connection's bindings, so `binding.pending` is complete when
-        // `mark_connection_dead`'s retirement walk emits the `Released`
-        // events (same pattern as `handle_ack`). This keeps the common
-        // case on the mainline retirement path; deliveries that land in
-        // the notify ring after this point (the drain can be mid-cycle)
-        // are caught by the retired-binding reversal in
-        // `handle_notification`.
-        self.drain_notifications();
-
-        // Decrement demand for all bindings of this connection.
-        let conn_bindings: Vec<_> = self
-            .bindings
-            .iter()
-            .filter(|b| b.connection_id == cmd.connection_id)
-            .map(|b| b.stream_id)
-            .collect();
-        for stream_id in &conn_bindings {
-            self.counters.dec_demand(stream_id.raw());
-        }
-
-        let events = self.engine.mark_connection_dead(cmd.connection_id);
-        self.apply_delta_and_sync(&events, false);
-        self.rebuild_and_swap_snapshot();
-        let _ = cmd.reply.send(());
-    }
-
-    // ── Admin — bind ────────────────────────────────────────────────────
-
-    pub(in crate::shard) fn handle_bind(&mut self, cmd: BindCmd) {
-        let (result, events) = self
-            .engine
-            .subscribe(cmd.connection_id, cmd.subscription_id);
-
-        if let Ok(binding_id) = result {
-            let consumer_id = ConsumerId(cmd.subscription_id.0);
-            let consumer = self.engine.consumer(consumer_id);
-
-            let max_inflight = consumer.map(|c| c.max_inflight).unwrap_or(u32::MAX);
-            let stream_id = consumer.map(|c| c.stream_id).unwrap_or(StreamId(0));
-            let queue_id = consumer.map(|c| c.queue_id).unwrap_or(QueueId(0));
-            let fire_and_forget = consumer
-                .map(|c| c.ack_policy == AckPolicy::None)
-                .unwrap_or(false);
-            let ack_wait_ms = consumer.map(|c| c.ack_wait_ms).unwrap_or(0);
-
-            // Same deliver-floor derivation as handle_subscribe — bind has
-            // no policy in its command, so recover it from the registry.
-            let (deliver_policy, start_seq) = self
-                .names
-                .consumer_deliver_policy(consumer_id)
-                .unwrap_or((0, 0));
-            let deliver_floor = deliver_floor_for(deliver_policy, start_seq);
-            if deliver_floor > 0 {
-                self.ack_floors.seed(consumer_id.0, deliver_floor);
-            }
-
-            let external_sub_id = self
-                .engine
-                .ctx()
-                .catalog
-                .binding(binding_id)
-                .map(|b| b.external_sub_id)
-                .unwrap_or(0);
-            if let Some(write_tx) = self.registry.get_write_tx(cmd.connection_id.0) {
-                let write_failed = self
-                    .registry
-                    .get_write_failed(cmd.connection_id.0)
-                    .unwrap_or_else(|| {
-                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))
-                    });
-                self.bindings.push(ActiveBinding {
-                    binding_id,
-                    connection_id: cmd.connection_id,
-                    consumer_id,
-                    subscription_id: cmd.subscription_id,
-                    // Assigned by the snapshot rebuild below.
-                    group_idx: u32::MAX,
-                    external_sub_id,
-                    stream_id,
-                    queue_id,
-                    max_inflight,
-                    fire_and_forget,
-                    ack_wait_ms,
-                    deliver_floor,
-                    resume_seq: 1,
-                    write_tx,
-                    write_failed,
-                });
-            }
-
-            // Increment demand (but don't release gate yet).
-            self.counters.inc_demand(stream_id.raw());
-        }
-
-        // Retire any bindings from delta.
-        for &bid in &events.bindings_retired {
-            self.bindings.retain(|b| b.binding_id != bid);
-        }
-
-        // Rebuild snapshot BEFORE gate release.
-        self.rebuild_and_swap_snapshot();
-
-        // LAST: release gate.
-        self.gate.release();
-        let _ = cmd.reply.send(());
-    }
-
-    // ── Query ───────────────────────────────────────────────────────────
-
-    pub(in crate::shard) fn handle_list_streams(&mut self, cmd: ListStreamsCmd) {
-        let streams = self
-            .engine
-            .list_streams()
-            .into_iter()
-            .map(|(id, name)| (id.raw(), name))
-            .collect();
-        let _ = cmd.reply.send(ListStreamsReply { streams });
-    }
-
-    pub(in crate::shard) fn handle_list_consumers(&mut self, cmd: ListConsumersCmd) {
-        let consumers = self
-            .engine
-            .list_consumers()
-            .into_iter()
-            .map(|(cid, sid, qid, paused)| (cid.0, sid.raw(), qid.0, paused))
-            .collect();
-        let _ = cmd.reply.send(ListConsumersReply { consumers });
-    }
-
-    pub(in crate::shard) fn handle_store_info(&mut self, cmd: StoreInfoCmd) {
-        let info = self.store.lock().info();
-        let _ = cmd.reply.send(StoreInfoReply {
-            messages: info.messages,
-            bytes: info.bytes,
-        });
-    }
-
-    // ── Stream content management ───────────────────────────────────────
-
-    pub(in crate::shard) fn handle_purge_stream(&mut self, cmd: PurgeStreamCmd) {
-        // Never `Store::purge()`: the shard holds other streams too. The drain
-        // cursor stays put for the same reason, and skips what is dead.
+    pub(super) fn handle_purge_stream(&mut self, cmd: PurgeStreamCmd) {
+        // Never `Store::purge()`: the shard holds other streams too.
         let deleted = self.store.lock().tombstone_stream(cmd.stream_id.0);
         self.sweep_soon();
         let _ = cmd.reply.send(deleted);
     }
 
-    pub(in crate::shard) fn handle_drain_subject(&mut self, cmd: DrainSubjectCmd) {
-        // The stream_id has always arrived on this command; it just had
-        // nowhere to go, because `Store::drain` only took a subject and
-        // swept the whole shard. Same defect class as PurgeStream.
+    pub(super) fn handle_drain_subject(&mut self, cmd: DrainSubjectCmd) {
         let deleted = self.store.lock().drain(cmd.stream_id.0, &cmd.subject);
         let _ = cmd.reply.send(deleted);
     }
 
-    pub(in crate::shard) fn handle_delete_message(&mut self, cmd: DeleteMessageCmd) {
+    pub(super) fn handle_delete_message(&mut self, cmd: DeleteMessageCmd) {
         let mut store = self.store.lock();
         let mut in_stream = false;
         let _ = store.get(cmd.seq, &mut |e| in_stream = e.stream_id == cmd.stream_id.0);
@@ -820,41 +70,50 @@ impl CommandWorker {
         let _ = cmd.reply.send(found);
     }
 
-    /// AckTerm = normal ack + tombstone the entry (prevents redelivery to ALL consumers).
-    pub(in crate::shard) fn handle_ack_term(&mut self, cmd: AckCmd) {
-        // Pending is registered from drain notifications; read it current.
-        self.drain_notifications();
-        self.tombstone_held(ConnectionId(cmd.conn_id), &cmd);
-        // Proceed with normal ack logic (release pending + inflight).
-        self.handle_ack(cmd);
+    pub(super) fn handle_list_streams(&mut self, cmd: ListStreamsCmd) {
+        let streams = self.engine.list_streams();
+        let streams = streams.into_iter().map(|(id, name)| (id.raw(), name)).collect();
+        let _ = cmd.reply.send(ListStreamsReply { streams });
     }
 
-    /// Delete the messages this ack names. Only one that `conn` holds for the
-    /// consumer may be deleted, or any client could delete anything.
-    fn tombstone_held(&mut self, conn: ConnectionId, cmd: &AckCmd) {
-        let held = |e: &&AckEntry| self.pending_on_connection(conn, cmd.consumer_id, e);
-        let seqs: Vec<u64> = cmd.entries.iter().filter(held).map(|e| e.seq).collect();
-        self.store.lock().tombstone(&seqs);
+    pub(super) fn handle_store_info(&mut self, cmd: StoreInfoCmd) {
+        let info = self.store.lock().info();
+        let _ = cmd.reply.send(StoreInfoReply {
+            messages: info.messages,
+            bytes: info.bytes,
+        });
     }
 
-    /// `entry.seq` is in flight on a binding of `consumer` held by `conn`.
-    fn pending_on_connection(&self, conn: ConnectionId, consumer: ConsumerId, entry: &AckEntry) -> bool {
-        let catalog = &self.engine.ctx().catalog;
-        if entry.sub_id != 0 {
-            return catalog
-                .binding_for_subscription(conn, entry.sub_id)
-                .is_some_and(|b| b.consumer_id == consumer && b.is_pending(entry.seq));
-        }
-        catalog
-            .bindings_for_consumer(consumer)
-            .iter()
-            .filter_map(|id| catalog.binding(*id))
-            .any(|b| b.connection_id == conn && b.is_pending(entry.seq))
+    // ── Consumers ───────────────────────────────────────────────────────
+
+    pub(super) fn handle_create_consumer(&mut self, cmd: CreateConsumerCmd) {
+        let stream_id = cmd.config.stream_id;
+        // Read before the consumer exists: a message published meanwhile is
+        // then one too many for a `New` consumer, never one it does not get.
+        let journal_tail = self.store.lock().info().last_seq;
+        let code = match self.engine.create_consumer(cmd.config) {
+            Ok(true) => {
+                for (pattern, limit) in &cmd.max_subject_inflights {
+                    let _ = self.engine.set_max_subject_inflight(stream_id, pattern, *limit);
+                }
+                1
+            }
+            Ok(false) => 0,
+            Err(_) => 2,
+        };
+        let _ = cmd.reply.send(CreateConsumerReply { code, journal_tail });
     }
 
-    // ── Admin — pause / resume ──────────────────────────────────────────
+    pub(super) fn handle_delete_consumer(&mut self, cmd: DeleteConsumerCmd) {
+        let events = self.engine.delete_consumer(cmd.consumer_id);
+        self.apply(&events, After::GiveAgain);
+        // At once: a crash now must not find the group's progress gone.
+        self.save_progress();
+        self.tell_drain();
+        let _ = cmd.reply.send(true);
+    }
 
-    pub(in crate::shard) fn handle_pause_consumer(&mut self, cmd: PauseConsumerCmd) {
+    pub(super) fn handle_pause_consumer(&mut self, cmd: PauseConsumerCmd) {
         let ok = self.engine.pause_consumer(cmd.consumer_id);
         if ok {
             self.counters.set_paused(cmd.consumer_id.0, true);
@@ -862,7 +121,7 @@ impl CommandWorker {
         let _ = cmd.reply.send(ok);
     }
 
-    pub(in crate::shard) fn handle_resume_consumer(&mut self, cmd: ResumeConsumerCmd) {
+    pub(super) fn handle_resume_consumer(&mut self, cmd: ResumeConsumerCmd) {
         let ok = self.engine.resume_consumer(cmd.consumer_id);
         if ok {
             self.counters.set_paused(cmd.consumer_id.0, false);
@@ -870,32 +129,32 @@ impl CommandWorker {
         }
         let _ = cmd.reply.send(ok);
     }
-}
 
-/// Per-binding deliver floor for a `(deliver_policy, start_seq)` pair:
-/// entries with `seq <= floor` are never delivered on the binding.
-/// New (1) stores the journal tail at consumer creation in `start_seq`
-/// (stamped by `v2_create_consumer`); ByStartSeq (2) starts at
-/// `start_seq`, so everything below it is off-limits. All (0) and
-/// unknown policies have no floor.
-#[inline]
-fn deliver_floor_for(deliver_policy: u8, start_seq: u64) -> u64 {
-    match deliver_policy {
-        1 => start_seq,
-        2 => start_seq.saturating_sub(1),
-        _ => 0,
+    pub(super) fn handle_list_consumers(&mut self, cmd: ListConsumersCmd) {
+        let consumers = self.engine.list_consumers().into_iter();
+        let consumers = consumers.map(|(id, stream, queue, paused)| (id.0, stream.raw(), queue.0, paused));
+        let _ = cmd.reply.send(ListConsumersReply {
+            consumers: consumers.collect(),
+        });
     }
-}
 
-/// First seq a new binding is owed. All (0) resumes after the last acked seq;
-/// New (1) after the creation floor, so what a sibling walked past since then
-/// is still delivered; ByStartSeq (2) at `start_seq`. Unknown replays it all.
-#[inline]
-fn resume_seq_for(deliver_policy: u8, start_seq: u64, last_acked: u64) -> u64 {
-    match deliver_policy {
-        0 => last_acked.saturating_add(1),
-        1 => start_seq.saturating_add(1),
-        2 => start_seq.max(1),
-        _ => 1,
+    pub(super) fn handle_consumer_states(&mut self, cmd: ConsumerStatesCmd) {
+        let _ = cmd.reply.send(self.engine.consumer_states_snapshot());
+    }
+
+    pub(super) fn handle_consumer_pending(&mut self, cmd: ConsumerPendingCmd) {
+        let count = self.engine.consumer_inflight(cmd.consumer_id) as u64;
+        let _ = cmd.reply.send(count);
+    }
+
+    pub(super) fn handle_consumer_cursor(&mut self, cmd: ConsumerCursorCmd) {
+        self.drain_notifications();
+        let queue = self.engine.consumer(cmd.consumer_id).map(|c| c.queue_id);
+        let cursor = queue.map_or(0, |queue| {
+            let addressee = addressee(queue, cmd.consumer_id);
+            self.recall(addressee);
+            self.ledger.cursor(addressee)
+        });
+        let _ = cmd.reply.send(cursor);
     }
 }

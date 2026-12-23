@@ -1,28 +1,24 @@
-//! Periodic consumer-cursor persistence — `CMD_CURSOR_UPDATE` records.
+//! Writes down how far the consumers got, so that a restarted broker goes on
+//! from there instead of delivering everything again.
 //!
-//! `handle_ack` tracks the highest acked seq per consumer in the
-//! `NameRegistry` (RAM only). This module appends the write side that was
-//! missing (A7): a background sweep records a `CMD_CURSOR_UPDATE` in the
-//! command log for every cursor that advanced since the last sweep, and a
-//! final flush runs on graceful shutdown. Recovery already replays the
-//! record (`persistence/recovery.rs`, `CMD_CURSOR_UPDATE` arm), so a
-//! resubscribe after a full broker restart resumes from the persisted
-//! cursor instead of replaying fully-acked history.
-//!
-//! Cold path by construction: the sweep runs on a background tokio task
-//! (never on a shard worker thread — shard workers must not fsync inline),
-//! and only changed cursors are written, so an idle broker appends nothing.
+//! The shards put it in `NameRegistry`. A sweep in the background appends what
+//! changed to the command log, and a last one runs on shutdown: a shard never
+//! waits for the disk. `recovery.rs` reads it back.
 
 use std::collections::HashMap;
+
+use arbitro_common::{Progress, Slice};
+use arbitro_engine_v2::types::ConsumerId;
+use arbitro_proto::metadata::{build_consumer_progress, build_cursor_update};
 
 use crate::common::NameRegistry;
 use crate::persistence::command_log::SharedCommandLog;
 
-/// Tracks the last persisted cursor per consumer and appends
-/// `CMD_CURSOR_UPDATE` records for cursors that advanced.
+/// Knows what the log already says.
 #[derive(Default)]
 pub struct CursorPersister {
-    last_persisted: HashMap<u32, u64>,
+    /// By consumer and generation: ids are recycled.
+    written: HashMap<(ConsumerId, u32), Progress>,
 }
 
 impl CursorPersister {
@@ -30,42 +26,83 @@ impl CursorPersister {
         Self::default()
     }
 
-    /// Append a `CMD_CURSOR_UPDATE` for every consumer whose cursor
-    /// advanced past the last persisted value. Returns the number of
-    /// records written.
+    /// Append a record for everything that moved since the last call. Returns
+    /// how many were written.
     pub fn persist_changed(&mut self, names: &NameRegistry, log: &SharedCommandLog) -> u32 {
-        let mut written = 0u32;
-        for (consumer_id, cursor) in names.consumer_cursors_snapshot() {
-            if cursor == 0 {
-                continue;
-            }
-            let prev = self
-                .last_persisted
-                .get(&consumer_id.0)
-                .copied()
-                .unwrap_or(0);
-            if cursor <= prev {
-                continue;
-            }
-            let cmd = arbitro_proto::metadata::build_cursor_update(consumer_id.0, cursor);
-            match log.record(&cmd) {
-                Ok(()) => {
-                    self.last_persisted.insert(consumer_id.0, cursor);
-                    written += 1;
+        let mut count = 0;
+        let mut before = std::mem::take(&mut self.written);
+        for (consumer, generation, mut progress) in names.progress_snapshot() {
+            let known = before.remove(&(consumer, generation)).unwrap_or_default();
+            // Asked with the log at hand: a record that came after the delete
+            // of its consumer would count for the next one with its id.
+            let alive = || names.is_consumer_current(consumer, generation);
+            for (slice, done) in &mut progress {
+                let last = known.get(slice).copied().unwrap_or(0);
+                if *done <= last {
+                    continue;
                 }
-                Err(e) => {
-                    // Leave last_persisted untouched — the next sweep
-                    // retries. Cursor loss only causes redelivery
-                    // (at-least-once), never data loss.
-                    tracing::warn!(
-                        consumer_id = consumer_id.0,
-                        cursor,
-                        error = %e,
-                        "cursor persist failed; will retry next sweep"
-                    );
+                match log.record_if(&record(consumer, slice, *done), alive) {
+                    Ok(recorded) => count += u32::from(recorded),
+                    Err(e) => {
+                        // The next sweep tries again. Until then a restart
+                        // would only deliver more than once.
+                        tracing::warn!(?consumer, error = %e, "consumer progress not written");
+                        *done = last;
+                    }
                 }
             }
+            self.written.insert((consumer, generation), progress);
         }
-        written
+        count
+    }
+}
+
+fn record(consumer: ConsumerId, slice: &Slice, done: u64) -> Vec<u8> {
+    // The record older brokers know says exactly this much.
+    if slice.filters.is_empty() && slice.origin == 1 {
+        return build_cursor_update(consumer.0, done);
+    }
+    build_consumer_progress(consumer.0, slice.origin, done, &slice.filters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::command_log::CommandLog;
+    use arbitro_engine_v2::types::StreamId;
+
+    fn everything(done: u64) -> Progress {
+        let slice = Slice {
+            filters: Vec::new().into(),
+            origin: 1,
+        };
+        [(slice, done)].into_iter().collect()
+    }
+
+    fn consumer(names: &NameRegistry, stream: StreamId, name: &[u8]) -> ConsumerId {
+        let (id, _) = names.get_or_create_consumer(stream, name);
+        names.set_consumer_stream(id, stream);
+        id
+    }
+
+    #[test]
+    fn only_what_moved_is_written_and_a_recycled_id_starts_over() {
+        let dir = std::env::temp_dir().join(format!("arbitro-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = SharedCommandLog::new(CommandLog::open(dir.join("commands.log")).unwrap());
+        let names = NameRegistry::new();
+        let (stream, _) = names.get_or_create_stream(7);
+        let id = consumer(&names, stream, b"first");
+        let mut persister = CursorPersister::new();
+
+        names.set_consumer_progress(id, everything(9));
+        assert_eq!(persister.persist_changed(&names, &log), 1);
+        assert_eq!(persister.persist_changed(&names, &log), 0);
+
+        names.remove_consumer(stream, b"first");
+        assert_eq!(consumer(&names, stream, b"second"), id);
+        names.set_consumer_progress(id, everything(3));
+        assert_eq!(persister.persist_changed(&names, &log), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

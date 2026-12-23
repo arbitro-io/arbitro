@@ -1,66 +1,53 @@
 //! ShardRouter — spawn shard workers, route commands by stream_id.
 //!
-//! Each shard has THREE independent services:
-//! - **Publish**: dispatch layer writes directly to the store, signals gate.
-//! - **Drain**: dedicated OS thread reads from store, delivers via atomics.
-//! - **Commands**: tokio task processes ack/nack/subscribe/admin.
-//!
-//! **Zero Mutex between drain and commands.** Shared state is atomics +
-//! ArcSwap snapshots.
+//! Publishers get the store and the gate of a shard from here and write to it
+//! themselves. Everything else goes to its command worker.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use arbitro_common::SharedClock;
 use arbitro_engine_v2::types::StreamId;
 use arbitro_engine_v2::ArbitroEngine;
-use arbitro_store::MemoryStore;
+use arbitro_store::{MemoryStore, Store, TolerantStore};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::common::{Gate, NameRegistry};
-use crate::config::Config;
+use crate::config::{Config, FsyncPolicy};
 use crate::persistence::command_log::SharedCommandLog;
+use crate::shard::drain::{DrainConfig, DrainParts, DrainWorker};
 use crate::shard::drain_events::DrainEventRing;
 use crate::shard::handle::ShardHandle;
+use crate::shard::idempotency::{new_shared_idempotency, SharedIdempotency};
 use crate::shard::shared::{DrainSnapshot, NotifyRing, SharedCounters, SnapshotSwap};
-use crate::shard::drain_probe::{ProbeOff, ProbeOn};
-use crate::shard::worker::{CommandWorker, DrainWorker};
+use crate::shard::worker::{CommandParts, CommandWorker};
 use crate::transport::ConnectionRegistry;
-use arbitro_common::SharedClock;
 
 /// Shared store handle — publish writes, drain reads.
 /// **F2**: `parking_lot::Mutex` for faster uncontested path; no
 /// `block_in_place` wrapper needed (append is a sub-µs mmap memcpy).
-pub type SharedStore = Arc<parking_lot::Mutex<Box<dyn arbitro_store::Store>>>;
+pub type SharedStore = Arc<parking_lot::Mutex<Box<dyn Store>>>;
+
+/// What publishers and commands reach of a shard.
+struct Shard {
+    handle: ShardHandle,
+    store: SharedStore,
+    gate: Arc<Gate>,
+    idempotency: SharedIdempotency,
+    /// The drain ends when it is false.
+    running: Arc<AtomicBool>,
+}
 
 /// Routes commands to the correct shard worker by stream_id.
 #[derive(Clone)]
 pub struct ShardRouter {
-    shards: Arc<[ShardHandle]>,
-    stores: Arc<[SharedStore]>,
-    gates: Arc<[Arc<Gate>]>,
+    shards: Arc<[Shard]>,
     names: Arc<NameRegistry>,
-    /// H5: drain task join handles, one per shard. After the migration
-    /// from `std::thread` to `tokio::spawn`, these are `tokio::task::JoinHandle`
-    /// — `shutdown()` awaits them so all per-shard state is released
-    /// (mmaps closed, drain ring empty) before the function returns.
-    /// Tokio's `JoinHandle` is `Send` so the surrounding
-    /// `parking_lot::Mutex<Option<...>>` is only there to let `shutdown`
-    /// take ownership of the handles from a `&self` method.
-    drain_joins: Arc<parking_lot::Mutex<Vec<Option<tokio::task::JoinHandle<()>>>>>,
-    /// Per-shard "running" flags, used by `shutdown` to flip drain
-    /// tasks off so they exit their inner loop cleanly.
-    drain_running: Arc<[Arc<std::sync::atomic::AtomicBool>]>,
-    /// Per-shard idempotency dedup state. Each entry is a
-    /// lazily-allocated tracker (`Option<...>` starts None, fills in
-    /// on first idempotent publish for that shard). Shared between
-    /// the dispatch publish path (membership check + record) and the
-    /// shard worker's tick loop (expiration sweep).
-    idempotency: Arc<[crate::shard::idempotency::SharedIdempotency]>,
-    /// Per-shard "tracker allocated" flag (F10) — flipped to `true` the
-    /// first time the publish hot path lazily allocates the idempotency
-    /// tracker for that shard. The command worker reads this with a
-    /// single relaxed atomic load in its `tokio::select!` predicate
-    /// instead of locking the shared `Arc<Mutex<Option<...>>>`.
-    has_idempotency: Arc<[Arc<std::sync::atomic::AtomicBool>]>,
+    /// The drains and command workers, for `shutdown` to wait for.
+    tasks: Arc<parking_lot::Mutex<Vec<JoinHandle<()>>>>,
     /// Optional persistent command log — set when `data_dir` is configured.
     /// Used by dispatch to record metadata mutations (create/delete stream/consumer)
     /// so they survive server restarts.
@@ -68,19 +55,13 @@ pub struct ShardRouter {
     /// Shared monotonic millisecond clock (F7). Replaces per-publish
     /// `SystemTime::now()` syscalls with a single relaxed atomic load.
     clock: SharedClock,
-    /// H10: shared silent-drop counters across all shards. Bumped at
-    /// every `try_send` failure on the conn-write / notify-ring /
-    /// drain-event paths and surfaced in the periodic metrics log.
-    silent_drops: Arc<crate::common::SilentDrops>,
     /// F37: 1-second TTL cache for `list_streams` / `list_consumers`
     /// fan-out replies. Cold-path RPCs that fan out to every shard;
     /// caching avoids paying the 16-shard round-trip on every call from
     /// dashboards / health checks. Lock contention is irrelevant —
     /// these RPCs are not on any hot path.
     list_cache: Arc<parking_lot::Mutex<ListCache>>,
-    /// Optional replication sender — set when clustered. Shard workers
-    /// send `ReplicationBatch`es through this channel; the replication
-    /// loop forwards them to followers via the cluster transport.
+    /// To the replication loop, when clustered. Nothing publishes to it yet.
     #[cfg(feature = "cluster")]
     replication_tx: Arc<
         parking_lot::Mutex<Option<mpsc::Sender<crate::cluster::replication::ReplicationBatch>>>,
@@ -92,15 +73,15 @@ pub struct ShardRouter {
 /// expiry, no explicit eviction on writes (create/delete) needed.
 #[derive(Default)]
 struct ListCache {
-    streams: Option<(std::time::Instant, Arc<Vec<(u32, Vec<u8>)>>)>,
-    consumers: Option<(std::time::Instant, Arc<Vec<(u32, u32, u32, bool)>>)>,
+    streams: Option<(Instant, Arc<Vec<(u32, Vec<u8>)>>)>,
+    consumers: Option<(Instant, Arc<Vec<(u32, u32, u32, bool)>>)>,
 }
 
 impl ShardRouter {
     /// F37: cache duration. Picked so that operator dashboards (1Hz
     /// poll) see ~1 cache miss per second per shard cluster, but
     /// scripts hammering `list_streams` don't fan out N×.
-    const LIST_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+    const LIST_CACHE_TTL: Duration = Duration::from_secs(1);
 
     /// Return a cached `list_streams` aggregate if fresh.
     /// The caller falls back to the fan-out path on `None`.
@@ -119,7 +100,7 @@ impl ShardRouter {
     #[inline]
     pub fn store_list_streams(&self, v: Vec<(u32, Vec<u8>)>) -> Arc<Vec<(u32, Vec<u8>)>> {
         let v = Arc::new(v);
-        self.list_cache.lock().streams = Some((std::time::Instant::now(), Arc::clone(&v)));
+        self.list_cache.lock().streams = Some((Instant::now(), Arc::clone(&v)));
         v
     }
 
@@ -141,7 +122,7 @@ impl ShardRouter {
         v: Vec<(u32, u32, u32, bool)>,
     ) -> Arc<Vec<(u32, u32, u32, bool)>> {
         let v = Arc::new(v);
-        self.list_cache.lock().consumers = Some((std::time::Instant::now(), Arc::clone(&v)));
+        self.list_cache.lock().consumers = Some((Instant::now(), Arc::clone(&v)));
         v
     }
 
@@ -156,262 +137,24 @@ impl ShardRouter {
 }
 
 impl ShardRouter {
-    /// Spawn N shard workers. Per shard: one drain OS thread + one command tokio task.
+    /// Spawn the shards: a drain and a command worker each.
     pub fn spawn(config: &Config, registry: &ConnectionRegistry) -> Self {
-        let shard_count = config.shard_count;
-        let channel_capacity = config.channel_capacity;
-
-        let mut handles = Vec::with_capacity(shard_count);
-        let mut stores = Vec::with_capacity(shard_count);
-        let mut gates = Vec::with_capacity(shard_count);
-        let mut idempotency = Vec::with_capacity(shard_count);
-        let mut has_idempotency = Vec::with_capacity(shard_count);
-        let mut drain_joins = Vec::with_capacity(shard_count);
-        let mut drain_running = Vec::with_capacity(shard_count);
         let names = Arc::new(NameRegistry::new());
-        // H10: one SilentDrops shared by every shard + the registry.
-        let silent_drops = Arc::new(crate::common::SilentDrops::new());
-        // Cluster replication sender — shared between the router and all
-        // shard workers. Starts as None; `set_replication_tx` fills it
-        // during cluster boot. Workers check it lazily on flush.
-        #[cfg(feature = "cluster")]
-        let replication_tx: Arc<
-            parking_lot::Mutex<Option<mpsc::Sender<crate::cluster::replication::ReplicationBatch>>>,
-        > = Arc::new(parking_lot::Mutex::new(None));
-
-        // Spawn the SharedClock updater task — refreshes the cached
-        // millisecond timestamp at ~1000 Hz. Hot paths read with one
-        // relaxed atomic load (~1 ns) instead of paying the
-        // `SystemTime::now()` syscall (~25–50 ns on Linux, more on
-        // Windows). See `arbitro_common::clock`.
-        let clock = SharedClock::new();
-        {
-            let clk = clock.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(1));
-                loop {
-                    interval.tick().await;
-                    clk.refresh();
-                }
-            });
-        }
-
-        for id in 0..shard_count {
-            let (tx, rx) = mpsc::channel(channel_capacity);
-            let engine = ArbitroEngine::new();
-            let shard_metrics = engine.metrics_arc();
-            let gate = Arc::new(Gate::new());
-
-            let shard_data_path: Option<std::path::PathBuf> = config.data_dir.as_ref().map(|dir| {
-                std::path::Path::new(dir)
-                    .join("shards")
-                    .join(id.to_string())
-            });
-            let store: Box<dyn arbitro_store::Store> = match &shard_data_path {
-                Some(path) => {
-                    // SEC-8: propagate the operator-configured fsync
-                    // policy into the message journal. Previously the
-                    // TolerantStore defaulted to `FsyncPolicy::None`
-                    // and `set_fsync_policy` was never called, so
-                    // ARBITRO_FSYNC_POLICY=every only affected the
-                    // command log + delayed journal — the actual
-                    // message data was silently at OS-buffer mercy.
-                    let store_fsync = match config.fsync_policy {
-                        crate::config::FsyncPolicy::Every => arbitro_store::FsyncPolicy::EveryWrite,
-                        crate::config::FsyncPolicy::None => arbitro_store::FsyncPolicy::None,
-                    };
-                    let mut tolerant = arbitro_store::TolerantStore::new(path.clone());
-                    tolerant.set_fsync_policy(store_fsync);
-                    Box::new(tolerant)
-                }
-                None => Box::new(MemoryStore::new()),
-            };
-            let shared_store: SharedStore = Arc::new(parking_lot::Mutex::new(store));
-
-            // Shared atomics — zero Mutex, zero contention.
-            let counters = Arc::new(SharedCounters::new());
-
-            // Snapshot for drain — updated by command thread on structural changes.
-            let snapshot = Arc::new(SnapshotSwap::new(DrainSnapshot::empty()));
-
-            let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-
-            // Per-shard idempotency tracker handle. None inside the
-            // Arc<Mutex<>> means not allocated yet — the publish hot
-            // path allocates on first idempotent stream. Both the
-            // command worker (tick loop) and dispatch_v2 (publish
-            // check + record) hold clones of this Arc.
-            let shard_idempotency = super::idempotency::new_shared_idempotency();
-            let shard_has_idempotency = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-            // Notification ring: drain → command (deliveries + dead connections).
-            // SPSC — drain owns the single producer, command task owns the consumer.
-            // Modelled as Mpsc(m=1) so the consumer's async recv future is
-            // explicitly `Send` (see rust-lang/rust#100013).
-            let (mut notify_producers, notify_rx, _notify_shutdown) = NotifyRing::new(1);
-            let notify_tx = notify_producers
-                .pop()
-                .expect("NotifyRing::new(1) yields exactly one producer");
-
-            // Drain-event ring: command → drain (ack-driven subject-inflight
-            // decrements + consumer-removed cleanup). SPSC — command owns
-            // the producer, drain owns the consumer.
-            let (drain_evt_tx, drain_evt_rx) = DrainEventRing::new();
-
-            // ── Drain task — pure: gate.acquire → drain_read/deliver ──
-            let drain_worker = DrainWorker {
-                shard_id: id as u32,
-                counters: Arc::clone(&counters),
-                snapshot: Arc::clone(&snapshot),
-                store: Arc::clone(&shared_store),
-                gate: Arc::clone(&gate),
-                names: Arc::clone(&names),
-                drain_config: super::drain::DrainConfig {
-                    max_feed: config.max_feed_per_cycle,
-                    batch_size: config.drain_batch_size,
-                    stall_evict_ms: config.drain_stall_evict_ms,
-                },
-                drain_scratch: super::drain::DrainScratch::new(),
-                running: Arc::clone(&running),
-                notify_ring: notify_tx,
-                drain_evt_rx,
-                clock: clock.clone(),
-                consumer_subjects: Vec::new(),
-                silent_drops: Arc::clone(&silent_drops),
-            };
-
-            // H5: keep the JoinHandle. shutdown() will flip `running`
-            // to false, release the gate, and await. After migrating to
-            // an async drain, this is a tokio task — no OS-thread join,
-            // no `spawn_blocking`, no impedance mismatch with the runtime.
-            //
-            // Probe monomorph selected ONCE here: recording drains carry
-            // `ProbeOn` (also serves the legacy ARBITRO_CHAOS_DEBUG drain
-            // prints); default drains compile every probe call to nothing.
-            // ARBITRO_DRAIN_PROBE keeps the cycle ring only — the quiet
-            // instrument for chasing a race. ARBITRO_CHAOS_DEBUG additionally
-            // restores the legacy per-frame prints, which cost a write(2)
-            // each and shift the timing they are meant to observe.
-            let verbose = std::env::var("ARBITRO_CHAOS_DEBUG").is_ok();
-            let probe_on = verbose || std::env::var("ARBITRO_DRAIN_PROBE").is_ok();
-            let join = if probe_on {
-                tokio::spawn(drain_worker.run(ProbeOn::new(verbose)))
-            } else {
-                tokio::spawn(drain_worker.run(ProbeOff))
-            };
-            drain_joins.push(Some(join));
-            drain_running.push(Arc::clone(&running));
-
-            // ── Command task — tokio::spawn, owns engine ────────────
-            let cmd_worker = CommandWorker {
-                engine,
-                counters: Arc::clone(&counters),
-                snapshot: Arc::clone(&snapshot),
-                store: Arc::clone(&shared_store),
-                gate: Arc::clone(&gate),
-                registry: registry.clone(),
-                names: Arc::clone(&names),
-                rx,
-                notify_ring: notify_rx,
-                drain_evt_tx,
-                running: Arc::clone(&running),
-                drain_config_batch_size: config.drain_batch_size,
-                stream_retention: std::collections::HashMap::with_hasher(
-                    foldhash::fast::FixedState::default(),
-                ),
-                bindings: Vec::new(),
-                next_sweep: std::time::Instant::now(),
-                wheel: None,
-                wheel_buf: Vec::new(),
-                next_timer_ms: None,
-                epoch: std::time::Instant::now(),
-                last_idempotency_ms: 0,
-                idempotency_tracker: Arc::clone(&shard_idempotency),
-                has_idempotency: Arc::clone(&shard_has_idempotency),
-                silent_drops: Arc::clone(&silent_drops),
-                pending_consumer_remove: Vec::new(),
-                pending_drain_acks: Vec::new(),
-                ack_floors: crate::shard::ack_floor::AckFloors::new(),
-                clock: clock.clone(),
-                dlq_nack_counts: std::collections::HashMap::with_hasher(
-                    foldhash::fast::FixedState::default(),
-                ),
-                data_path: shard_data_path,
-                replay_mode: true,
-                #[cfg(feature = "cluster")]
-                replication_tx: Arc::clone(&replication_tx),
-            };
-
-            // M15: supervise the command-worker task — if it panics
-            // we want a loud log line in operators' eyes instead of a
-            // silently-dead shard. The `JoinHandle` is awaited in a
-            // watcher task that logs and exits when the child resolves.
-            let shard_id_for_log = id;
-            let cmd_handle = tokio::spawn(cmd_worker.run());
-            tokio::spawn(async move {
-                match cmd_handle.await {
-                    Ok(()) => {
-                        tracing::debug!(
-                            target = "supervisor",
-                            shard = shard_id_for_log,
-                            "command worker exited cleanly"
-                        );
-                    }
-                    Err(e) if e.is_panic() => {
-                        tracing::error!(
-                            target = "supervisor",
-                            shard = shard_id_for_log,
-                            "command worker panicked: {e}"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            target = "supervisor",
-                            shard = shard_id_for_log,
-                            "command worker join error: {e}"
-                        );
-                    }
-                }
-            });
-
-            stores.push(Arc::clone(&shared_store));
-            gates.push(Arc::clone(&gate));
-            idempotency.push(Arc::clone(&shard_idempotency));
-            has_idempotency.push(Arc::clone(&shard_has_idempotency));
-
-            handles.push(ShardHandle::new(
-                id as u32,
-                tx,
-                Arc::clone(&gate),
-                shard_metrics,
-            ));
-        }
-
+        let clock = spawn_clock();
+        let mut tasks = Vec::with_capacity(2 * config.shard_count);
+        let shards = (0..config.shard_count)
+            .map(|id| spawn_shard(id, config, registry, &names, &clock, &mut tasks))
+            .collect();
         Self {
-            shards: handles.into(),
-            stores: stores.into(),
-            gates: gates.into(),
+            shards,
             names,
-            drain_joins: Arc::new(parking_lot::Mutex::new(drain_joins)),
-            drain_running: drain_running.into(),
-            idempotency: idempotency.into(),
-            has_idempotency: has_idempotency.into(),
+            tasks: Arc::new(parking_lot::Mutex::new(tasks)),
             command_log: None,
             clock,
-            silent_drops,
-            // F37: empty cache; first list_streams / list_consumers
-            // populates it.
-            list_cache: Arc::new(parking_lot::Mutex::new(ListCache::default())),
+            list_cache: Arc::default(),
             #[cfg(feature = "cluster")]
-            replication_tx,
+            replication_tx: Arc::default(),
         }
-    }
-
-    /// H10: handle to the shared silent-drop counters. The metrics loop
-    /// snapshots this every interval; tests can read it for assertions.
-    #[inline]
-    pub fn silent_drops(&self) -> Arc<crate::common::SilentDrops> {
-        Arc::clone(&self.silent_drops)
     }
 
     /// Cached "now" in milliseconds since the UNIX epoch. Hot path —
@@ -445,16 +188,20 @@ impl ShardRouter {
     }
 
     #[inline]
+    fn of(&self, stream_id: StreamId) -> &Shard {
+        &self.shards[stream_id.raw() as usize % self.shards.len()]
+    }
+
+    #[inline]
     pub fn store_for(&self, stream_id: StreamId) -> &SharedStore {
-        let idx = stream_id.raw() as usize % self.stores.len();
-        &self.stores[idx]
+        &self.of(stream_id).store
     }
 
     /// Open every shard's store and read back what it holds. Before anything
     /// else touches them: a store that cannot open must stop the boot, not
     /// lose what is published to it.
     pub(crate) fn open_stores(&self) -> std::io::Result<()> {
-        for (shard, store) in self.stores.iter().enumerate() {
+        for (shard, Shard { store, .. }) in self.shards.iter().enumerate() {
             store.lock().init().map_err(|e| {
                 tracing::error!(shard, error = %e, "cannot open the message store");
                 std::io::Error::other(e)
@@ -465,40 +212,24 @@ impl ShardRouter {
 
     #[inline]
     pub fn gate_for(&self, stream_id: StreamId) -> &Arc<Gate> {
-        let idx = stream_id.raw() as usize % self.gates.len();
-        &self.gates[idx]
+        &self.of(stream_id).gate
     }
 
-    /// Per-shard idempotency tracker handle. The publish hot path
-    /// (`dispatch_v2::v2_publish`) uses this to check + record
-    /// dedup state when the stream has `idempotency_window_ms > 0`.
-    /// `Option<...>` inside the Mutex is `None` until the first
-    /// idempotent publish allocates it lazily.
+    /// The message ids seen by the streams of a shard. Publishing checks and
+    /// records in it when the stream has `idempotency_window_ms > 0`.
     #[inline]
-    pub fn idempotency_for(&self, stream_id: StreamId) -> &super::idempotency::SharedIdempotency {
-        let idx = stream_id.raw() as usize % self.idempotency.len();
-        &self.idempotency[idx]
-    }
-
-    /// Per-shard "tracker allocated" flag — flip to `true` after the
-    /// publish hot path lazily allocates the idempotency tracker so
-    /// the command worker's `select!` predicate can stop locking the
-    /// Arc just to call `Option::is_some()` (F10).
-    #[inline]
-    pub fn mark_idempotency_allocated(&self, stream_id: StreamId) {
-        let idx = stream_id.raw() as usize % self.has_idempotency.len();
-        self.has_idempotency[idx].store(true, std::sync::atomic::Ordering::Relaxed);
+    pub fn idempotency_for(&self, stream_id: StreamId) -> &SharedIdempotency {
+        &self.of(stream_id).idempotency
     }
 
     #[inline]
     pub fn shard_for(&self, stream_id: StreamId) -> &ShardHandle {
-        let idx = stream_id.raw() as usize % self.shards.len();
-        &self.shards[idx]
+        &self.of(stream_id).handle
     }
 
     #[inline]
     pub fn shard(&self, index: usize) -> &ShardHandle {
-        &self.shards[index]
+        &self.shards[index].handle
     }
 
     #[inline]
@@ -507,11 +238,7 @@ impl ShardRouter {
     }
 
     /// Set the replication sender. Called once during cluster boot in
-    /// `server.rs` after the `replication_loop` task is spawned. The
-    /// sender is stored inside the shared `Arc<Mutex<Option<...>>>`
-    /// that every shard worker already holds a clone of, so workers
-    /// see it immediately on their next flush without any explicit
-    /// propagation.
+    /// `server.rs` after the `replication_loop` task is spawned.
     #[cfg(feature = "cluster")]
     pub fn set_replication_tx(
         &self,
@@ -520,33 +247,120 @@ impl ShardRouter {
         *self.replication_tx.lock() = Some(tx);
     }
 
+    /// Returns when every shard has written down what it knows and closed its
+    /// store.
     pub async fn shutdown(&self) {
-        for shard in self.shards.iter() {
-            shard.send_shutdown();
-        }
-        // H5: flip every drain's `running` flag, release the gate so
-        // the thread unparks past `gate.acquire()`, and join. The
-        // command worker also sets running=false on its Shutdown arm
-        // (worker.rs::handle_or_shutdown), but it does so AFTER the
-        // shard channel drains. Flipping it here too is idempotent and
-        // guarantees a clean join even if the command task aborted.
-        for r in self.drain_running.iter() {
-            r.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-        for g in self.gates.iter() {
-            g.release();
-        }
-        // Drain ownership out of the mutex first, then drop the lock
-        // before awaiting. Each drain is a tokio task — `await` is
-        // cooperative and does not block the worker.
-        let handles: Vec<tokio::task::JoinHandle<()>> = {
-            let mut joins = self.drain_joins.lock();
-            joins.iter_mut().filter_map(|s| s.take()).collect()
-        };
-        for h in handles {
-            if let Err(e) = h.await {
-                tracing::warn!(?e, "drain task join failed");
+        for (id, shard) in self.shards.iter().enumerate() {
+            if shard.handle.send_shutdown().await.is_err() {
+                // Its command worker is gone and cannot end the drain.
+                tracing::warn!(shard = id, "command worker had already stopped");
+                shard.running.store(false, Ordering::Relaxed);
+                shard.gate.release();
             }
         }
+        let tasks = std::mem::take(&mut *self.tasks.lock());
+        for task in tasks {
+            // `supervise` logged how it ended.
+            let _ = task.await;
+        }
     }
+}
+
+/// Refreshes the cached millisecond timestamp at ~1000 Hz. Hot paths read it
+/// with one relaxed atomic load (~1 ns) instead of paying the
+/// `SystemTime::now()` syscall (~25–50 ns on Linux, more on Windows).
+fn spawn_clock() -> SharedClock {
+    let clock = SharedClock::new();
+    let clk = clock.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(1));
+        loop {
+            interval.tick().await;
+            clk.refresh();
+        }
+    });
+    clock
+}
+
+fn spawn_shard(
+    id: usize,
+    config: &Config,
+    registry: &ConnectionRegistry,
+    names: &Arc<NameRegistry>,
+    clock: &SharedClock,
+    tasks: &mut Vec<JoinHandle<()>>,
+) -> Shard {
+    let engine = ArbitroEngine::new();
+    let (tx, commands) = mpsc::channel(config.channel_capacity);
+    let (mut told, notices, _) = NotifyRing::new(1);
+    let (events, heard) = DrainEventRing::new();
+    let data_dir = config.data_dir.as_ref().map(PathBuf::from);
+    let data_path = data_dir.map(|dir| dir.join("shards").join(id.to_string()));
+    let counters = Arc::new(SharedCounters::new());
+    let snapshot = Arc::new(SnapshotSwap::new(DrainSnapshot::empty()));
+    let shard = Shard {
+        handle: ShardHandle::new(id as u32, tx, engine.metrics_arc()),
+        store: Arc::new(parking_lot::Mutex::new(new_store(config, data_path.clone()))),
+        gate: Arc::new(Gate::new()),
+        idempotency: new_shared_idempotency(),
+        running: Arc::new(AtomicBool::new(true)),
+    };
+    let drain = DrainWorker::new(DrainParts {
+        shard_id: id as u32,
+        counters: Arc::clone(&counters),
+        snapshot: Arc::clone(&snapshot),
+        store: Arc::clone(&shard.store),
+        gate: Arc::clone(&shard.gate),
+        names: Arc::clone(names),
+        config: DrainConfig {
+            max_feed: config.max_feed_per_cycle,
+            stall_evict_ms: config.drain_stall_evict_ms,
+        },
+        running: Arc::clone(&shard.running),
+        notices: told.pop().expect("NotifyRing::new(1) yields exactly one producer"),
+        events: heard,
+        clock: clock.clone(),
+    });
+    let worker = CommandWorker::new(CommandParts {
+        engine,
+        counters,
+        snapshot,
+        store: Arc::clone(&shard.store),
+        gate: Arc::clone(&shard.gate),
+        registry: registry.clone(),
+        names: Arc::clone(names),
+        commands,
+        notices,
+        events,
+        running: Arc::clone(&shard.running),
+        idempotency: Arc::clone(&shard.idempotency),
+        clock: clock.clone(),
+        data_path,
+    });
+    tasks.push(supervise("drain", id, tokio::spawn(drain.run())));
+    tasks.push(supervise("command worker", id, tokio::spawn(worker.run())));
+    shard
+}
+
+fn new_store(config: &Config, path: Option<PathBuf>) -> Box<dyn Store> {
+    let Some(path) = path else {
+        return Box::new(MemoryStore::new());
+    };
+    let mut store = TolerantStore::new(path);
+    // SEC-8: the journal goes by the operator's policy too.
+    store.set_fsync_policy(match config.fsync_policy {
+        FsyncPolicy::Every => arbitro_store::FsyncPolicy::EveryWrite,
+        FsyncPolicy::None => arbitro_store::FsyncPolicy::None,
+    });
+    Box::new(store)
+}
+
+/// M15: a shard task that panics leaves a dead shard behind. Say it.
+fn supervise(name: &'static str, shard: usize, task: JoinHandle<()>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        match task.await {
+            Ok(()) => tracing::debug!(shard, "{name} exited cleanly"),
+            Err(e) => tracing::error!(shard, "{name} died: {e}"),
+        }
+    })
 }

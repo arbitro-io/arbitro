@@ -24,9 +24,8 @@ pub mod flags {
 /// A single stored message view.
 /// Borrows data from the store arena — zero allocations.
 ///
-/// `stream_id` is embedded so the store remains stream-agnostic: the
-/// shard has ONE store, one cursor, and the drain filters by
-/// `engine.has_demand(stream_id)` per entry during linear walk.
+/// `stream_id` is embedded because a shard has ONE store for all its streams:
+/// whoever walks it picks what is for whom.
 #[derive(Debug, Clone, Copy)]
 pub struct Entry<'a> {
     pub seq: u64,
