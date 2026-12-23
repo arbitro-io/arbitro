@@ -19,6 +19,7 @@ async fn main() -> ExitCode {
             println!("{version}\n\n{}", include_str!("help.txt"));
             Ok(())
         }
+        Some("--healthcheck") => arbitro_server::healthcheck().await,
         Some(other) => Err(format!("{other:?} is no option, see --help")),
     };
     match ended {

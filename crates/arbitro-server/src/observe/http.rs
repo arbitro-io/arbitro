@@ -126,6 +126,22 @@ where
     socket.shutdown().await
 }
 
+/// Is the answer to a GET a 200? An error says what came instead.
+pub(super) async fn get(addr: &str, path: &str) -> io::Result<()> {
+    let asked = async {
+        let mut socket = TcpStream::connect(addr).await?;
+        socket.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes()).await?;
+        let mut answer = Vec::new();
+        socket.take(MAX_HEAD_BYTES as u64).read_to_end(&mut answer).await?;
+        let status = answer.split(|&b| b == b'\r').next().unwrap_or_default();
+        match status {
+            b"HTTP/1.1 200 OK" => Ok(()),
+            other => Err(io::Error::other(String::from_utf8_lossy(other).into_owned())),
+        }
+    };
+    tokio::time::timeout(REQUEST_DEADLINE, asked).await?
+}
+
 async fn read_head(socket: &mut TcpStream, head: &mut Vec<u8>) -> io::Result<()> {
     let mut limited = socket.take(MAX_HEAD_BYTES as u64);
     while !head.windows(4).any(|w| w == b"\r\n\r\n") {

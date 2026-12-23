@@ -1,19 +1,20 @@
+# For a development machine. arbitro-kit/ and arbitro-raft/ have to be next to
+# this repository.
 services:
   arbitro:
-    build: .
+    build:
+      context: ..
+      dockerfile: arbitro/Dockerfile
     ports:
-      - "9898:9898"
+      # Only this machine: without a token anybody who reaches it may use it.
+      - "127.0.0.1:9898:9898"
+      - "127.0.0.1:9090:9090"
     environment:
-      ARBITRO_LISTEN: "0.0.0.0:9898"
-      ARBITRO_MAX_CONNECTIONS: "10000"
-      ARBITRO_IDLE_TIMEOUT: "300"
-      ARBITRO_KEEPALIVE_INTERVAL: "30"
-      # M25: persistencia. El volumen `arbitro-data` apunta a /data; sin
-      # esta env var el broker corre en memoria pura y los datos del
-      # volumen no se usan — silently effímero.
-      ARBITRO_DATA_DIR: "/data"
+      ARBITRO_AUTH_TOKEN: "${ARBITRO_AUTH_TOKEN:-}"
     volumes:
       - arbitro-data:/data
+    # As long as the broker may take, and a little more.
+    stop_grace_period: 15s
     restart: unless-stopped
 
 volumes:

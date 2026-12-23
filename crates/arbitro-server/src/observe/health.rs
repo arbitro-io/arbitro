@@ -5,8 +5,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use super::http::{serve, Answer};
+use super::http::{get, serve, Answer};
 use crate::shard::ShardRouter;
+
+const LISTEN: &str = "ARBITRO_HEALTH_LISTEN";
 
 /// Less than a request may take, or nobody hears that a shard is stuck.
 const SHARD_DEADLINE: Duration = Duration::from_secs(2);
@@ -25,6 +27,15 @@ pub(crate) async fn listen(addr: String, router: ShardRouter, shutdown: watch::R
         }
     };
     serve(addr, "/health and /ready", shutdown, answer).await;
+}
+
+/// Ask the broker that runs with the same environment: `--healthcheck`.
+pub async fn check() -> Result<(), String> {
+    let addr = std::env::var(LISTEN).unwrap_or_default();
+    if addr.is_empty() {
+        return Err(format!("{LISTEN} is not set, there is nobody to ask"));
+    }
+    get(&addr, "/health").await.map_err(|e| format!("{addr}: {e}"))
 }
 
 /// A shard whose worker died only comes back with the broker.

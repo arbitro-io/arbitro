@@ -38,21 +38,54 @@ One rule isolates an unbounded number of subjects. A saturated `orders.freemium.
 
 ## Quick Start
 
-### Install from source
+The broker and its two libraries are in three repositories, which have to be
+next to each other:
 
 ```bash
-# Direct install of the broker binary from this repo
-cargo install --git https://github.com/zenozaga/arbitro-io arbitro-server
+git clone https://github.com/arbitro-io/arbitro
+git clone https://github.com/arbitro-io/arbitro-kit
+git clone https://github.com/arbitro-io/arbitro-raft
+cd arbitro
+```
 
-# Or for the in-process client lib (add to your own Cargo.toml):
-#   arbitro-client-tokio = { git = "https://github.com/zenozaga/arbitro-io" }
+### From source
+
+```bash
+cargo install --path crates/arbitro-server                  # arbitro-server and arbitroctl
+cargo install --path crates/arbitro-server --features tls   # with TLS
 ```
 
 ### Docker
 
 ```bash
-docker compose up -d   # default port: 9898
+docker compose up -d   # 127.0.0.1:9898
 ```
+
+The image is static, holds nothing but the broker (with TLS) and runs as user
+65532. It reports its health to docker by itself.
+
+### Kubernetes
+
+```bash
+kubectl apply -k deploy/k8s
+```
+
+One pod with one volume. Set the version of the image in `deployment.yaml`, and
+create the secret that is described there: without it the broker lets everybody
+in.
+
+### Backup
+
+Everything is in `ARBITRO_DATA_DIR`. Two ways are safe:
+
+- Stop the broker and copy the directory.
+- Take a snapshot of the whole volume at one moment, while the broker runs. It
+  is then what a power cut would leave: with `ARBITRO_FSYNC_POLICY=none` the last
+  messages may be missing, with `every` nothing that was confirmed is.
+
+Copying the files one by one under a running broker is not: they would be from
+different moments. To restore, put the directory back before the start, all of it
+and with the same `ARBITRO_SHARDS`.
 
 ## Environment
 
@@ -132,7 +165,8 @@ via the `ConsumerStats` action -- see the Rust/TypeScript clients for
 | `/metrics` (HTTP) | `ARBITRO_METRICS_LISTEN=0.0.0.0:9091` | Prometheus text-format counters + gauges: `arbitro_publish_total`, `arbitro_deliver_total`, `arbitro_ack_total`, `arbitro_ack_not_found_total`, `arbitro_nack_total`, `arbitro_nack_not_found_total`, `arbitro_streams`, `arbitro_consumers`, `arbitro_connections`, `arbitro_ack_pending`, `arbitro_silent_drops_conn_write`. |
 | `SIGUSR1` (Unix) | `kill -USR1 <pid>` | Writes `<data dir>/arbitro-dump-<pid>-<ms>.json` with a flat diagnostic snapshot (gauges, counters, silent drops, per-stream messages/bytes). |
 | `SIGHUP` (Unix) | `kill -HUP <pid>` | Turns the details of the broker on in the log, and the next one off again. No restart. |
-| `arbitroctl` (CLI) | `cargo install --git ... arbitroctl` | `list-streams`, `list-consumers`, `create-stream`, `delete-stream`, `purge-stream`, `drain-subject`, `delete-message`, `consumer-pending`. Talks to `ARBITRO_ADDR` (default `127.0.0.1:9898`). |
+| `--healthcheck` | `arbitro-server --healthcheck`, with the environment of the broker | Exits `0` when `/health` says `200`, for a container without a shell. |
+| `arbitroctl` (CLI) | Installed with the broker | `list-streams`, `list-consumers`, `create-stream`, `delete-stream`, `purge-stream`, `drain-subject`, `delete-message`, `consumer-pending`. Talks to `ARBITRO_ADDR` (default `127.0.0.1:9898`). |
 
 ## Usage
 

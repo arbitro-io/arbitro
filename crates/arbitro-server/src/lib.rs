@@ -56,6 +56,7 @@ pub mod command {
 }
 
 pub use config::{Config, FsyncPolicy};
+pub use observe::health::check as healthcheck;
 pub use server::ArbitroServer;
 pub use shard::router::ShardRouter;
 /// Back-compat alias — old name for `ShardRouter`.

@@ -8,6 +8,10 @@ metadata:
     app.kubernetes.io/part-of: arbitro-io
 spec:
   replicas: 1
+  # One broker owns the volume. A rolling update starts the new pod first, and
+  # that one waits for the volume of the old one for ever.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: arbitro-server
@@ -16,19 +20,47 @@ spec:
       labels:
         app.kubernetes.io/name: arbitro-server
         app.kubernetes.io/part-of: arbitro-io
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9091"
+        prometheus.io/path: /metrics
     spec:
+      # Longer than ARBITRO_SHUTDOWN_TIMEOUT.
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # The volume belongs to root otherwise, and the broker cannot write.
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: arbitro-server
-          image: ghcr.io/arbitro-io/arbitro-server:latest
+          # A version and not `latest`: a restart must not be an upgrade.
+          image: ghcr.io/arbitro-io/arbitro-server:0.8.0
           ports:
             - name: broker
               containerPort: 9898
               protocol: TCP
+            - name: health
+              containerPort: 9090
+              protocol: TCP
+            - name: metrics
+              containerPort: 9091
+              protocol: TCP
           envFrom:
             - configMapRef:
                 name: arbitro-config
+            # ARBITRO_AUTH_TOKEN or ARBITRO_AUTH_USERS. Without it whoever
+            # reaches the service may use it:
+            #   kubectl -n arbitro create secret generic arbitro-auth \
+            #     --from-literal=ARBITRO_AUTH_TOKEN="$(openssl rand -hex 32)"
+            - secretRef:
+                name: arbitro-auth
+                optional: true
           resources:
             requests:
               memory: "256Mi"
@@ -36,20 +68,31 @@ spec:
             limits:
               memory: "1Gi"
               cpu: "1000m"
-          readinessProbe:
-            tcpSocket:
-              port: 9898
-            initialDelaySeconds: 3
-            periodSeconds: 5
+          # It listens once it has read its data, up to five minutes.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: health
+            periodSeconds: 2
+            failureThreshold: 150
+          # A shard that stopped only comes back with the broker.
           livenessProbe:
-            tcpSocket:
-              port: 9898
-            initialDelaySeconds: 5
+            httpGet:
+              path: /health
+              port: health
             periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: health
+            periodSeconds: 5
+            timeoutSeconds: 3
           securityContext:
             readOnlyRootFilesystem: true
-            runAsNonRoot: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: data
               mountPath: /data

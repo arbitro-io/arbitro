@@ -135,6 +135,28 @@ fn the_shards_of_the_data_are_the_ones_it_was_written_with() {
     assert!(!up, "asked for another number, it has to refuse:\n{said}");
 }
 
+/// The image holds the broker and nothing else: no shell, no curl.
+#[test]
+fn the_binary_can_ask_a_broker_whether_it_is_alive() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let settings = [("ARBITRO_HEALTH_LISTEN", &*format!("127.0.0.1:{port}"))];
+    let alive = || {
+        let mut check = Command::new(env!("CARGO_BIN_EXE_arbitro-server"));
+        let check = check.arg("--healthcheck").env_clear().envs(settings);
+        check.stderr(Stdio::null()).status().unwrap().success()
+    };
+    assert!(!alive(), "there is no broker");
+
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Broker::start(dir.path(), &settings);
+    let from = std::time::Instant::now();
+    while !alive() {
+        assert!(from.elapsed().as_secs() < 5, "it is up, and the check does not see it");
+    }
+    broker.end();
+    assert!(!alive(), "the broker is gone");
+}
+
 #[test]
 fn the_log_filter_counts_from_the_start() {
     let (up, said) = try_with(&[("ARBITRO_LOG", "info,arbitro_server::server=off")]);

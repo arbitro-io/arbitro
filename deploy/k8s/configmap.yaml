@@ -8,8 +8,11 @@ metadata:
     app.kubernetes.io/part-of: arbitro-io
 data:
   ARBITRO_LISTEN: "0.0.0.0:9898"
+  ARBITRO_HEALTH_LISTEN: "0.0.0.0:9090"
+  ARBITRO_METRICS_LISTEN: "0.0.0.0:9091"
+  ARBITRO_DATA_DIR: "/data"
+  # Fixed once there is data. By default it is the CPUs of the node, and the
+  # next node may have others.
   ARBITRO_SHARDS: "4"
   ARBITRO_MAX_CONNECTIONS: "10000"
-  ARBITRO_DATA_DIR: "/data"
-  ARBITRO_METRICS_INTERVAL: "5"
-  ARBITRO_IDLE_TIMEOUT: "300"
+  ARBITRO_LOG_FORMAT: "json"

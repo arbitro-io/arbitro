@@ -1,0 +1,16 @@
+# Docker reads this file because it is named after the Dockerfile and next to
+# it. The context is the parent folder, which on a dev machine holds more
+# repositories and gigabytes of build output.
+*
+!arbitro/
+!arbitro-kit/
+!arbitro-raft/
+
+**/target/
+**/.git
+**/.github/
+**/.agent/
+**/.agents/
+**/.claude/
+**/*.md
+**/data/
