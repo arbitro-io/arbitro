@@ -1,3 +1,4 @@
+mod crc;
 mod durable_file;
 mod index;
 mod memory;

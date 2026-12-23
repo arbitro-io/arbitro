@@ -25,6 +25,7 @@ loopback are not a network. The difference counts, not the number.
 | A purge reads what belongs to its stream, not the shard | 10.8 s, 5,000 messages | 1.3 ms |
 | The image has glibc, not musl | 4.4M msg/s, single publishes, 4 connections | 7.4M |
 | A full ack store forgets the oldest without a search | 308 µs for each ack, 1,000,000 kept | 0.25 µs |
+| The crc32 of a record under 128 bytes is taken with zeros in front, and the pages of the journal are asked for 64 at a time | 162 ns for each append of 64 bytes, 2.08 µs for one of 4 KB | 93 ns, 1.65 µs |
 
 ## Tried and left out
 
@@ -35,6 +36,7 @@ loopback are not a network. The difference counts, not the number.
 | Joining writes in the client only | 0.42M msg/s, where 1.23M was: the broker still answered one by one |
 | A ring between the connections and a shard | One more hop: about 80 ns, for a lock that takes 30 when it is free |
 | Mirrors of the engine's counters | They save less than a nanosecond (the bench is in commit `6723aef`) |
+| A segment full of zeros before it is used, or a sync of only what is new, with `fsync = every` | 1.1 ms for each sync in all cases: it is the disk |
 
 ## Rejected without a measurement
 
@@ -55,6 +57,7 @@ loopback are not a network. The difference counts, not the number.
 | Every change of the catalog copies the match tables of its shard | A subscribe takes 0.5 ms with 900 streams, 1.2 ms with 3,600. It is not on the way of a message, but 4,000 clients that come back at once wait for each other |
 | `fsync = every` with single publishes | Each waits for a sync of its own, about 1.3 ms. Those of several connections could share one |
 | Deleting a stream looks at every consumer and every subscription | 0.37 ms with 200 subscriptions, 7.4 ms with 1,000 |
-| crc32 of small records | crc32fast has no fast path below 128 bytes, and it runs with the store locked |
+| A page of the journal the first time it is written | About 1.5 µs of the kernel's for each 4 KB: most of the 1.65 µs that a message of 4 KB takes. Pages made ready by another thread would be written to the disk twice; `write` instead of a mapping was not tried |
+| The lists of a store grow by doubling | One append in two million takes about 10 ms |
 | What the client does for each message it receives | About 25 atomic operations, counted in the code and not measured |
 | Where the broker spends its time | `perf` does not run on the machine all this was measured on |

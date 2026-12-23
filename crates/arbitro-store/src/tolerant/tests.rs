@@ -694,6 +694,30 @@ fn a_batch_is_flushed_once() {
     assert_eq!(store.writes_since_flush, 0, "flushed before the batch was complete");
 }
 
+/// A write to a page that the disk has no room for kills the process. Here the
+/// file is cut under its mapping, which does the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_refuses_a_message_and_takes_the_next_one_when_there_is_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full");
+    let mut store = TolerantStore::new(path.clone());
+    store.init().unwrap();
+    let log = fs::OpenOptions::new().write(true).open(segment::log_path(&path, 1)).unwrap();
+
+    log.set_len(0).unwrap();
+    let full = StoreError::Io(std::io::ErrorKind::StorageFull);
+    assert_eq!(store.append(make_entry(b"s", b"one"), 0), Err(full));
+    assert_eq!(store.append_batch(&[make_entry(b"s", b"two"); 3], 0), Err(full));
+    assert_eq!(store.info().messages, 0);
+    assert!(store.disk_full);
+
+    log.set_len(DEFAULT_SEGMENT_BYTES).unwrap();
+    let seq = store.append(make_entry(b"s", b"three"), 0).unwrap();
+    assert!(!store.disk_full);
+    assert_eq!(store.read(seq).unwrap().unwrap().payload, b"three");
+}
+
 /// Full segments are finished in the background. Whatever happens meanwhile,
 /// the files left are those of the segments that still hold something.
 #[test]

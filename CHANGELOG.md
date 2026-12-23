@@ -122,6 +122,9 @@ at a time.
 
 ### Fixed — broker
 
+- A full disk killed the broker (`SIGBUS`). It now refuses the publish with
+  `InternalError`, says so in the log once, and takes messages again when there
+  is room. On Linux 5.14 or newer.
 - A refused publish used up its `msg_id`, so the retry was answered
   "duplicate" and the message was lost.
 - After a restart, a stream refused as duplicates the ids of other streams of
@@ -216,6 +219,8 @@ at a time.
 - A connection no longer waits for each ack to be carried out: batches went from
   0.9 to 4.4 million acks a second. What it sends next may overtake an ack: a
   publish right after one can still find a full `work_queue` stream full.
+- Storing a message of 64 bytes went from 162 to 93 ns, one of 4 KB from 2.1 to
+  1.7 µs. The files are the same.
 - Purging 5,000 messages on disk went from 10.8 s to 1.3 ms.
 - A full segment is synced and indexed in the background. Publishers waited for
   it, 50 ms for every 64 MB: batches to disk went from 2.4 to 3.4 million

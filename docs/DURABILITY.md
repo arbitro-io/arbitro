@@ -67,6 +67,8 @@ A refused publish does not use up its id.
 1. Set `ARBITRO_DATA_DIR`, on a disk that outlives the container.
 2. Choose `ARBITRO_FSYNC_POLICY=every` if a power loss may not cost messages.
 3. Give every stream a limit. Without one it grows until memory or disk is full.
+   With a full disk publishes are refused with `InternalError`; what is stored is
+   still delivered.
 4. Run it under a supervisor (systemd, Kubernetes) that restarts it.
 
 Backups are described in [BACKUP.md](BACKUP.md).

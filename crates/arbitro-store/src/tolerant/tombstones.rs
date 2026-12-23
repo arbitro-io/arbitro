@@ -8,6 +8,7 @@ use std::fs;
 use std::io::Write;
 
 use super::{TolerantStore, HEADER_SIZE, RECORD_CRC_SIZE};
+use crate::crc::crc32;
 use crate::index::Record;
 use crate::segment;
 use crate::store::{flags::TOMBSTONE, FsyncPolicy};
@@ -60,7 +61,7 @@ impl TolerantStore {
         let subject = r.offset as usize;
         let end = subject + r.data_bytes() as usize;
         active.map[subject - 1] = r.flags;
-        let crc = crc32fast::hash(&active.map[subject - HEADER_SIZE..end]);
+        let crc = crc32(&active.map[subject - HEADER_SIZE..end]);
         active.map[end..end + RECORD_CRC_SIZE].copy_from_slice(&crc.to_le_bytes());
     }
 

@@ -3,6 +3,8 @@
 //! Every publish is stored whole or refused whole, and its msg_ids count as
 //! seen only if it was stored: a client must be able to retry a refusal.
 
+use std::io::ErrorKind;
+
 use arbitro_common::name_registry::PublishRules;
 use arbitro_engine_v2::types::StreamId;
 use arbitro_proto::error::ErrorCode;
@@ -191,6 +193,8 @@ fn store_refusal(e: StoreError) -> ErrorCode {
     match e {
         StoreError::Full => ErrorCode::StreamFull,
         StoreError::EntryTooLarge | StoreError::InvalidSubjectLength => ErrorCode::InvalidLength,
+        // The store has said so already, once.
+        StoreError::Io(ErrorKind::StorageFull) => ErrorCode::InternalError,
         StoreError::NotFound | StoreError::Io(_) => {
             tracing::error!(error = %e, "publish: the store refused an append");
             ErrorCode::InternalError

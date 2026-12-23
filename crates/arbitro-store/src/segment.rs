@@ -43,6 +43,35 @@ pub fn create_active(path: &Path, bytes: u64) -> std::io::Result<MmapMut> {
     unsafe { MmapMut::map_mut(&file) }
 }
 
+/// What is taken from the disk at once: a segment that is hardly used stays
+/// small, and there is one call for some two thousand small records.
+const PIECE: usize = 256 * 1024;
+
+/// Take room on the disk up to `end`, where `taken` is had already. Returns up
+/// to where there is room now. A write past it can kill the process.
+#[cold]
+pub fn take_room(map: &MmapMut, taken: usize, end: usize) -> std::io::Result<usize> {
+    let end = end.next_multiple_of(PIECE).min(map.len());
+    populate(map, taken, end - taken)?;
+    Ok(end)
+}
+
+#[cfg(target_os = "linux")]
+fn populate(map: &MmapMut, at: usize, len: usize) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    match map.advise_range(memmap2::Advice::PopulateWrite, at, len) {
+        // Linux before 5.14 does not know the call.
+        Err(e) if e.kind() != ErrorKind::InvalidInput => Err(ErrorKind::StorageFull.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Only Linux can be asked.
+#[cfg(not(target_os = "linux"))]
+fn populate(_map: &MmapMut, _at: usize, _len: usize) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Delete a segment's files. Its mapping must be gone already: Windows does
 /// not delete a mapped file.
 pub fn remove(base: &Path, first_seq: u64) {

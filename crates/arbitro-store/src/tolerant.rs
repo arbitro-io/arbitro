@@ -2,6 +2,7 @@
 //! Strictly follows Hardware Sympathy: Zero allocations on the hot path.
 
 mod recovery;
+mod room;
 mod sealing;
 mod tombstones;
 
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
 use self::sealing::{Full, Sealing};
+use crate::crc::crc32;
 use crate::durable_file::sync_dir;
 use crate::index::{LogIndex, Record};
 use crate::numbered::Numbered;
@@ -26,6 +28,8 @@ struct Active {
     /// The seq its files are named after.
     first_seq: u64,
     len: u32,
+    /// Up to here the disk has given its room. Nothing is written past it.
+    taken: u32,
 }
 
 struct Sealed {
@@ -47,6 +51,8 @@ pub struct TolerantStore {
     fsync_policy: FsyncPolicy,
     /// Appends since the last explicit flush — used by `EveryNWrites`.
     writes_since_flush: u32,
+    /// Whether the disk had no room when it was last asked.
+    disk_full: bool,
 }
 
 /// Default size of a segment file.
@@ -62,16 +68,8 @@ const MAGIC: u8 = 0xAF;
 /// [23..27]  stream_id u32
 /// [27]      flags u8
 const HEADER_SIZE: usize = 28;
-/// **B5 record CRC** — written immediately after `[subject || payload]`
-/// and covers `[header bytes 0..27 || subject || payload]`. Recovery
-/// re-computes and compares before adding the entry to the index; a
-/// mismatch stops the scan at that record (treat the remainder of the
-/// segment as truncated, same shape as a missing MAGIC byte).
-/// Without this every tear leaves the recovery path open to silently
-/// emit garbage `subj_len` / `payload_len` and panic the drain when
-/// it tries to slice the mmap. crc32fast is the same hasher
-/// `command_log.rs` uses, so the broker only depends on one CRC
-/// implementation.
+/// The crc32 of header, subject and payload comes after them. A record whose
+/// crc does not match is where recovery stops reading a segment: a torn write.
 const RECORD_CRC_SIZE: usize = 4;
 
 /// Bytes an entry takes in its segment.
@@ -95,6 +93,7 @@ impl TolerantStore {
             index: LogIndex::with_capacity(0),
             fsync_policy: FsyncPolicy::None,
             writes_since_flush: 0,
+            disk_full: false,
         }
     }
 
@@ -113,11 +112,7 @@ impl TolerantStore {
             sync_dir(&self.base_path)?;
         }
         self.seal_active()?;
-        self.active = Some(Active {
-            map,
-            first_seq,
-            len: 0,
-        });
+        self.active = Some(Active { map, first_seq, len: 0, taken: 0 });
         Ok(())
     }
 
@@ -126,12 +121,7 @@ impl TolerantStore {
         if self.fsync_policy != FsyncPolicy::None {
             self.flush_active()?;
         }
-        let Some(Active {
-            map,
-            first_seq,
-            len,
-        }) = self.active.take()
-        else {
+        let Some(Active { map, first_seq, len, .. }) = self.active.take() else {
             return Ok(());
         };
         let map = map.make_read_only()?;
@@ -144,16 +134,6 @@ impl TolerantStore {
         let full = Full { first_seq, len, _unfinished: unfinished };
         self.sealing.queue(&self.base_path, full);
         Ok(())
-    }
-
-    /// The active segment with room for `needed` more bytes.
-    #[inline]
-    fn make_room(&mut self, needed: u64) -> Result<(), StoreError> {
-        match &self.active {
-            Some(active) if u64::from(active.len) + needed <= self.segment_bytes => Ok(()),
-            Some(_) => self.rotate(),
-            None => Err(StoreError::Io(std::io::ErrorKind::NotConnected)),
-        }
     }
 
     /// Append into the active segment. The caller made room for it.
@@ -180,7 +160,7 @@ impl TolerantStore {
         map[27] = entry.flags;
         map[HEADER_SIZE..payload - start].copy_from_slice(entry.subject);
         map[payload - start..end - start].copy_from_slice(entry.payload);
-        let crc = crc32fast::hash(&map[..end - start]);
+        let crc = crc32(&map[..end - start]);
         map[end - start..].copy_from_slice(&crc.to_le_bytes());
         active.len = (end + RECORD_CRC_SIZE) as u32;
 
@@ -283,13 +263,16 @@ impl Store for TolerantStore {
             self.check(entry)?;
             total += record_size(entry);
         }
-        self.index.reserve(entries.len());
-        let first = self.index.next_seq();
         // Usually the whole batch fits and one check does for all of it.
         let fits = self
             .active
             .as_ref()
             .is_some_and(|a| u64::from(a.len) + total <= self.segment_bytes);
+        if fits {
+            self.make_room(total)?;
+        }
+        self.index.reserve(entries.len());
+        let first = self.index.next_seq();
         for entry in entries {
             let room = if fits { Ok(()) } else { self.make_room(record_size(entry)) };
             if let Err(e) = room.and_then(|()| self.write_record(entry, ts)) {

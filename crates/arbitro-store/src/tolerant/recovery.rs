@@ -7,6 +7,7 @@ use std::sync::Weak;
 use memmap2::Mmap;
 
 use super::{Sealed, TolerantStore, HEADER_SIZE, MAGIC, RECORD_CRC_SIZE};
+use crate::crc::crc32;
 use crate::index::Record;
 use crate::segment;
 use crate::store::StoreError;
@@ -133,7 +134,7 @@ fn scan_record(map: &[u8], offset: usize, number: u32) -> Option<Record> {
     };
     let crc_at = subject + record.data_bytes() as usize;
     let crc = map.get(crc_at..crc_at + RECORD_CRC_SIZE)?;
-    if crc32fast::hash(&map[offset..crc_at]).to_le_bytes() != crc {
+    if crc32(&map[offset..crc_at]).to_le_bytes() != crc {
         return None;
     }
     let subject = &map[subject..subject + record.subj_len as usize];
