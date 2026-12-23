@@ -1,5 +1,5 @@
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{receive, TestServer, TestServerBuilder};
 
 use arbitro_client_tokio::{BatchEntry, Client, ClientError};
 use arbitro_proto::error::ErrorCode;
@@ -587,10 +587,8 @@ async fn cross_restart_idempotency_with_consumer() {
         assert_eq!(msg.payload().as_ref(), b"first-payload");
         msg.ack();
 
-        // Small delay to let ack propagate to the engine.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-        drop(handle);
+        // Answered in order, so after this the broker has the ack.
+        client.get_stream(b"restart_c").await.expect("round trip");
         server.shutdown().await;
     }
 
@@ -649,38 +647,11 @@ async fn cross_restart_idempotency_with_consumer() {
         let consumer_id = TestServer::parse_id(&resp);
         let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
-        // Drain all delivered messages. Both "first-payload" (from boot 1)
-        // and "second-payload" (just published) live in the store. The
-        // consumer will deliver them; crucially, "second-payload" must
-        // appear — proving the new msg_id landed — and neither payload
-        // must contain HAS_HEADERS metadata (the broker strips it).
-        let mut payloads = Vec::new();
-        loop {
-            match tokio::time::timeout(std::time::Duration::from_secs(3), handle.recv()).await {
-                Ok(Some(msg)) => {
-                    payloads.push(msg.payload().to_vec());
-                    msg.ack();
-                }
-                _ => break,
-            }
-        }
-
-        // The new message ("dedup-2") MUST have been delivered.
-        assert!(
-            payloads.iter().any(|p| p == b"second-payload"),
-            "consumer must receive the new message (dedup-2); got: {:?}",
-            payloads
-                .iter()
-                .map(|p| String::from_utf8_lossy(p))
-                .collect::<Vec<_>>()
-        );
-        // The rejected duplicate "dedup-1" must NOT have produced a second
-        // copy of "replay-attempt" in the store — only the original
-        // "first-payload" may appear (once).
-        assert!(
-            !payloads.iter().any(|p| p == b"replay-attempt"),
-            "the rejected duplicate must not appear in the store"
-        );
+        // The first was acked and the duplicate refused. What comes has no
+        // trace of the msg_id: the broker takes it off.
+        let got = receive(&mut handle, 1).await;
+        let got: Vec<Bytes> = got.iter().map(|m| m.payload()).collect();
+        assert_eq!(got, [&b"second-payload"[..]]);
 
         server.shutdown().await;
     }

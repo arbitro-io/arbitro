@@ -9,11 +9,10 @@
 //! point of a per-entry verdict — while its legal peers stay open.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{receive_each, TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::Client;
+use arbitro_client_tokio::{Client, Message};
 use bytes::Bytes;
-use std::time::Duration;
 
 async fn make_stream(client: &Client, name: &[u8], filter: &[u8]) -> u32 {
     let resp = client
@@ -36,21 +35,8 @@ async fn make_consumer(client: &Client, stream_id: u32, name: &[u8], filter: &[u
     TestServer::parse_id(&resp)
 }
 
-async fn drain_within(
-    sub: &mut arbitro_client_tokio::SubscriptionHandle,
-    quiet_ms: u64,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(quiet_ms), sub.recv()).await
-    {
-        out.push(String::from_utf8_lossy(msg.subject()).into_owned());
-        msg.ack();
-    }
-    out
-}
-
-async fn drain_subjects(sub: &mut arbitro_client_tokio::SubscriptionHandle) -> Vec<String> {
-    drain_within(sub, 400).await
+fn subjects(messages: &[Message]) -> Vec<&[u8]> {
+    messages.iter().map(Message::subject).collect()
 }
 
 /// Three filtered siblings opened in one frame split exactly as three
@@ -85,12 +71,8 @@ async fn one_frame_opens_every_filtered_sibling() {
     );
     assert_eq!(outcome.accepted.len(), 3, "one handle per entry, in order");
 
-    for subject in [
-        &b"orders.new.1"[..],
-        b"orders.new.2",
-        b"orders.paid.1",
-        b"orders.audit.trail",
-    ] {
+    let published = [&b"orders.new.1"[..], b"orders.new.2", b"orders.paid.1", b"orders.audit.trail"];
+    for subject in published {
         client
             .publish_wait(stream_id, subject, Bytes::from_static(b"x"))
             .await
@@ -98,18 +80,12 @@ async fn one_frame_opens_every_filtered_sibling() {
     }
 
     let mut subs = outcome.accepted;
-    let all = drain_subjects(&mut subs[2]).await;
-    let paid = drain_subjects(&mut subs[1]).await;
-    let new = drain_subjects(&mut subs[0]).await;
+    let got = receive_each(&mut subs, 7).await;
     server.shutdown().await;
 
-    assert_eq!(new.len(), 2, "orders.new.* saw {new:?}");
-    assert_eq!(paid.len(), 1, "orders.paid.* saw {paid:?}");
-    assert_eq!(all.len(), 4, "the inherited catch-all saw {all:?}");
-    assert!(
-        new.iter().all(|s| s.starts_with("orders.new.")),
-        "a subject outside the filter arrived: {new:?}"
-    );
+    assert_eq!(subjects(&got[0]), published[..2], "orders.new.*");
+    assert_eq!(subjects(&got[1]), published[2..3], "orders.paid.*");
+    assert_eq!(subjects(&got[2]), published, "the inherited catch-all");
 }
 
 /// A filter that escapes the consumer's slice is refused ALONE, by index,
@@ -198,22 +174,10 @@ async fn a_hundred_subscriptions_in_one_frame_keep_their_own_ids() {
     }
 
     let mut subs = outcome.accepted;
-    let mut wrong = Vec::new();
-    for (i, sub) in subs.iter_mut().enumerate() {
-        // Short quiet window on purpose: each message is already buffered in
-        // its channel by now, and draining 100 subscriptions at 400 ms apiece
-        // would outlast the consumer's 30 s ack_wait — the tail would be
-        // redelivered before this loop reached it, and read as a duplicate.
-        let got = drain_within(sub, 120).await;
-        if got.len() != 1 || !got[0].starts_with(&format!("tenants.t{i}.")) {
-            wrong.push((i, got));
-        }
-    }
+    let got = receive_each(&mut subs, 100).await;
     server.shutdown().await;
 
-    assert!(
-        wrong.is_empty(),
-        "subscriptions that did not see exactly their own message: {:?}",
-        &wrong[..wrong.len().min(10)]
-    );
+    for (i, got) in got.iter().enumerate() {
+        assert_eq!(subjects(got), [format!("tenants.t{i}.evt").as_bytes()], "subscription {i}");
+    }
 }

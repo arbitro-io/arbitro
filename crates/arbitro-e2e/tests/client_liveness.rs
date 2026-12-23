@@ -399,8 +399,8 @@ async fn an_abandoned_client_hangs_up() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_subscriber_is_not_evicted_as_idle() {
     let server = TestServerBuilder::new()
-        .idle_timeout(Duration::from_secs(1))
-        .keepalive_interval(Duration::from_millis(300))
+        .idle_timeout(Duration::from_millis(600))
+        .keepalive_interval(Duration::from_millis(100))
         .spawn()
         .await;
     let mut cfg = fast_reconnect(&server.addr);
@@ -409,7 +409,7 @@ async fn a_quiet_subscriber_is_not_evicted_as_idle() {
     let stream = create_stream(&c, b"quiet", b"quiet.>").await;
     let consumer = create_consumer(&c, stream, b"quiet_c", AckPolicy::Explicit).await;
     let mut sub = c.subscribe(stream, consumer, b"").await.expect("subscribe");
-    let m = timeout(Duration::from_secs(3), sub.recv()).await;
+    let m = timeout(Duration::from_millis(1_800), sub.recv()).await;
     assert!(m.is_err(), "the subscription ended while it waited");
     let r = timeout(Duration::from_secs(3), c.list_streams(0, 1)).await;
     assert!(matches!(r, Ok(Ok(_))), "evicted while it waited");

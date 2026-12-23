@@ -499,12 +499,12 @@ async fn delete_stream_mid_drain_stops_all_subscriptions() {
 
     client.delete_stream(b"midstream").await.unwrap();
 
-    // GRACE: short by design (asserting "drain stops", not "drain finishes").
-    let _ = drain_n(&mut handle_a, 20, Duration::from_millis(500)).await;
-    let _ = drain_n(&mut handle_b, 20, Duration::from_millis(500)).await;
+    // What was on its way when the stream went.
+    let quiet = Duration::from_millis(250);
+    let _ = tokio::join!(drain_n(&mut handle_a, 20, quiet), drain_n(&mut handle_b, 20, quiet));
 
-    let extra_a = recv_within(&mut handle_a, Duration::from_millis(500)).await;
-    let extra_b = recv_within(&mut handle_b, Duration::from_millis(500)).await;
+    let (extra_a, extra_b) =
+        tokio::join!(recv_within(&mut handle_a, quiet), recv_within(&mut handle_b, quiet));
     assert!(
         extra_a.is_none() && extra_b.is_none(),
         "after delete_stream, BOTH attached subscriptions must stop \
@@ -691,21 +691,10 @@ async fn ack_policy_explicit_does_enforce_max_inflight() {
     // Drain WITHOUT acking. With Explicit + max_inflight=2, drain must
     // stop after delivering 2. Anything more would mean the gate is
     // broken (or the consumer was misclassified as fire-and-forget).
-    let got = drain_n(&mut handle, N, Duration::from_secs(2)).await;
-    assert_eq!(
-        got.len(),
-        2,
-        "AckPolicy::Explicit with max_inflight=2 must deliver exactly \
-         2 messages without acks; got {}. More than 2 means the gate \
-         is broken; fewer means the drain isn't running.",
-        got.len()
-    );
-    drop(got);
-
-    // Acking one must release exactly one more delivery (not more).
-    // We re-receive one to verify it's exactly one.
-    // (Already covered by max_inflight_pauses_then_resumes_on_ack, but
-    // this asserts the gate is alive end-to-end in this same scenario.)
+    let got = drain_n(&mut handle, 2, Duration::from_secs(10)).await;
+    assert_eq!(got.len(), 2, "the first two need no ack");
+    let third = recv_within(&mut handle, Duration::from_millis(300)).await;
+    assert!(third.is_none(), "max_inflight is 2, and nothing was acked");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

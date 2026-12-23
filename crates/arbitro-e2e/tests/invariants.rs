@@ -1,9 +1,13 @@
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{receive, receive_each, TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{BatchEntry, SubjectLimit};
+use arbitro_client_tokio::{BatchEntry, Message, SubjectLimit};
 use bytes::Bytes;
 use std::time::Duration;
+
+fn subjects(messages: &[Message]) -> Vec<&[u8]> {
+    messages.iter().map(Message::subject).collect()
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Stream CRUD
@@ -186,17 +190,7 @@ async fn publish_batch_delivers_all() {
         .await
         .expect("publish_batch");
 
-    let mut count = 0u32;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), handle.recv()).await {
-            Ok(Some(msg)) => {
-                msg.ack();
-                count += 1;
-            }
-            _ => break,
-        }
-    }
-
+    let count = receive(&mut handle, 50).await.len();
     assert_eq!(count, 50, "all 50 messages should be delivered");
     server.shutdown().await;
 }
@@ -278,14 +272,7 @@ async fn replay_deliver_all_historical() {
 
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
-    let mut count = 0u32;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), handle.recv()).await {
-            Ok(Some(_)) => count += 1,
-            _ => break,
-        }
-    }
-
+    let count = receive(&mut handle, 100).await.len();
     assert_eq!(
         count, 100,
         "replay should deliver all 100 historical messages, got {count}"
@@ -480,19 +467,8 @@ async fn fanout_two_consumers_each_receive_all() {
     }
 
     // Both subscribers should receive all 5
-    for (name, handle) in [("sub1", &mut handle1), ("sub2", &mut handle2)] {
-        let mut count = 0u32;
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), handle.recv()).await {
-                Ok(Some(msg)) => {
-                    msg.ack();
-                    count += 1;
-                }
-                _ => break,
-            }
-        }
-        assert_eq!(count, 5, "{name} should receive all 5 messages");
-    }
+    let got = receive_each([&mut handle1, &mut handle2], 10).await;
+    assert_eq!((got[0].len(), got[1].len()), (5, 5));
     server.shutdown().await;
 }
 
@@ -540,28 +516,8 @@ async fn queue_group_distributes_messages() {
             .expect("publish");
     }
 
-    // Drain both subscribers
-    let mut count1 = 0u32;
-    let mut count2 = 0u32;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), handle1.recv()).await {
-            Ok(Some(msg)) => {
-                msg.ack();
-                count1 += 1;
-            }
-            _ => break,
-        }
-    }
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), handle2.recv()).await {
-            Ok(Some(msg)) => {
-                msg.ack();
-                count2 += 1;
-            }
-            _ => break,
-        }
-    }
-
+    let got = receive_each([&mut handle1, &mut handle2], 10).await;
+    let (count1, count2) = (got[0].len(), got[1].len());
     let total = count1 + count2;
     assert_eq!(
         total, 10,
@@ -650,60 +606,11 @@ async fn fanout_with_subject_filters() {
             .expect("publish");
     }
 
-    // Consumer A: should get 3 (orders.* only)
-    let mut count_a = 0u32;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), handle_a.recv()).await {
-            Ok(Some(msg)) => {
-                assert!(
-                    msg.subject().starts_with(b"orders."),
-                    "A got unexpected subject: {:?}",
-                    String::from_utf8_lossy(msg.subject())
-                );
-                msg.ack();
-                count_a += 1;
-            }
-            _ => break,
-        }
-    }
-    assert_eq!(
-        count_a, 3,
-        "consumer A (orders.*) should get 3, got {count_a}"
-    );
-
-    // Consumer B: should get 2 (payments.* only)
-    let mut count_b = 0u32;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), handle_b.recv()).await {
-            Ok(Some(msg)) => {
-                assert!(
-                    msg.subject().starts_with(b"payments."),
-                    "B got unexpected subject: {:?}",
-                    String::from_utf8_lossy(msg.subject())
-                );
-                msg.ack();
-                count_b += 1;
-            }
-            _ => break,
-        }
-    }
-    assert_eq!(
-        count_b, 2,
-        "consumer B (payments.*) should get 2, got {count_b}"
-    );
-
-    // Consumer C: should get all 5 (catch-all)
-    let mut count_c = 0u32;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), handle_c.recv()).await {
-            Ok(Some(msg)) => {
-                msg.ack();
-                count_c += 1;
-            }
-            _ => break,
-        }
-    }
-    assert_eq!(count_c, 5, "consumer C (>) should get 5, got {count_c}");
+    let got = receive_each([&mut handle_a, &mut handle_b, &mut handle_c], 10).await;
+    let (orders, payments) = ([&b"orders.0"[..], b"orders.1", b"orders.2"], [&b"payments.0"[..], b"payments.1"]);
+    assert_eq!(subjects(&got[0]), orders, "A reads orders.*");
+    assert_eq!(subjects(&got[1]), payments, "B reads payments.*");
+    assert_eq!(subjects(&got[2]), [&orders[..], &payments[..]].concat(), "C reads all");
     server.shutdown().await;
 }
 
@@ -769,41 +676,9 @@ async fn queue_with_subject_filters_no_false_dedup() {
             .expect("publish");
     }
 
-    // A should get all 3 orders (only filter that matches)
-    let mut count_a = 0u32;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), handle_a.recv()).await {
-            Ok(Some(msg)) => {
-                assert!(
-                    msg.subject().starts_with(b"orders."),
-                    "A got unexpected: {:?}",
-                    String::from_utf8_lossy(msg.subject())
-                );
-                msg.ack();
-                count_a += 1;
-            }
-            _ => break,
-        }
-    }
-    assert_eq!(count_a, 3, "A (orders.*) should get 3, got {count_a}");
-
-    // B should get all 2 payments (only filter that matches)
-    let mut count_b = 0u32;
-    loop {
-        match tokio::time::timeout(Duration::from_secs(2), handle_b.recv()).await {
-            Ok(Some(msg)) => {
-                assert!(
-                    msg.subject().starts_with(b"payments."),
-                    "B got unexpected: {:?}",
-                    String::from_utf8_lossy(msg.subject())
-                );
-                msg.ack();
-                count_b += 1;
-            }
-            _ => break,
-        }
-    }
-    assert_eq!(count_b, 2, "B (payments.*) should get 2, got {count_b}");
+    let got = receive_each([&mut handle_a, &mut handle_b], 5).await;
+    assert_eq!(subjects(&got[0]), [&b"orders.0"[..], b"orders.1", b"orders.2"]);
+    assert_eq!(subjects(&got[1]), [&b"payments.0"[..], b"payments.1"]);
     server.shutdown().await;
 }
 
@@ -1160,22 +1035,9 @@ async fn fanout_multi_client() {
     }
 
     // Each consumer should receive all 5
-    for (idx, (_cli, handle)) in handles.iter_mut().enumerate() {
-        let mut count = 0u32;
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), handle.recv()).await {
-                Ok(Some(msg)) => {
-                    msg.ack();
-                    count += 1;
-                }
-                _ => break,
-            }
-        }
-        assert_eq!(
-            count, 5,
-            "fanout consumer {idx} should receive all 5, got {count}"
-        );
-    }
+    let got = receive_each(handles.iter_mut().map(|(_, sub)| sub), 15).await;
+    let counts: Vec<usize> = got.iter().map(Vec::len).collect();
+    assert_eq!(counts, [5, 5, 5]);
     server.shutdown().await;
 }
 

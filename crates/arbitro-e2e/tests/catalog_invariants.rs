@@ -1,5 +1,5 @@
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{receive, TestServer, TestServerBuilder};
 
 use arbitro_client_tokio::Client;
 use bytes::Bytes;
@@ -624,12 +624,13 @@ async fn create_consumer_config_mismatch_rejected() {
             .await
             .expect("publish");
     }
+    // Not acked, so the window stays at the cap.
     let mut delivered = 0usize;
-    while let Ok(Some(_msg)) = tokio::time::timeout(Duration::from_secs(2), handle.recv()).await {
-        delivered += 1;
-        // Do NOT ack — pin the inflight window at the configured cap.
-        if delivered > 10 {
-            break;
+    loop {
+        let patience = Duration::from_millis(if delivered < 10 { 10_000 } else { 300 });
+        match tokio::time::timeout(patience, handle.recv()).await {
+            Ok(Some(_)) => delivered += 1,
+            _ => break,
         }
     }
     assert_eq!(
@@ -725,25 +726,9 @@ async fn rejected_reconsumer_does_not_corrupt_registry() {
             .await
             .expect("live publish");
     }
-    let mut got: Vec<Vec<u8>> = Vec::new();
-    while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
-        got.push(msg.payload().to_vec());
-        msg.ack();
-        if got.len() > 3 {
-            break; // already corrupt — no need to drain the full replay
-        }
-    }
-    assert!(
-        got.iter().all(|p| p.first() == Some(&b'n')),
-        "victim (DeliverPolicy::New) must not replay history after a \
-         REJECTED re-create with DeliverPolicy::All; got payloads {got:?}"
-    );
-    assert_eq!(
-        got.len(),
-        3,
-        "victim must receive exactly the 3 post-subscribe messages; a \
-         rejected re-create must leave the registry deliver_policy intact"
-    );
+    let got = receive(&mut sub, 3).await;
+    let got: Vec<Bytes> = got.iter().map(|m| m.payload()).collect();
+    assert_eq!(got, [&b"n\0"[..], b"n\x01", b"n\x02"], "history after a REFUSED re-create");
     server.shutdown().await;
 }
 

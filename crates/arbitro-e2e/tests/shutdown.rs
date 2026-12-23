@@ -393,7 +393,7 @@ async fn shutdown_under_concurrent_publish_load() {
                         b"sd_load.ev",
                         Bytes::copy_from_slice(&id.to_le_bytes()),
                     );
-                    match tokio::time::timeout(Duration::from_secs(3), fut).await {
+                    match tokio::time::timeout(Duration::from_millis(500), fut).await {
                         Ok(Ok(_)) => {
                             ok_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }

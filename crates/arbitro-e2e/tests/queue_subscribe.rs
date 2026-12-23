@@ -15,9 +15,9 @@
 //!      already-acked messages, and still delivers new ones.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{receive, receive_each, TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::Client;
+use arbitro_client_tokio::{Client, Message};
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -27,30 +27,6 @@ async fn create_stream(client: &Client, name: &[u8], filter: &[u8]) -> u32 {
         .await
         .expect("create_stream");
     TestServer::parse_id(&resp)
-}
-
-/// Drain up to `want` messages, acking each. Returns the payloads received.
-async fn drain_acking(
-    handle: &mut arbitro_client_tokio::SubscriptionHandle,
-    want: usize,
-    budget: Duration,
-) -> Vec<Vec<u8>> {
-    let deadline = tokio::time::Instant::now() + budget;
-    let mut got = Vec::new();
-    while got.len() < want {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(remaining, handle.recv()).await {
-            Ok(Some(msg)) => {
-                got.push(msg.payload().to_vec());
-                msg.ack();
-            }
-            _ => break,
-        }
-    }
-    got
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -92,39 +68,10 @@ async fn queue_subscribe_load_balances_across_workers() {
             .expect("publish");
     }
 
-    // Drain all three concurrently — a worker that gets nothing must not
-    // block the others, so each drain has its own budget and may return
-    // fewer than TOTAL.
-    let budget = Duration::from_secs(3);
-    let (g1, g2, g3) = tokio::join!(
-        drain_acking(&mut s1, TOTAL, budget),
-        drain_acking(&mut s2, TOTAL, budget),
-        drain_acking(&mut s3, TOTAL, budget),
-    );
-
-    let total = g1.len() + g2.len() + g3.len();
-    assert_eq!(
-        total,
-        TOTAL,
-        "queue must deliver every message exactly once across the group; \
-         got {}+{}+{}={total} (a duplicate means queue dedup broke, a \
-         shortfall means messages were dropped)",
-        g1.len(),
-        g2.len(),
-        g3.len()
-    );
-
-    // No payload may appear twice anywhere in the group.
-    let mut all: Vec<Vec<u8>> = Vec::with_capacity(total);
-    all.extend(g1.iter().cloned());
-    all.extend(g2.iter().cloned());
-    all.extend(g3.iter().cloned());
-    let unique: std::collections::HashSet<_> = all.iter().collect();
-    assert_eq!(
-        unique.len(),
-        TOTAL,
-        "no message may be delivered to more than one queue member"
-    );
+    let got = receive_each([&mut s1, &mut s2, &mut s3], TOTAL).await;
+    let mut all: Vec<u8> = got.iter().flatten().map(|m| m.payload()[0]).collect();
+    all.sort_unstable();
+    assert_eq!(all, (0..TOTAL as u8).collect::<Vec<_>>(), "each message to one worker, once");
 
     server.shutdown().await;
 }
@@ -339,24 +286,8 @@ async fn distinct_queue_names_are_independent_queues() {
             .expect("publish");
     }
 
-    let budget = Duration::from_secs(3);
-    let (ga, gb) = tokio::join!(
-        drain_acking(&mut sa, N, budget),
-        drain_acking(&mut sb, N, budget),
-    );
-
-    assert_eq!(
-        ga.len(),
-        N,
-        "queue 'billing' must receive its own full copy of all {N} messages"
-    );
-    assert_eq!(
-        gb.len(),
-        N,
-        "queue 'audit' must receive its own full copy of all {N} messages — \
-         a different queue name is an INDEPENDENT durable queue, not a \
-         member of the same load-balancing group"
-    );
+    let got = receive_each([&mut sa, &mut sb], 2 * N).await;
+    assert_eq!((got[0].len(), got[1].len()), (N, N), "each queue has a copy of its own");
 
     server.shutdown().await;
 }
@@ -390,11 +321,8 @@ async fn queue_survives_broker_restart() {
                 .expect("publish");
         }
 
-        let got = drain_acking(&mut sub, 4, Duration::from_secs(3)).await;
+        let got = receive(&mut sub, 4).await;
         assert_eq!(got.len(), 4, "session 1 must consume and ack all 4");
-
-        // Let the acks and the cursor sweep land before shutting down.
-        tokio::time::sleep(Duration::from_millis(400)).await;
         server.shutdown().await;
     }
 
@@ -421,21 +349,9 @@ async fn queue_survives_broker_restart() {
                 .expect("publish");
         }
 
-        // Ask for more than we expect: if the queue wrongly replayed the
-        // pre-restart backlog we would see the 'a' payloads too.
-        let got = drain_acking(&mut sub, 6, Duration::from_secs(2)).await;
-
-        assert!(
-            got.iter().all(|p| p.first() == Some(&b'n')),
-            "the durable queue must NOT replay messages that were acked \
-             before the restart; got payloads {got:?}"
-        );
-        assert_eq!(
-            got.len(),
-            2,
-            "the durable queue must deliver exactly the 2 messages published \
-             after the restart"
-        );
+        let got = receive(&mut sub, 2).await;
+        let got: Vec<Bytes> = got.iter().map(Message::payload).collect();
+        assert_eq!(got, [&b"n\0"[..], b"n\x01"], "only what came after the restart");
 
         server.shutdown().await;
     }

@@ -1,5 +1,5 @@
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{receive_each, TestServer, TestServerBuilder};
 
 use arbitro_client_tokio::BatchEntry;
 use bytes::Bytes;
@@ -328,22 +328,9 @@ async fn test_fanout_same_connection() {
             .expect("publish");
     }
 
-    for (idx, sub) in subs.iter_mut().enumerate() {
-        let mut count = 0u32;
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
-                Ok(Some(msg)) => {
-                    msg.ack();
-                    count += 1;
-                }
-                _ => break,
-            }
-        }
-        assert_eq!(
-            count, 10,
-            "fanout consumer {idx} should get 10, got {count}"
-        );
-    }
+    let got = receive_each(&mut subs, 30).await;
+    let counts: Vec<usize> = got.iter().map(Vec::len).collect();
+    assert_eq!(counts, [10, 10, 10]);
     server.shutdown().await;
 }
 
@@ -379,27 +366,9 @@ async fn test_queue_same_connection() {
             .expect("publish");
     }
 
-    let mut count1 = 0u32;
-    let mut count2 = 0u32;
-    let mut seqs = std::collections::HashSet::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-
-    loop {
-        if count1 + count2 >= 10 {
-            break;
-        }
-        tokio::select! {
-            r = sub1.recv() => { if let Some(m) = r { seqs.insert(m.seq); m.ack(); count1 += 1; } }
-            r = sub2.recv() => { if let Some(m) = r { seqs.insert(m.seq); m.ack(); count2 += 1; } }
-            _ = tokio::time::sleep_until(deadline) => { break; }
-        }
-    }
-    let total = count1 + count2;
-    assert_eq!(
-        total, 10,
-        "queue total should be 10, got {count1}+{count2}={total}"
-    );
-    assert_eq!(seqs.len(), 10, "no duplicates: unique seqs={}", seqs.len());
+    let got = receive_each([&mut sub1, &mut sub2], 10).await;
+    let seqs: std::collections::HashSet<u64> = got.iter().flatten().map(|m| m.seq).collect();
+    assert_eq!((got[0].len() + got[1].len(), seqs.len()), (10, 10), "each one once");
     server.shutdown().await;
 }
 

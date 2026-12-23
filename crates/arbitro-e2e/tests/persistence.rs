@@ -1,5 +1,5 @@
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{receive, TestServer, TestServerBuilder};
 
 use bytes::Bytes;
 use std::time::Duration;
@@ -255,13 +255,7 @@ async fn messages_survive_restart_with_disk_store() {
         let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
-        let mut received = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
-                Ok(Some(msg)) => received.push(msg),
-                _ => break,
-            }
-        }
+        let received = receive(&mut sub, 10).await;
         assert_eq!(
             received.len(),
             10,
@@ -437,13 +431,7 @@ async fn deleted_disk_stream_data_does_not_leak() {
         let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
-        let mut received = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
-                Ok(Some(msg)) => received.push(msg),
-                _ => break,
-            }
-        }
+        let received = receive(&mut sub, 2).await;
         assert_eq!(
             received.len(),
             2,
@@ -512,13 +500,7 @@ async fn consumer_and_messages_survive_together() {
         let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
-        let mut received = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
-                Ok(Some(msg)) => received.push(msg),
-                _ => break,
-            }
-        }
+        let received = receive(&mut sub, 5).await;
         assert_eq!(
             received.len(),
             5,
@@ -578,13 +560,7 @@ async fn publish_after_restart_continues() {
                 .expect("publish");
         }
 
-        let mut received = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
-                Ok(Some(msg)) => received.push(msg),
-                _ => break,
-            }
-        }
+        let received = receive(&mut sub, 6).await;
         assert_eq!(
             received.len(),
             6,
@@ -661,13 +637,7 @@ async fn messages_survive_multiple_restarts() {
         let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
-        let mut received = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
-                Ok(Some(msg)) => received.push(msg),
-                _ => break,
-            }
-        }
+        let received = receive(&mut sub, 6).await;
         assert_eq!(
             received.len(),
             6,
@@ -1232,19 +1202,8 @@ async fn deliver_policy_new_survives_restart() {
                 .expect("new publish");
         }
 
-        let mut received: Vec<Vec<u8>> = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
-                Ok(Some(msg)) => {
-                    received.push(msg.payload().to_vec());
-                    msg.ack();
-                    if received.len() > (HISTORY + NEW) as usize {
-                        break; // already failed — bail early
-                    }
-                }
-                _ => break,
-            }
-        }
+        let received = receive(&mut sub, NEW as usize).await;
+        let received: Vec<Vec<u8>> = received.iter().map(|m| m.payload().to_vec()).collect();
 
         assert_eq!(
             received.len(),
@@ -1313,7 +1272,6 @@ async fn created_at_seq_filters_old_entries_after_recycle() {
         }
 
         // Push global seq far forward with filler messages.
-        // Use batches to speed this up — 500 messages at a time.
         for batch in 0..1000 {
             let payload = (batch as u64).to_le_bytes();
             client
@@ -1349,13 +1307,7 @@ async fn created_at_seq_filters_old_entries_after_recycle() {
         let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(a_sid2, cid, b"").await.unwrap();
 
-        let mut received = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(3), sub.recv()).await {
-                Ok(Some(msg)) => received.push(msg),
-                _ => break,
-            }
-        }
+        let received = receive(&mut sub, 5).await;
         assert_eq!(
             received.len(),
             5,
@@ -1382,13 +1334,7 @@ async fn created_at_seq_filters_old_entries_after_recycle() {
         let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(a_sid, cid, b"").await.unwrap();
 
-        let mut received = Vec::new();
-        loop {
-            match tokio::time::timeout(Duration::from_secs(3), sub.recv()).await {
-                Ok(Some(msg)) => received.push(msg),
-                _ => break,
-            }
-        }
+        let received = receive(&mut sub, 5).await;
         assert_eq!(
             received.len(),
             5,

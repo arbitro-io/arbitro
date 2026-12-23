@@ -5,7 +5,8 @@
 
 mod test_helper;
 use test_helper::{
-    free_addr, http_get, raw_connection, read_frame, TestServer, TestServerBuilder,
+    eventually, free_addr, http_get, raw_connection, read_frame, receive, TestServer,
+    TestServerBuilder,
 };
 
 use std::time::Duration;
@@ -59,21 +60,21 @@ async fn a_connection_that_sent_disconnect_cannot_publish() {
     let client = server.connect().await;
     let sid = stream(&client, b"dc").await;
 
-    let mut raw = raw_connection(&server.addr).await;
-    raw.write_all(Header::new(Action::Disconnect.as_u16(), 8, 1).as_bytes()).await.unwrap();
-    raw.write_all(&[0u8; 8]).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
     let mut publish = vec![0u8; PubFrame::wire_size(4, 0, 4)];
     PubFrame::encode_into(&mut publish, 2, sid, 0, 0, b"dc.a", b"", b"late");
-    let _ = raw.write_all(&publish).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let disconnect = Header::new(Action::Disconnect.as_u16(), 8, 1);
+    let sent = [disconnect.as_bytes(), &[0u8; 8], &publish].concat();
+    let mut raw = raw_connection(&server.addr).await;
+    raw.write_all(&sent).await.unwrap();
+    let answered = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut raw)).await;
+    assert!(answered.expect("the broker hangs up").is_err(), "the publish was answered");
 
     let cid = try_consumer(&client, sid, b"reader", b"reader", b"", MODE_FANOUT)
         .await
         .expect("consumer");
     let mut sub = client.subscribe(sid, cid, b"").await.expect("subscribe");
-    let got = tokio::time::timeout(Duration::from_secs(1), sub.recv()).await;
-    assert!(got.is_err(), "a publish sent after Disconnect was stored");
+    let stored = receive(&mut sub, 0).await.len();
+    assert_eq!(stored, 0, "a publish sent after Disconnect was stored");
     server.shutdown().await;
 }
 
@@ -96,9 +97,8 @@ async fn a_dropped_connection_leaves_no_cron_worker_behind() {
     };
     let mut raw = raw_connection(&server.addr).await;
     raw.write_all(&encode_create_cron(1, &every_second)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    read_frame(&mut raw).await.expect("the cron is there");
     drop(raw);
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let client = server.connect().await;
     let fires = std::sync::Arc::new(AtomicU64::new(0));
@@ -114,9 +114,7 @@ async fn a_dropped_connection_leaves_no_cron_worker_behind() {
         })
         .await
         .expect("join cron");
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let n = fires.load(Ordering::Relaxed);
-    assert!(n >= 2, "the live worker got {n} fires in 4 s: the dropped connection kept its slot");
+    eventually("the live worker gets the fires", || fires.load(Ordering::Relaxed) >= 2).await;
     cron.stop().await.unwrap();
     server.shutdown().await;
 }

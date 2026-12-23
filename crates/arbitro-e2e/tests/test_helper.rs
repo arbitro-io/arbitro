@@ -1,7 +1,8 @@
-use arbitro_client_tokio::{Client, ClientConfig};
+use arbitro_client_tokio::{Client, ClientConfig, Message, SubscriptionHandle};
 use arbitro_server::auth::{AuthUser, Permission};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
+use futures::future::select_all;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -44,6 +45,33 @@ pub async fn eventually(what: &str, holds: impl Fn() -> bool) {
     };
     let held = tokio::time::timeout(Duration::from_secs(10), waiting).await;
     assert!(held.is_ok(), "not within 10 s: {what}");
+}
+
+/// Takes and acks what `sub` gets: the `due` messages, as long as it takes,
+/// and then for a moment what is one too many.
+#[allow(dead_code)]
+pub async fn receive(sub: &mut SubscriptionHandle, due: usize) -> Vec<Message> {
+    receive_each([sub], due).await.remove(0)
+}
+
+/// [`receive`] for several at once. `due` is for all of them together.
+#[allow(dead_code)]
+pub async fn receive_each<'a>(
+    subs: impl IntoIterator<Item = &'a mut SubscriptionHandle>,
+    due: usize,
+) -> Vec<Vec<Message>> {
+    let mut subs: Vec<_> = subs.into_iter().collect();
+    let mut got: Vec<Vec<Message>> = subs.iter().map(|_| Vec::new()).collect();
+    for taken in 0.. {
+        let patience = Duration::from_millis(if taken < due { 10_000 } else { 250 });
+        let next = select_all(subs.iter_mut().map(|sub| Box::pin(sub.recv())));
+        let Ok((Some(message), whose, _)) = tokio::time::timeout(patience, next).await else {
+            break;
+        };
+        message.ack();
+        got[whose].push(message);
+    }
+    got
 }
 
 /// Runs `test` of this binary again as a process of its own, which finds
