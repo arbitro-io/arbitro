@@ -468,10 +468,8 @@ impl ConnectionRegistry {
         self.enqueue(conn_id, buf.freeze())
     }
 
-    /// F34: Enqueue a small zerocopy frame without BytesMut allocation.
-    /// `Bytes::copy_from_slice` uses an inline representation for buffers
-    /// ≤ ~31 bytes (RepOkFrame = 24B, Header = 12B), avoiding the heap
-    /// entirely on the publish-reply hot path.
+    /// Enqueue a small fixed-size frame. One allocation: `Bytes` has no
+    /// inline representation.
     #[inline]
     pub fn send_inline(&self, conn_id: u64, data: &[u8]) -> bool {
         self.enqueue(conn_id, Bytes::copy_from_slice(data))
@@ -531,42 +529,67 @@ async fn conn_writer_task(
     write_failed: Arc<AtomicBool>,
     frames_written: Arc<AtomicU64>,
 ) {
+    let mut buf = Vec::new();
     let mut err = false;
-    while let Some(frame) = rx.recv().await {
-        // The last point the broker owns these bytes. `[FLUSH-OK]` says the
-        // drain handed a frame to this channel; this says it reached the
-        // socket. A delivery the client never sees, with both lines present,
-        // is on the client side of the wire.
-        if crate::shard::drain::chaos_debug() {
-            let action = if frame.len() >= 2 {
-                u16::from_le_bytes([frame[0], frame[1]])
-            } else {
-                0
-            };
-            eprintln!(
-                "[SOCKET-WRITE] conn={} action=0x{:04x} len={}",
-                conn_id,
-                action,
-                frame.len()
-            );
-        }
-        if w.write_all(&frame).await.is_err() {
-            if crate::shard::drain::chaos_debug() {
-                eprintln!("[SOCKET-WRITE-FAILED] conn={conn_id}");
-            }
+    while let Some(first) = rx.recv().await {
+        let Ok(frames) = write_queued(first, &mut rx, &mut w, &mut buf, conn_id).await else {
             // M8: signal the drain path that this connection is dead.
+            tracing::debug!(conn_id, "socket write failed");
             write_failed.store(true, Relaxed);
             err = true;
             break;
-        }
+        };
         // M8: bump written count so observers can compare enqueued vs.
         // written for back-pressure and delivery-confirmation.
-        frames_written.fetch_add(1, Relaxed);
+        frames_written.fetch_add(frames, Relaxed);
     }
     let _ = w.shutdown().await;
     if err {
         inner.sessions.lock().remove(&conn_id);
     }
+}
+
+/// Small frames already queued leave together in one write of up to this size.
+const COALESCE_BYTES: usize = 64 * 1024;
+/// From this size on, copying a frame costs more than its own write.
+const WRITE_ALONE_BYTES: usize = 16 * 1024;
+
+/// Write `first` and everything queued behind it. Returns how many frames.
+async fn write_queued(
+    first: Bytes,
+    rx: &mut mpsc::Receiver<Bytes>,
+    w: &mut ConnWriter,
+    buf: &mut Vec<u8>,
+    conn_id: u64,
+) -> std::io::Result<u64> {
+    let mut frames = 0;
+    let mut next = Some(first);
+    while let Some(frame) = next {
+        // The last point the broker owns these bytes. `[FLUSH-OK]` says the
+        // drain handed a frame to this channel; this says it is on its way
+        // to the socket.
+        if crate::shard::drain::chaos_debug() {
+            eprintln!("[SOCKET-WRITE] conn={conn_id} len={}", frame.len());
+        }
+        let alone = frame.len() >= WRITE_ALONE_BYTES;
+        if !buf.is_empty() && (alone || buf.len() + frame.len() > COALESCE_BYTES) {
+            w.write_all(buf).await?;
+            buf.clear();
+        }
+        next = rx.try_recv().ok();
+        // Nothing to join it with: no copy.
+        if alone || (buf.is_empty() && next.is_none()) {
+            w.write_all(&frame).await?;
+        } else {
+            buf.extend_from_slice(&frame);
+        }
+        frames += 1;
+    }
+    if !buf.is_empty() {
+        w.write_all(buf).await?;
+        buf.clear();
+    }
+    Ok(frames)
 }
 
 impl LifeCycle for ConnectionRegistry {
@@ -579,5 +602,46 @@ impl LifeCycle for ConnectionRegistry {
         let count = sessions.len();
         sessions.clear(); // drops all Senders → writer tasks exit
         tracing::info!("ConnectionRegistry: shutdown, closed {} sessions", count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    /// Joined, written alone or split across writes, the peer reads the bytes
+    /// in the order they were queued.
+    #[tokio::test]
+    async fn joined_frames_keep_their_order_and_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connecting = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (peer, accepted) = tokio::join!(connecting, listener.accept());
+        let (_, writer) = accepted.unwrap().0.into_split();
+
+        let sizes = [1, WRITE_ALONE_BYTES, 9, WRITE_ALONE_BYTES - 1, 5]
+            .into_iter()
+            .chain([WRITE_ALONE_BYTES - 1; 5])
+            .chain([COALESCE_BYTES + 1, 3]);
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut expected = Vec::new();
+        for (i, size) in sizes.enumerate() {
+            let frame = Bytes::from(vec![i as u8 + 1; size]);
+            expected.extend_from_slice(&frame);
+            tx.try_send(frame).unwrap();
+        }
+        drop(tx);
+
+        let writing = async {
+            let mut w = ConnWriter::Plain(writer);
+            let first = rx.recv().await.unwrap();
+            write_queued(first, &mut rx, &mut w, &mut Vec::new(), 1).await
+        };
+        let mut wire = Vec::new();
+        let mut peer = peer.unwrap();
+        let (frames, read) = tokio::join!(writing, peer.read_to_end(&mut wire));
+        assert_eq!(frames.unwrap(), 12);
+        assert_eq!(read.unwrap(), expected.len());
+        assert!(wire == expected);
     }
 }
