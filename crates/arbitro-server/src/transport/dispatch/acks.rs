@@ -64,10 +64,11 @@ pub(super) async fn batch_nack(request: &Request<'_>) -> Answer {
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
         return Ok(Reply::Nothing);
     };
-    let entries = named.iter().map(|e| entry(&consumer, e.seq.get(), UNKNOWN)).collect();
-    // One delay for all of them.
-    let delay_ms = named.iter().map(|e| e.delay_ms.get()).max().unwrap_or(0);
-    nacked(request, &consumer, entries, delay_ms).await
+    for together in named.chunk_by(|a, b| a.delay_ms == b.delay_ms) {
+        let entries = together.iter().map(|e| entry(&consumer, e.seq.get(), UNKNOWN)).collect();
+        nacked(request, &consumer, entries, together[0].delay_ms.get()).await?;
+    }
+    Ok(Reply::Nothing)
 }
 
 /// How far a consumer got. The client forgets what it remembers up to there.

@@ -84,6 +84,25 @@ async fn a_late_consumer_does_not_hurry_a_delayed_nack() {
     server.shutdown().await;
 }
 
+/// The client sends both nacks in one frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_delay_is_not_that_of_the_next_nack() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let mine = stream(&client, b"mine").await;
+    let refuses = consumer(&client, mine, b"refuses", 1000).await;
+    let mut refuses = client.subscribe(mine, refuses, b"").await.unwrap();
+    for _ in 0..2 {
+        client.publish_wait(mine, b"mine.a", Bytes::from_static(b"twice")).await.unwrap();
+    }
+    let (late, soon) = (refuses.recv().await.unwrap(), refuses.recv().await.unwrap());
+    late.nack_delay(60_000);
+    soon.nack_delay(50);
+    let again = tokio::time::timeout(Duration::from_secs(3), refuses.recv()).await;
+    assert_eq!(again.expect("it waits for the other one").unwrap().seq, soon.seq);
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_consumer_holds_up_nobody() {
     let mut server = TestServerBuilder::new().shard_count(1).spawn().await;

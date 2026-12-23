@@ -221,9 +221,7 @@ impl Message {
 
     /// Negative acknowledgement with delayed redelivery.
     ///
-    /// The broker will wait `delay_ms` milliseconds before making this
-    /// message available for redelivery. Maximum delay = 120 seconds
-    /// (clamped by the server's timing wheel resolution).
+    /// The message comes again when `delay_ms` milliseconds have passed.
     #[inline]
     pub fn nack_delay(&self, delay_ms: u32) {
         self.inner.nack(NackCmd {
