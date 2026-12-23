@@ -6,30 +6,26 @@
 #   docker build -f arbitro/Dockerfile -t arbitro-server .
 FROM rust:1.92-slim AS builder
 
-# musl-gcc links the binary statically, and builds the C of the TLS library.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends musl-tools && \
-    rm -rf /var/lib/apt/lists/*
-
 # The one that is here, and not another copy because of rust-toolchain.toml.
 ENV RUSTUP_TOOLCHAIN=$RUST_VERSION
-RUN rustup target add "$(uname -m)-unknown-linux-musl"
 
 WORKDIR /build
 COPY arbitro/ ./arbitro/
 COPY arbitro-kit/ ./arbitro-kit/
 COPY arbitro-raft/ ./arbitro-raft/
 
+# With glibc and the few files it needs. A static binary has the malloc of musl:
+# four connections that publish get about half as much through.
 WORKDIR /build/arbitro
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/arbitro/target \
-    target="$(uname -m)-unknown-linux-musl" && \
-    cargo build --locked --release --target "$target" -p arbitro-server --features tls && \
-    cp "target/$target/release/arbitro-server" /tmp/arbitro-server && \
-    mkdir /tmp/empty-data
+    cargo build --locked --release -p arbitro-server --features tls && \
+    mkdir -p /tmp/image /tmp/empty-data && \
+    cp target/release/arbitro-server /tmp/image/ && \
+    cp -L --parents $(ldd target/release/arbitro-server | grep -o '/[^ ]*') /tmp/image/
 
 FROM scratch
-COPY --from=builder /tmp/arbitro-server /arbitro-server
+COPY --from=builder /tmp/image/ /
 # `scratch` has no mkdir. Whoever runs the broker has to own it.
 COPY --from=builder --chown=65532:65532 /tmp/empty-data /data
 ENV ARBITRO_DATA_DIR=/data
