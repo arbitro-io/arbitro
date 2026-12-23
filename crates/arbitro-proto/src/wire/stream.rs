@@ -185,9 +185,7 @@ impl<'a> CreateStreamView<'a> {
     /// Per-stream idempotency window in milliseconds. `0` means the
     /// stream is NOT idempotent (legacy default — no dedup). A
     /// non-zero value activates the dedup window on the publish hot
-    /// path. Recovery reads this back and calls
-    /// `NameRegistry::set_stream_idempotency` to rebuild the per-stream
-    /// state lost by a restart.
+    /// path.
     #[inline(always)]
     pub fn idempotency_window_ms(&self) -> u32 {
         self.fixed().idempotency_window_ms.get()

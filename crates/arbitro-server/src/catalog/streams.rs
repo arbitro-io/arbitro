@@ -1,5 +1,6 @@
 //! Creating and deleting streams.
 
+use arbitro_common::name_registry::StreamQuota;
 use arbitro_engine_v2::catalog::StreamConfig;
 use arbitro_engine_v2::common::wire_hash_32;
 use arbitro_engine_v2::types::StreamId;
@@ -128,10 +129,9 @@ async fn establish(
     if !taken.map_err(|e| e.to_string())? {
         return Err("its shard could not take it".into());
     }
-    let names = router.names();
-    names.set_stream_idempotency(id, asked.idempotency_window_ms);
-    names.set_stream_replicas(id, asked.replicas);
-    names.set_stream_quota(id, asked.max_msgs, asked.max_bytes, asked.discard);
+    let CreateStream { max_msgs, max_bytes, discard, .. } = *asked;
+    let quota = StreamQuota { max_msgs, max_bytes, discard };
+    router.names().set_stream_settings(id, asked.idempotency_window_ms, asked.replicas, quota);
     Ok(())
 }
 

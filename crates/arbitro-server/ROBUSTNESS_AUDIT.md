@@ -1,5 +1,10 @@
 # arbitro-server — Robustness & Invariant-Coverage Audit
 
+> **Status.** A report of its day, kept because tests refer to its numbers. The
+> files and lines it names are of that code, most of which was rewritten since.
+> What is still open of it, the copying of messages between the nodes of a
+> cluster (2.5), is in [`TODO.md`](../../TODO.md).
+
 Auditor: Fable (convergent audit, static-first). Date: 2026-07-27.
 Scope: `crates/arbitro-server/src/**` at the current working tree, with supporting reads of
 `arbitro-engine` (execute path, match table), `arbitro-common` (Gate), `arbitro-store` usage sites,

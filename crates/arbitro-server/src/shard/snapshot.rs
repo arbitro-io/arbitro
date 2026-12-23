@@ -11,6 +11,10 @@ use crate::shard::worker::{ActiveBinding, CommandWorker, StreamRetention};
 impl CommandWorker {
     /// Everything the drain has to know of what happened since the last call.
     pub(super) fn tell_drain(&mut self) {
+        // A snapshot copies every stream: one at the end of the replay will do.
+        if self.replay_mode {
+            return;
+        }
         self.outbox.retry();
         if self.outbox.take_snapshot() {
             self.snapshot.store(self.drain_snapshot());

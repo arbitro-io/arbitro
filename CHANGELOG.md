@@ -197,6 +197,8 @@ The stream, the subjects and the reply address keep their format.
   messages a second with one connection, from 4.2 to 7.7 with four.
 - With `ARBITRO_FSYNC_POLICY=every` a batch costs one disk sync, not one for each
   message: batches of 256 went from 770 to 33,000 messages a second.
+- A broker with 4,000 streams and 4,000 consumers starts in 81 ms instead of
+  2.2 s. The time grew with the square of the streams.
 
 ### Added
 

@@ -147,8 +147,8 @@ async fn establish(
     };
     names.set_consumer_filter(id, &filter);
     names.set_consumer_queue(id, queue);
-    names.set_consumer_stream(id, stream);
     names.set_consumer_deliver_policy(id, asked.deliver_policy, start_seq);
+    names.set_consumer_stream(id, stream);
     Ok(Established { new, start_seq })
 }
 

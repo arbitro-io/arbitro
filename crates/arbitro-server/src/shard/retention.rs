@@ -81,6 +81,7 @@ impl CommandWorker {
 mod tests {
     use super::*;
     use crate::shard::worker::tests::test_worker;
+    use arbitro_common::name_registry::StreamQuota;
     use arbitro_store::EntryRef;
 
     const AGED: StreamId = StreamId(1);
@@ -148,10 +149,15 @@ mod tests {
         sweep_all(&mut w);
         assert_eq!(held(&w, QUIET), 7);
 
-        w.names.set_stream_quota(QUIET, 3, 0, DiscardPolicy::New as u8);
+        let three = |discard: DiscardPolicy| StreamQuota {
+            max_msgs: 3,
+            max_bytes: 0,
+            discard: discard as u8,
+        };
+        w.names.set_stream_settings(QUIET, 0, 1, three(DiscardPolicy::New));
         sweep_all(&mut w);
         assert_eq!(held(&w, QUIET), 7, "a refusing stream drops nothing");
-        w.names.set_stream_quota(QUIET, 3, 0, DiscardPolicy::Old as u8);
+        w.names.set_stream_settings(QUIET, 0, 1, three(DiscardPolicy::Old));
         sweep_all(&mut w);
         assert_eq!(held(&w, QUIET), 3);
     }

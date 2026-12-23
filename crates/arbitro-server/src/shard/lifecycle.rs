@@ -96,3 +96,29 @@ impl CommandWorker {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shard::command::{CreateStreamCmd, StreamLimits};
+    use crate::shard::worker::tests::test_worker;
+    use arbitro_engine_v2::catalog::StreamConfig;
+
+    /// One for each stream made the start take time by the square of them.
+    #[test]
+    fn a_replay_makes_one_snapshot_and_it_has_every_stream() {
+        let (mut w, _events) = test_worker();
+        w.replay_mode = true;
+        let before = w.snapshot.load();
+        for id in 0..3 {
+            w.handle_create_stream(CreateStreamCmd {
+                config: StreamConfig { id: StreamId(id), name: format!("s{id}").into() },
+                limits: StreamLimits::from_wire(0, 0),
+                reply: oneshot::channel().0,
+            });
+            assert!(std::sync::Arc::ptr_eq(&before, &w.snapshot.load()));
+        }
+        w.handle_replay_over(oneshot::channel().0);
+        assert_eq!(w.snapshot.load().match_tables.iter().flatten().count(), 3);
+    }
+}
