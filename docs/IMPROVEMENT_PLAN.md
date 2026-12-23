@@ -133,6 +133,7 @@ The first four need **no code change**. They decide whether the code-changing ca
   - Otherwise prototype C1 (take everything queued; copy small frames into one buffer; use `write_vectored` for large frames).
   - Keep it only with at least 15% more `publish_single` throughput and no regression in `publish_single_sync`.
 - **Benefit if kept.** The largest single cost of fire-and-forget publish. It does nothing for strictly synchronous publish.
+- **Result: C1 kept, on both sides.** `publish_single` with 1 connection 1.24M → 3.2M msg/s.
 
 #### E2. Wakeups per ack (decides C3)
 
@@ -149,6 +150,7 @@ The first four need **no code change**. They decide whether the code-changing ca
   - Then run `ack.rs` and `max_inflights.rs`.
 - **Must check before C3a.** Does any test or client rely on an ack being applied before the next frame is read? Unknown today.
 - **Benefit if kept.** Fewer wakeups per ack, and the read loop stops blocking between ack frames. On WSL a wakeup was measured at ~10 µs.
+- **Result: C3a and C3b kept.** `ack.rs`, 200,000 messages, medians, sides alternated. C3a: batches 0.94M → 3.36M acks/s, single +14%, 4 clients +16%. C3b on top: batches → 4.47M, the rest unchanged. A connection has at most 16 frames of acks waiting in the shards, or one client could fill their queues; without that limit C3a alone gives 4.26M. No test relied on the old order.
 
 #### E3. Broker profile at 1 and 16 connections (decides C2 and C10)
 
@@ -165,6 +167,7 @@ The first four need **no code change**. They decide whether the code-changing ca
   - Keep it with at least 10% at 1 connection or a clearly better 16-connection curve.
   - C10 (rehashing the subject in the drain, the double match-table probe, three `ArcSwap` loads per publish) is done only if this profile shows each above 3%.
 - **Benefit if kept.** Removes the only lock shared by all connections on the publish path, plus one allocation per publish.
+- **Result: C2a kept.** Replies go straight to the session. `publish_single` with 4 connections 3.76M → 8.4M msg/s. C2b and C10 were not tried: `perf` does not run on this machine.
 
 #### E4. Allocator swap (decides C7; a "maybe")
 

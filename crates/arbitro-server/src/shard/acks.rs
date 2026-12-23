@@ -3,18 +3,17 @@
 use arbitro_engine_v2::command::{AckEntry, Command};
 use arbitro_engine_v2::types::{ConnectionId, ConsumerId};
 
-use crate::shard::command::{AckCmd, AckReply, NackCmd, NackReply};
+use crate::shard::command::{AckCmd, NackCmd};
 use crate::shard::deliveries::After;
 use crate::shard::worker::CommandWorker;
 
 impl CommandWorker {
-    pub(super) fn handle_ack(&mut self, cmd: AckCmd) {
+    /// `false`: none of it, the connection may not.
+    pub(super) fn handle_ack(&mut self, cmd: AckCmd) -> bool {
         crate::lifecycle_trace!("a10_acker_enter", 0, cmd.entries.len() as u64, "shard");
         let conn = ConnectionId(cmd.conn_id);
-        let count = cmd.entries.len() as u32;
         if !self.connection_owns(conn, cmd.consumer_id, &cmd.entries) {
-            let _ = cmd.reply.send(AckReply { accepted: 0, rejected: count });
-            return;
+            return false;
         }
         self.drain_notifications();
         if self.ack_deletes(cmd.consumer_id) {
@@ -25,42 +24,39 @@ impl CommandWorker {
             consumer_id: cmd.consumer_id,
             entries: &cmd.entries,
         });
-        crate::lifecycle_trace!("a12_engine_ack_done", 0, count as u64, "shard");
+        crate::lifecycle_trace!("a12_engine_ack_done", 0, cmd.entries.len() as u64, "shard");
         if !self.nack_counts.is_empty() {
             for released in &acked.released {
                 self.nack_counts.remove(&(released.consumer_id, released.seq));
             }
         }
         self.apply(&acked, After::Acked);
-        let _ = cmd.reply.send(AckReply { accepted: count, rejected: 0 });
-        crate::lifecycle_trace!("a14_acker_reply_sent", 0, 0, "shard");
+        crate::lifecycle_trace!("a14_acker_done", 0, 0, "shard");
+        true
     }
 
     pub(super) fn handle_nack(&mut self, mut cmd: NackCmd) {
         let conn = ConnectionId(cmd.conn_id);
-        let named = cmd.entries.len() as u32;
         // Only what this connection holds: anything else would cost a timer
         // or a counter that nothing ever takes back.
         self.drain_notifications();
         cmd.entries.retain(|e| self.holds(conn, cmd.consumer_id, e));
-        let requeued = cmd.entries.len() as u32;
-        if requeued > 0 {
-            self.count_nacks(&cmd);
-            let nacked = self.engine.execute(&Command::Nack {
-                conn_id: conn,
-                consumer_id: cmd.consumer_id,
-                entries: &cmd.entries,
-            });
-            let after = match cmd.delay_ms {
-                0 => After::GiveAgain,
-                delay_ms => After::GiveLater {
-                    at_ms: self.now_ms() + u64::from(delay_ms),
-                },
-            };
-            self.apply(&nacked, after);
+        if cmd.entries.is_empty() {
+            return;
         }
-        let not_found = named - requeued;
-        let _ = cmd.reply.send(NackReply { requeued, not_found });
+        self.count_nacks(&cmd);
+        let nacked = self.engine.execute(&Command::Nack {
+            conn_id: conn,
+            consumer_id: cmd.consumer_id,
+            entries: &cmd.entries,
+        });
+        let after = match cmd.delay_ms {
+            0 => After::GiveAgain,
+            delay_ms => After::GiveLater {
+                at_ms: self.now_ms() + u64::from(delay_ms),
+            },
+        };
+        self.apply(&nacked, after);
     }
 
     /// Ack, and delete the message for everybody.

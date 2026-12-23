@@ -90,6 +90,9 @@ oldest messages. Check the limits of your streams before you upgrade.
   publishing one message at a time went from 1.2 to 3.2 million a second.
 - Replies no longer go through one lock that every connection shares: four
   connections publishing went from 2.5 to 8.4 million a second.
+- A connection no longer waits for each ack to be carried out: batches went from
+  0.9 to 4.4 million acks a second. What it sends next may overtake an ack: a
+  publish right after one can still find a full `work_queue` stream full.
 - Purging 5,000 messages on disk went from 10.8 s to 1.3 ms.
 
 ### Added

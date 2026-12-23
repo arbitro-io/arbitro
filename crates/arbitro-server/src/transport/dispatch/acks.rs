@@ -1,5 +1,6 @@
 //! Acks and nacks. A plain one gets no answer unless it is broken: what is not
-//! acked comes again.
+//! acked comes again. So nobody waits for the shard to be done with it either,
+//! up to `Session::room_for_acks`.
 
 use arbitro_engine_v2::AckEntry;
 use arbitro_proto::error::ErrorCode;
@@ -12,40 +13,39 @@ use arbitro_proto::v2::ingress::ack_state::{
 use arbitro_proto::v2::ingress::nack_frame::{BatchNackFrame, NackFrame};
 
 use super::{shard_down, Answer, Consumer, Request};
+use crate::shard::command::{AckCmd, NackCmd, ShardCommand};
 
 /// The frame does not name the subscription: the shard looks for it.
 const UNKNOWN: u32 = 0;
 
 pub(super) async fn ack(request: &Request<'_>) -> Answer {
-    let f: &AckFrame = request.whole()?;
-    let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
-        return Ok(None);
-    };
-    let entry = entry(&consumer, f.body.ack_seq.get(), f.body.sub_id.get());
-    let acked = consumer.shard.ack(consumer.id, request.session.id, vec![entry]);
-    acked.await.map(|_| None).map_err(shard_down)
+    one_ack(request, ShardCommand::Ack).await
 }
 
 /// The consumer never wants it again.
 pub(super) async fn ack_term(request: &Request<'_>) -> Answer {
+    one_ack(request, ShardCommand::AckTerm).await
+}
+
+async fn one_ack(request: &Request<'_>, command: fn(AckCmd) -> ShardCommand) -> Answer {
     let f: &AckFrame = request.whole()?;
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
         return Ok(None);
     };
-    let entry = entry(&consumer, f.body.ack_seq.get(), f.body.sub_id.get());
-    let acked = consumer.shard.ack_term(consumer.id, request.session.id, vec![entry]);
-    acked.await.map(|_| None).map_err(shard_down)
+    let entries = vec![entry(&consumer, f.body.ack_seq.get(), f.body.sub_id.get())];
+    let acked = command(acked(request, &consumer, entries).await?);
+    hand_over(&consumer, acked).await
 }
 
 pub(super) async fn batch_ack(request: &Request<'_>) -> Answer {
     let f: &BatchAckFrame = request.whole()?;
-    let acked = f.try_entries().ok_or(ErrorCode::InvalidEntryCount)?;
+    let named = f.try_entries().ok_or(ErrorCode::InvalidEntryCount)?;
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
         return Ok(None);
     };
-    let entries = acked.iter().map(|e| entry(&consumer, e.seq.get(), e.sub_id.get())).collect();
-    let acked = consumer.shard.ack(consumer.id, request.session.id, entries);
-    acked.await.map(|_| None).map_err(shard_down)
+    let entries = named.iter().map(|e| entry(&consumer, e.seq.get(), e.sub_id.get())).collect();
+    let acked = ShardCommand::Ack(acked(request, &consumer, entries).await?);
+    hand_over(&consumer, acked).await
 }
 
 /// Delivered again at once: the frame has no field for a delay.
@@ -54,22 +54,20 @@ pub(super) async fn nack(request: &Request<'_>) -> Answer {
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
         return Ok(None);
     };
-    let entry = entry(&consumer, f.body.nack_seq.get(), UNKNOWN);
-    let nacked = consumer.shard.nack(consumer.id, request.session.id, vec![entry], 0);
-    nacked.await.map(|_| None).map_err(shard_down)
+    let entries = vec![entry(&consumer, f.body.nack_seq.get(), UNKNOWN)];
+    nacked(request, &consumer, entries, 0).await
 }
 
 pub(super) async fn batch_nack(request: &Request<'_>) -> Answer {
     let f: &BatchNackFrame = request.whole()?;
-    let nacked = f.try_entries().ok_or(ErrorCode::InvalidEntryCount)?;
+    let named = f.try_entries().ok_or(ErrorCode::InvalidEntryCount)?;
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
         return Ok(None);
     };
-    let entries = nacked.iter().map(|e| entry(&consumer, e.seq.get(), UNKNOWN)).collect();
+    let entries = named.iter().map(|e| entry(&consumer, e.seq.get(), UNKNOWN)).collect();
     // One delay for all of them.
-    let delay_ms = nacked.iter().map(|e| e.delay_ms.get()).max().unwrap_or(0);
-    let nacked = consumer.shard.nack(consumer.id, request.session.id, entries, delay_ms);
-    nacked.await.map(|_| None).map_err(shard_down)
+    let delay_ms = named.iter().map(|e| e.delay_ms.get()).max().unwrap_or(0);
+    nacked(request, &consumer, entries, delay_ms).await
 }
 
 /// How far a consumer got. The client forgets what it remembers up to there.
@@ -108,10 +106,10 @@ pub(super) async fn answered_batch(request: &Request<'_>) -> Answer {
     let ignored = seqs.iter().filter(|seq| seq.get() <= before).count() as u32;
     let gone = seqs.iter().filter(|seq| (before + 1..low).contains(&seq.get())).count() as u32;
     let entries = seqs.iter().map(|seq| entry(&consumer, seq.get(), UNKNOWN)).collect();
-    let taken = consumer.shard.ack(consumer.id, request.session.id, entries);
-    let accepted = match taken.await.map_err(shard_down)?.rejected {
-        0 => seqs.len() as u32 - ignored - gone,
-        _ => 0,
+    let acked = acked(request, &consumer, entries).await?;
+    let accepted = match consumer.shard.answered_ack(acked).await.map_err(shard_down)? {
+        true => seqs.len() as u32 - ignored - gone,
+        false => 0,
     };
     let cursor = consumer.shard.consumer_cursor(consumer.id).await.map_err(shard_down)?;
     let status = ACK_STATUS_OK;
@@ -120,4 +118,28 @@ pub(super) async fn answered_batch(request: &Request<'_>) -> Answer {
 
 fn entry(consumer: &Consumer<'_>, seq: u64, sub_id: u32) -> AckEntry {
     AckEntry { stream_id: consumer.stream, seq, sub_id }
+}
+
+async fn acked(
+    request: &Request<'_>,
+    consumer: &Consumer<'_>,
+    entries: Vec<AckEntry>,
+) -> Result<AckCmd, ErrorCode> {
+    let room = request.session.room_for_acks().await.map_err(|_| ErrorCode::InternalError)?;
+    Ok(AckCmd { consumer_id: consumer.id, conn_id: request.session.id, entries, room })
+}
+
+async fn nacked(
+    request: &Request<'_>,
+    consumer: &Consumer<'_>,
+    entries: Vec<AckEntry>,
+    delay_ms: u32,
+) -> Answer {
+    let AckCmd { consumer_id, conn_id, entries, room } = acked(request, consumer, entries).await?;
+    let nacked = NackCmd { consumer_id, conn_id, entries, delay_ms, room };
+    hand_over(consumer, ShardCommand::Nack(nacked)).await
+}
+
+async fn hand_over(consumer: &Consumer<'_>, command: ShardCommand) -> Answer {
+    consumer.shard.send(command).await.map(|()| None).map_err(shard_down)
 }

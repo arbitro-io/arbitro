@@ -8,11 +8,17 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, AcquireError, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::auth::{Identity, Permission};
+
+/// Frames of acks and nacks of a connection that wait in the shards.
+const MAX_UNFINISHED_ACKS: usize = 16;
+
+/// For one of them. Dropped when the shard is done with it.
+pub type AckRoom = OwnedSemaphorePermit;
 
 /// SEC-6: what a connection may create only so many of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +35,7 @@ pub struct Session {
     /// Who the peer proved to be. Set once, by the handshake: another identity
     /// is another connection.
     identity: OnceLock<Identity>,
+    unfinished_acks: Arc<Semaphore>,
     /// By `QuotaKind`.
     created: [AtomicU32; 3],
     /// H10: of the whole broker.
@@ -42,6 +49,7 @@ impl Session {
             queue,
             closed: CancellationToken::new(),
             identity: OnceLock::new(),
+            unfinished_acks: Arc::new(Semaphore::new(MAX_UNFINISHED_ACKS)),
             created: Default::default(),
             dropped_frames,
         }
@@ -99,6 +107,12 @@ impl Session {
         }
     }
 
+    /// Waits while the shards are behind with what this connection acked, or
+    /// it could fill their queues and their memory alone.
+    pub(crate) async fn room_for_acks(&self) -> Result<AckRoom, AcquireError> {
+        Arc::clone(&self.unfinished_acks).acquire_owned().await
+    }
+
     /// `false`: it has `limit` of them already (0 = no limit).
     pub(crate) fn count_created(&self, kind: QuotaKind, limit: u32) -> bool {
         let more = |count| (limit == 0 || count < limit).then_some(count + 1);
@@ -132,5 +146,24 @@ impl ConnIdGen {
     #[inline]
     pub fn next(&self) -> u64 {
         self.next.fetch_add(1, Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_connection_waits_when_the_shards_are_behind_with_its_acks() {
+        let session = Session::new(1, mpsc::channel(1).0, Arc::default());
+        let room = || tokio::time::timeout(Duration::from_millis(20), session.room_for_acks());
+        let mut unfinished = Vec::new();
+        for _ in 0..MAX_UNFINISHED_ACKS {
+            unfinished.push(room().await.expect("there is room").unwrap());
+        }
+        assert!(room().await.is_err());
+        unfinished.pop();
+        assert!(room().await.is_ok());
     }
 }

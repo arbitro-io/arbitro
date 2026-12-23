@@ -9,6 +9,8 @@ use arbitro_proto::config::RetentionPolicy;
 
 use tokio::sync::oneshot;
 
+use crate::common::session::AckRoom;
+
 // Re-export engine AckEntry for use in ack/nack commands.
 pub use arbitro_engine_v2::AckEntry;
 
@@ -24,6 +26,8 @@ pub enum ShardCommand {
     Nack(NackCmd),
     /// Terminate — ack + tombstone (never redeliver to any consumer).
     AckTerm(AckCmd),
+    /// Replies `false` if the connection may not ack for the consumer.
+    AnsweredAck(AckCmd, oneshot::Sender<bool>),
 
     // Subscription management
     Subscribe(SubscribeCmd),
@@ -72,13 +76,7 @@ pub struct AckCmd {
     pub consumer_id: ConsumerId,
     pub conn_id: u64,
     pub entries: Vec<AckEntry>,
-    pub reply: oneshot::Sender<AckReply>,
-}
-
-/// Ack reply — zero alloc, inline u32s.
-pub struct AckReply {
-    pub accepted: u32,
-    pub rejected: u32,
+    pub room: AckRoom,
 }
 
 /// Negative acknowledge (requeue). Same entry type as ack.
@@ -88,13 +86,7 @@ pub struct NackCmd {
     pub entries: Vec<AckEntry>,
     /// Delay in ms before redelivery. 0 = at once.
     pub delay_ms: u32,
-    pub reply: oneshot::Sender<NackReply>,
-}
-
-/// Nack reply — zero alloc, inline u32s.
-pub struct NackReply {
-    pub requeued: u32,
-    pub not_found: u32,
+    pub room: AckRoom,
 }
 
 // ── Subscription management ─────────────────────────────────────────────────

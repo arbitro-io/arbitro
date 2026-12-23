@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::session::AckRoom;
 use crate::config::Config;
 use crate::shard::drain::{DrainConfig, DrainParts};
 use crate::shard::drain_events::{DrainEvent, DrainEventConsumer, DrainEventRing};
@@ -8,7 +9,7 @@ use crate::shard::shared::{DrainNotification, NotifyRing};
 use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
 use arbitro_engine_v2::command::{AckEntry, DeliveredEntry};
 use arbitro_store::{EntryRef, MemoryStore, Store};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Semaphore};
 
 const STREAM: StreamId = StreamId(1);
 const CONSUMER: ConsumerId = ConsumerId(1);
@@ -136,7 +137,7 @@ impl Held {
             conn_id: HOLDER,
             entries,
             delay_ms,
-            reply: oneshot::channel().0,
+            room: room(),
         });
     }
 
@@ -200,8 +201,12 @@ fn ack_term(w: &mut CommandWorker, conn_id: u64, seq: u64) {
             seq,
             sub_id: 0,
         }],
-        reply: oneshot::channel().0,
+        room: room(),
     });
+}
+
+fn room() -> AckRoom {
+    Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()
 }
 
 /// AUDIT N-3. The seq is of the whole shard: any client could name any.
@@ -237,12 +242,12 @@ fn a_nacked_message_is_owed_again_and_an_acked_one_is_not() {
     h.nack(std::iter::once(h.seq), 0);
     assert_eq!(h.said(), h.given_again());
     h.give(h.binding, 2);
-    h.w.handle_ack(AckCmd {
+    assert!(h.w.handle_ack(AckCmd {
         consumer_id: CONSUMER,
         conn_id: HOLDER,
         entries: vec![h.entry(h.seq)],
-        reply: oneshot::channel().0,
-    });
+        room: room(),
+    }));
     assert_eq!(h.said(), [CREDIT]);
     assert_eq!(h.w.ledger.cursor(Addressee::Consumer(CONSUMER)), h.seq);
 }

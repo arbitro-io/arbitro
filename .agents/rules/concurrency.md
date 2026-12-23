@@ -30,7 +30,7 @@ lock and then rings the Gate.
 | Channel | Direction | Type |
 |---|---|---|
 | commands | transport → `CommandWorker` | `tokio::mpsc`, `ARBITRO_CHANNEL_CAPACITY` (4096) |
-| replies | `CommandWorker` → caller | `oneshot`, consumed inside the handler, never stored |
+| replies | `CommandWorker` → caller | `oneshot`, consumed inside the handler, never stored. Acks and nacks have none: nobody waits for what nobody reads, up to `Session::room_for_acks` |
 | `NotifyRing` | drain → command | kit `Mpsc`, 8192 |
 | `DrainEventRing` | command → drain | kit `Ring` |
 

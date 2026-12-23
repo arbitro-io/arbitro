@@ -34,6 +34,9 @@ use crate::shard::shared::{DrainSnapshot, NotifyConsumer, SharedCounters, Snapsh
 use crate::shard::timers::{Timer, WHEEL_TICK_MS};
 use crate::transport::ConnectionRegistry;
 
+/// Taken at once if they are there: the drain is told once for all of them.
+const MAX_COMMANDS: usize = 32;
+
 /// What the shard itself knows about a stream's life. Its size limits are in
 /// `NameRegistry`, where publishers read them.
 #[derive(Clone, Copy, Default)]
@@ -159,16 +162,24 @@ impl CommandWorker {
     }
 
     pub(in crate::shard) async fn run(mut self) {
-        loop {
+        let mut commands = Vec::with_capacity(MAX_COMMANDS);
+        'serving: loop {
             self.drain_notifications();
             self.run_due();
             self.tell_drain();
             let pause = self.until_next_due();
             tokio::select! {
-                command = self.commands.recv() => match command {
-                    Some(ShardCommand::Shutdown) | None => break,
-                    Some(command) => self.dispatch_command(command),
-                },
+                n = self.commands.recv_many(&mut commands, MAX_COMMANDS) => {
+                    if n == 0 {
+                        break;
+                    }
+                    for command in commands.drain(..) {
+                        match command {
+                            ShardCommand::Shutdown => break 'serving,
+                            command => self.dispatch_command(command),
+                        }
+                    }
+                }
                 Ok(notice) = self.notices.recv_async_send() => self.handle_notification(notice),
                 _ = tokio::time::sleep(pause) => {}
             }
@@ -195,9 +206,11 @@ impl CommandWorker {
 
     fn dispatch_command(&mut self, command: ShardCommand) {
         match command {
-            ShardCommand::Ack(cmd) => self.handle_ack(cmd),
+            // One that may not ack is not told: what it holds comes again.
+            ShardCommand::Ack(cmd) => _ = self.handle_ack(cmd),
             ShardCommand::Nack(cmd) => self.handle_nack(cmd),
             ShardCommand::AckTerm(cmd) => self.handle_ack_term(cmd),
+            ShardCommand::AnsweredAck(cmd, reply) => _ = reply.send(self.handle_ack(cmd)),
             ShardCommand::Subscribe(cmd) => self.handle_subscribe(cmd),
             ShardCommand::Unsubscribe(cmd) => self.handle_unsubscribe(cmd),
             ShardCommand::OpenConnection(cmd) => self.handle_open_connection(cmd),

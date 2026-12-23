@@ -35,57 +35,11 @@ impl ShardHandle {
 
     // ── Hot path ────────────────────────────────────────────────────────
 
-    pub async fn ack(
-        &self,
-        consumer_id: ConsumerId,
-        conn_id: u64,
-        entries: Vec<AckEntry>,
-    ) -> Result<AckReply, SendError> {
+    /// Nobody needs an answer to an ack or a nack but this one: the others are
+    /// [`send`](Self::send)ed.
+    pub async fn answered_ack(&self, cmd: AckCmd) -> Result<bool, SendError> {
         let (tx, rx) = oneshot::channel();
-        self.send(ShardCommand::Ack(AckCmd {
-            consumer_id,
-            conn_id,
-            entries,
-            reply: tx,
-        }))
-        .await?;
-        rx.await.map_err(|_| SendError::SHARD_DOWN)
-    }
-
-    /// Ack + tombstone — permanently kill the message for all consumers.
-    pub async fn ack_term(
-        &self,
-        consumer_id: ConsumerId,
-        conn_id: u64,
-        entries: Vec<AckEntry>,
-    ) -> Result<AckReply, SendError> {
-        let (tx, rx) = oneshot::channel();
-        self.send(ShardCommand::AckTerm(AckCmd {
-            consumer_id,
-            conn_id,
-            entries,
-            reply: tx,
-        }))
-        .await?;
-        rx.await.map_err(|_| SendError::SHARD_DOWN)
-    }
-
-    pub async fn nack(
-        &self,
-        consumer_id: ConsumerId,
-        conn_id: u64,
-        entries: Vec<AckEntry>,
-        delay_ms: u32,
-    ) -> Result<NackReply, SendError> {
-        let (tx, rx) = oneshot::channel();
-        self.send(ShardCommand::Nack(NackCmd {
-            consumer_id,
-            conn_id,
-            entries,
-            delay_ms,
-            reply: tx,
-        }))
-        .await?;
+        self.send(ShardCommand::AnsweredAck(cmd, tx)).await?;
         rx.await.map_err(|_| SendError::SHARD_DOWN)
     }
 
