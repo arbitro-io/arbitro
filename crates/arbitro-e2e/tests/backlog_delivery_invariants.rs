@@ -108,6 +108,7 @@ async fn prefill(client: &Client, stream_id: u32, subject: &[u8], total: u32) {
 struct Setup {
     msgs: u32,
     shards: usize,
+    max_feed_per_cycle: Option<usize>,
     write_buffer_cap: Option<usize>,
     max_connections: Option<u32>,
     /// `true` funnels every stream's prefill through ONE connection, as the
@@ -121,6 +122,7 @@ impl Setup {
         Self {
             msgs: cfg_msgs(),
             shards: cfg_shards(),
+            max_feed_per_cycle: None,
             write_buffer_cap: None,
             max_connections: None,
             shared_publisher: false,
@@ -134,6 +136,7 @@ impl Setup {
             shards: std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(4),
+            max_feed_per_cycle: None,
             write_buffer_cap: Some(65536),
             max_connections: Some(500),
             shared_publisher: true,
@@ -155,6 +158,9 @@ struct Fixture {
 async fn fixture(tag: &str, cfg: Setup) -> Fixture {
     let msgs = cfg.msgs;
     let mut builder = TestServerBuilder::new().shard_count(cfg.shards);
+    if let Some(cap) = cfg.max_feed_per_cycle {
+        builder = builder.max_feed_per_cycle(cap);
+    }
     if let Some(cap) = cfg.write_buffer_cap {
         builder = builder.write_buffer_cap(cap);
     }
@@ -352,38 +358,43 @@ async fn backlog_is_complete_when_siblings_join_mid_walk() {
 
 /// Every join rewinds the walk the previous one started, so each subscribe
 /// lands on a running drain. A drain that takes the rewind but not yet the new
-/// binding steps over one feed window, and the joiner ends 256 messages short.
+/// binding steps over one feed window, and the joiner ends that much short.
 #[tokio::test(flavor = "multi_thread")]
 async fn backlog_is_complete_for_consumers_joining_a_running_drain() {
-    const JOINERS: usize = 64;
-    // One round misses the race about half the time.
-    const ROUNDS: usize = 8;
-    // Below the client's 4096-message queue: a backlog that fills it before the
-    // subscribe reply arrives blocks the connection, which is another bug.
-    let cfg = Setup { msgs: 4_000, ..Setup::invariant() };
+    // Ten per connection: a client can lease 12 producers at once, and one more
+    // subscribe in flight is refused with `PoolExhausted`.
+    const JOINERS: usize = 10 * STREAMS;
+    let cfg = Setup {
+        // Under the client's 4096-message queue: a backlog that fills it before
+        // the subscribe reply arrives blocks the connection, which is another bug.
+        msgs: 1_000,
+        // Short cycles, so nearly every subscribe lands between two of them.
+        max_feed_per_cycle: Some(8),
+        ..Setup::invariant()
+    };
 
-    for round in 0..ROUNDS {
-        let fx = fixture("running", cfg).await;
-        let stream_id = fx.stream_ids[0];
+    let fx = fixture("running", cfg).await;
 
-        let mut consumer_ids = Vec::with_capacity(JOINERS);
-        for i in 0..JOINERS {
-            let name = format!("running_j{i}");
-            consumer_ids.push(create_consumer(&fx.readers[0], stream_id, &name).await);
-        }
-
-        let mut js = tokio::task::JoinSet::new();
-        for (i, consumer_id) in consumer_ids.into_iter().enumerate() {
-            let client = fx.readers[i % STREAMS].clone();
-            js.spawn(drain(client, stream_id, consumer_id, fx.msgs, Arc::new(AtomicU32::new(0))));
-        }
-
-        let mut got = Vec::with_capacity(JOINERS);
-        while let Some(res) = js.join_next().await {
-            got.push(res.expect("drain task"));
-        }
-        assert_all_complete(&got, fx.msgs, &format!("joining a running drain, round {round}"));
+    // On every stream: the window stepped over belongs to only one of them.
+    let mut consumer_ids = Vec::with_capacity(JOINERS);
+    for i in 0..JOINERS {
+        let name = format!("running_j{i}");
+        let stream_id = fx.stream_ids[i % STREAMS];
+        consumer_ids.push(create_consumer(&fx.readers[0], stream_id, &name).await);
     }
+
+    let mut js = tokio::task::JoinSet::new();
+    for (i, consumer_id) in consumer_ids.into_iter().enumerate() {
+        let (client, stream_id) = (fx.readers[i % STREAMS].clone(), fx.stream_ids[i % STREAMS]);
+        js.spawn(drain(client, stream_id, consumer_id, fx.msgs, Arc::new(AtomicU32::new(0))));
+    }
+
+    let mut got = Vec::with_capacity(JOINERS);
+    while let Some(res) = js.join_next().await {
+        got.push(res.expect("drain task"));
+    }
+    assert_all_complete(&got, fx.msgs, "joining a running drain");
+    drop(fx);
 }
 
 /// Strictly sequential late joiners: each consumer subscribes only after the
