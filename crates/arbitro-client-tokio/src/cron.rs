@@ -15,12 +15,15 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
+use arbitro_proto::error::ProtoError;
+use arbitro_proto::v2::header::HEADER_SIZE;
 use arbitro_proto::wire::cron::{
     decode_cron_fire, encode_create_cron, encode_cron_ack, encode_delete_cron, CreateCronBody,
 };
 
 use crate::error::ClientError;
-use crate::state::Inner;
+use crate::state::{Held, Inner};
+use crate::transport::frame::WriteFrame;
 
 // ── CronContext ─────────────────────────────────────────────────────────────
 
@@ -57,6 +60,9 @@ impl std::fmt::Debug for CronState {
 struct CronEntry {
     handler: CronHandler,
     config: CreateCronBody,
+    /// Seq of the request that created it. While that one is unanswered its
+    /// own frame is on the way, and a reconnect must not send a second one.
+    opened_by: u64,
 }
 
 impl CronState {
@@ -66,35 +72,43 @@ impl CronState {
         }
     }
 
-    /// Register a handler for a cron name.
-    pub(crate) fn register(&self, name: Bytes, config: CreateCronBody, handler: CronHandler) {
-        self.handlers
-            .lock()
-            .unwrap()
-            .insert(name, CronEntry { handler, config });
+    fn insert(&self, name: Bytes, entry: CronEntry) -> Option<CronEntry> {
+        self.handlers.lock().unwrap().insert(name, entry)
     }
 
     /// Remove a cron handler.
-    pub(crate) fn remove(&self, name: &[u8]) {
+    fn remove(&self, name: &[u8]) {
         self.handlers.lock().unwrap().remove(name);
     }
 
     /// Look up a handler by name (returns a clone of the Arc).
-    pub(crate) fn get_handler(&self, name: &[u8]) -> Option<CronHandler> {
+    fn get_handler(&self, name: &[u8]) -> Option<CronHandler> {
         self.handlers
             .lock()
             .unwrap()
             .get(name)
             .map(|e| e.handler.clone())
     }
+}
 
-    /// Get all registered cron configs (for re-registration on reconnect).
-    pub(crate) fn all_configs(&self) -> Vec<(Bytes, CreateCronBody)> {
-        let guard = self.handlers.lock().unwrap();
-        guard
-            .iter()
-            .map(|(k, v)| (k.clone(), v.config.clone()))
-            .collect()
+/// A cron the broker has not confirmed yet. Dropped before that — refused,
+/// timed out, cancelled — it puts back whatever the name had before.
+struct Unconfirmed<'a> {
+    state: &'a CronState,
+    name: Bytes,
+    before: Option<CronEntry>,
+    confirmed: bool,
+}
+
+impl Drop for Unconfirmed<'_> {
+    fn drop(&mut self) {
+        if self.confirmed {
+            return;
+        }
+        match self.before.take() {
+            Some(entry) => drop(self.state.insert(self.name.clone(), entry)),
+            None => self.state.remove(&self.name),
+        }
     }
 }
 
@@ -166,48 +180,49 @@ impl<'a> CronBuilder<'a> {
 
     /// Register the cron and bind the handler. Returns a handle to control
     /// the cron lifecycle.
+    ///
+    /// Each fire runs the handler in a task of its own.
     pub async fn run<F, Fut>(self, handler: F) -> Result<CronHandle, ClientError>
     where
         F: Fn(CronContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let every = self.every.ok_or(ClientError::Disconnected)?;
-
-        let body = CreateCronBody {
-            name: String::from_utf8_lossy(&self.name).to_string(),
-            every,
+        let refuse = |what: &str| ClientError::InvalidConfig(format!("cron: {what}"));
+        let config = CreateCronBody {
+            // The name travels as JSON one way and as bytes the other; a
+            // repaired one would never find its handler again.
+            name: std::str::from_utf8(&self.name)
+                .map_err(|_| refuse("the name is not UTF-8"))?
+                .to_string(),
+            every: self
+                .every
+                .ok_or_else(|| refuse("`every` is required before `run`"))?,
             tz: self.tz,
             timeout_ms: self.timeout_ms,
             overlap: self.overlap,
         };
 
-        // Send CreateCron to broker and await reply
-        let seq = self.client.inner.seq_alloc.next();
-        let frame = encode_create_cron(seq, &body);
-
-        let rx = self.client.inner.pending.register(seq);
-        crate::publish::enqueue(
-            &self.client.inner.pool,
-            crate::transport::frame::WriteFrame::Mono(frame),
-        )?;
-        rx.recv_async()
-            .await
-            .map_err(|_| ClientError::ChannelClosed)
-            .and_then(|r| r)?;
-
-        // Register handler locally
-        let handler_arc: CronHandler = Arc::new(move |ctx| {
-            let fut = handler(ctx);
-            Box::pin(fut)
-        });
-
-        self.client
-            .inner
-            .cron_state
-            .register(self.name.clone(), body, handler_arc);
+        let inner = &self.client.inner;
+        let seq = inner.seq_alloc.next();
+        let frame = encode_create_cron(seq, &config);
+        let entry = CronEntry {
+            handler: Arc::new(move |ctx| Box::pin(handler(ctx))),
+            config,
+            opened_by: seq,
+        };
+        // Bound first: the first fire can outrun the reply.
+        let mut opening = Unconfirmed {
+            state: &inner.cron_state,
+            before: inner.cron_state.insert(self.name.clone(), entry),
+            name: self.name.clone(),
+            confirmed: false,
+        };
+        inner.request(seq, frame).await?;
+        opening.confirmed = true;
+        drop(opening);
 
         Ok(CronHandle {
-            inner: Arc::clone(&self.client.inner),
+            inner: Arc::clone(inner),
             name: self.name,
         })
     }
@@ -218,24 +233,20 @@ impl<'a> CronBuilder<'a> {
 /// Handle to a registered cron job. Use `.stop()` to unregister.
 #[derive(Debug)]
 pub struct CronHandle {
-    inner: Arc<Inner>,
+    inner: Arc<Held>,
     name: Bytes,
 }
 
 impl CronHandle {
-    /// Unregister this cron job from the broker and remove the local handler.
+    /// Unregister this cron job from the broker, for every worker sharing its
+    /// name, and remove the local handler. Stopping one that is already gone
+    /// is not an error.
+    ///
+    /// After any other error the job is still registered: call it again.
     pub async fn stop(&self) -> Result<(), ClientError> {
         let seq = self.inner.seq_alloc.next();
         let frame = encode_delete_cron(seq, &self.name);
-
-        let rx = self.inner.pending.register(seq);
-        let _ = crate::publish::enqueue(
-            &self.inner.pool,
-            crate::transport::frame::WriteFrame::Mono(frame),
-        );
-        let _ = rx.recv_async().await;
-
-        // Remove local handler
+        self.inner.request(seq, frame).await?;
         self.inner.cron_state.remove(&self.name);
         Ok(())
     }
@@ -243,56 +254,43 @@ impl CronHandle {
 
 // ── Dispatch (called from reader.rs) ────────────────────────────────────────
 
-/// Handle an incoming CronFire frame: look up handler, execute, send CronAck.
-pub(crate) async fn dispatch_cron_fire(frame: Bytes, inner: &Inner) {
-    use arbitro_proto::v2::header::HEADER_SIZE;
-
-    let body = &frame[HEADER_SIZE..];
-    let view = match decode_cron_fire(body) {
-        Some(v) => v,
-        None => return,
+/// Start the handler of a fired cron; its `CronAck` leaves when it ends.
+pub(crate) fn on_cron_fire(frame: &Bytes, inner: &Arc<Inner>) -> Result<(), ClientError> {
+    let view = decode_cron_fire(&frame[HEADER_SIZE..])
+        .ok_or(ClientError::Proto(ProtoError::InvalidLength))?;
+    let name = frame.slice_ref(view.name);
+    let Some(handler) = inner.cron_state.get_handler(&name) else {
+        return send_cron_ack(inner, &name, false);
     };
-
-    let name_bytes = Bytes::copy_from_slice(view.name);
     let ctx = CronContext {
-        name: String::from_utf8_lossy(view.name).to_string(),
+        name: String::from_utf8_lossy(&name).into_owned(),
         fire_time_ms: view.fire_time_ms,
         fire_count: view.fire_count,
     };
-
-    let handler = match inner.cron_state.get_handler(view.name) {
-        Some(h) => h,
-        None => {
-            // No handler — send error ack
-            send_cron_ack(inner, &name_bytes, false);
-            return;
-        }
-    };
-
-    // Execute handler
-    let ok = tokio::spawn(async move { handler(ctx).await })
-        .await
-        .is_ok();
-
-    send_cron_ack(inner, &name_bytes, ok);
+    let inner = Arc::clone(inner);
+    tokio::spawn(async move {
+        // In a task of its own, so a panic is an answer too.
+        let ok = tokio::spawn(async move { handler(ctx).await }).await.is_ok();
+        // Only a closed client refuses it, and the broker forgot the fire
+        // together with the connection.
+        let _ = send_cron_ack(&inner, &name, ok);
+    });
+    Ok(())
 }
 
-fn send_cron_ack(inner: &Inner, name: &[u8], ok: bool) {
+fn send_cron_ack(inner: &Inner, name: &[u8], ok: bool) -> Result<(), ClientError> {
     let seq = inner.seq_alloc.next();
-    let frame = encode_cron_ack(seq, name, ok);
-    let wf = crate::transport::frame::WriteFrame::Mono(frame);
-    let _ = crate::publish::enqueue(&inner.pool, wf);
+    inner.send_control(WriteFrame::Mono(encode_cron_ack(seq, name, ok)))
 }
 
 // ── Reconnect replay ───────────────────────────────────────────────────────
 
-/// Re-register all active crons after a reconnect.
-pub(crate) fn replay_crons(inner: &Inner) {
-    let configs = inner.cron_state.all_configs();
-    for (_name, body) in configs {
-        let seq = inner.seq_alloc.next();
-        let frame = encode_create_cron(seq, &body);
-        let wf = crate::transport::frame::WriteFrame::Mono(frame);
-        let _ = crate::publish::enqueue(&inner.pool, wf);
-    }
+/// The frames that register every confirmed cron on a new connection.
+pub(crate) fn replay_frames(inner: &Inner) -> Vec<Bytes> {
+    let handlers = inner.cron_state.handlers.lock().unwrap();
+    handlers
+        .values()
+        .filter(|e| !inner.pending.awaits(e.opened_by))
+        .map(|e| encode_create_cron(inner.seq_alloc.next(), &e.config))
+        .collect()
 }

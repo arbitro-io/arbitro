@@ -620,7 +620,16 @@ impl ServiceBuilder {
                                 match h(req).await {
                                     Ok(response) => {
                                         if msg.has_reply_to() && !response.is_empty() {
-                                            let _ = msg.reply(&response);
+                                            if let Err(e) = msg.reply(&response).await {
+                                                tracing::warn!(seq = msg.seq, error = %e, "service: reply not sent");
+                                                // An address nobody can read
+                                                // stays that way; anything
+                                                // else is worth another try.
+                                                if !matches!(e, ClientError::NoReplyAddress) {
+                                                    msg.nack();
+                                                    return;
+                                                }
+                                            }
                                         }
                                         msg.ack();
                                     }

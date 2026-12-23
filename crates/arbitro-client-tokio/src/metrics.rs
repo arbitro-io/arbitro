@@ -15,14 +15,14 @@ pub struct ClientMetrics {
     pub publishes_sent: AtomicU64,
     /// Entries inside `publish_batch` calls (summed across batches).
     pub publish_batch_entries: AtomicU64,
-    /// `publish_wait` calls that returned an error from the broker.
+    /// Publishes that returned an error: refused locally, refused by the
+    /// broker, timed out or cut off.
     pub publish_errors: AtomicU64,
 
     // ── Subscribe / deliver ─────────────────────────────────────────
     /// `Deliver` frames received from the broker (one per message).
     pub deliveries_received: AtomicU64,
-    /// Currently-open subscriptions. Gauge — incremented at `subscribe()`,
-    /// decremented at `SubscriptionHandle::drop`.
+    /// Live `SubscriptionHandle`s, the ones still being opened included.
     pub active_subscriptions: AtomicUsize,
 
     // ── Ack / Nack ──────────────────────────────────────────────────
@@ -51,6 +51,9 @@ pub struct ClientMetrics {
     pub reconnects: AtomicU64,
     /// Last Pong RTT observation, nanoseconds. 0 = no pong seen yet.
     pub last_pong_rtt_ns: AtomicU64,
+    /// Frames whose action this client does not know. Anything but 0 means
+    /// the broker speaks a newer protocol.
+    pub unknown_frames: AtomicU64,
 }
 
 impl ClientMetrics {
@@ -73,6 +76,7 @@ impl ClientMetrics {
             manage_requests_sent: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
             last_pong_rtt_ns: AtomicU64::new(0),
+            unknown_frames: AtomicU64::new(0),
         }
     }
 
@@ -97,6 +101,7 @@ impl ClientMetrics {
             manage_requests_sent: l(&self.manage_requests_sent),
             reconnects: l(&self.reconnects),
             last_pong_rtt_ns: l(&self.last_pong_rtt_ns),
+            unknown_frames: l(&self.unknown_frames),
         }
     }
 }
@@ -122,6 +127,7 @@ pub struct ClientMetricsSnapshot {
     pub manage_requests_sent: u64,
     pub reconnects: u64,
     pub last_pong_rtt_ns: u64,
+    pub unknown_frames: u64,
 }
 
 #[cfg(test)]

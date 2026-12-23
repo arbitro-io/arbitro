@@ -5,14 +5,15 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ClientError;
-use crate::transport::frame::WriteConsumer;
+use crate::transport::frame::{WriteConsumer, WriteFrame};
 
 /// Writer unit tests.
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
-    use crate::transport::frame::{WriteFrame, WritePool, INLINE_CAP, WRITE_QUEUE_CAP};
+    use crate::transport::frame::{WritePool, INLINE_CAP, WRITE_QUEUE_CAP};
+    use bytes::Bytes;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -58,29 +59,84 @@ mod tests {
         assert_eq!(&buf[3..8], b"bbbbb");
         assert_eq!(&buf[8..10], b"cc");
     }
+
+    /// Joined, written alone or split across writes, the bytes are the queue's.
+    #[tokio::test]
+    async fn joined_frames_keep_their_order_and_bytes() {
+        let (pool, mut consumer) = WritePool::new(4, WRITE_QUEUE_CAP);
+        let mut producer = pool.acquire().unwrap();
+        let sizes = [1, WRITE_ALONE_BYTES, 9, WRITE_ALONE_BYTES - 1, 5]
+            .into_iter()
+            .chain([WRITE_ALONE_BYTES - 1; 5])
+            .chain([COALESCE_BYTES + 1, 3]);
+        let mut expected = Vec::new();
+        for (i, size) in sizes.enumerate() {
+            let frame = Bytes::from(vec![i as u8 + 1; size]);
+            expected.extend_from_slice(&frame);
+            producer.try_send(WriteFrame::Mono(frame)).unwrap();
+        }
+        drop(producer);
+        pool.close();
+
+        let mut wire = Vec::new();
+        writer_task(&mut consumer, &mut wire, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(wire == expected);
+    }
 }
+
+/// Small frames already queued leave together in one write of up to this size.
+const COALESCE_BYTES: usize = 64 * 1024;
+/// From this size on, copying a frame costs more than its own write.
+const WRITE_ALONE_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn writer_task<W: AsyncWrite + Unpin>(
     consumer: &mut WriteConsumer,
     w: &mut W,
     cancel: CancellationToken,
 ) -> Result<(), ClientError> {
+    let mut buf = Vec::with_capacity(COALESCE_BYTES);
     loop {
-        tokio::select! {
+        let first = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            result = consumer.recv_async() => {
-                let Some(frame) = result else {
-                    return Ok(());
-                };
-                w.write_all(frame.as_slice()).await?;
-                // drain any frames that arrived while we were writing
-                while let Some(f) = consumer.try_recv() {
-                    w.write_all(f.as_slice()).await?;
-                }
-            }
-        }
+            frame = consumer.recv_async() => frame,
+        };
+        let Some(first) = first else {
+            return Ok(());
+        };
+        write_queued(first, consumer, w, &mut buf).await?;
     }
+}
+
+/// Write `first` and everything queued behind it.
+async fn write_queued<W: AsyncWrite + Unpin>(
+    first: WriteFrame,
+    consumer: &mut WriteConsumer,
+    w: &mut W,
+    buf: &mut Vec<u8>,
+) -> Result<(), ClientError> {
+    let mut next = Some(first);
+    while let Some(frame) = next {
+        let bytes = frame.as_slice();
+        let alone = bytes.len() >= WRITE_ALONE_BYTES;
+        if !buf.is_empty() && (alone || buf.len() + bytes.len() > COALESCE_BYTES) {
+            w.write_all(buf).await?;
+            buf.clear();
+        }
+        if alone {
+            w.write_all(bytes).await?;
+        } else {
+            buf.extend_from_slice(bytes);
+        }
+        next = consumer.try_recv();
+    }
+    if !buf.is_empty() {
+        w.write_all(buf).await?;
+        buf.clear();
+    }
+    Ok(())
 }
 
 /// 24-byte Disconnect frame: 16B header (action=0x0605, msg_len=8) + 8B body.

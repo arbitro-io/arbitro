@@ -2,21 +2,11 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tokio::sync::mpsc;
 
 use crate::error::ClientError;
 use crate::state::Inner;
-
-#[inline]
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 /// Magic byte prefix for encoded reply_to addresses that carry a stream_id.
 /// Format: `[0xFF][stream_id: 4B LE][subject bytes]`
@@ -79,8 +69,6 @@ pub struct Message {
     subject: Bytes,
     reply_to: Bytes,
     payload: Bytes,
-    ack_tx: mpsc::Sender<AckCmd>,
-    nack_tx: mpsc::Sender<NackCmd>,
     inner: Arc<Inner>,
     /// Durable dedup slot for this delivery's `(stream, consumer)`, resolved
     /// once at subscribe time. `None` when persistence is disabled. On ack the
@@ -111,8 +99,6 @@ impl Message {
         subject: Bytes,
         reply_to: Bytes,
         payload: Bytes,
-        ack_tx: mpsc::Sender<AckCmd>,
-        nack_tx: mpsc::Sender<NackCmd>,
         inner: Arc<Inner>,
         slot: Option<Arc<dyn crate::ackstore::SlotRef>>,
     ) -> Self {
@@ -124,11 +110,15 @@ impl Message {
             subject,
             reply_to,
             payload,
-            ack_tx,
-            nack_tx,
             inner,
             slot,
         }
+    }
+
+    /// What this message costs while it waits in a queue.
+    #[inline]
+    pub(crate) fn held_bytes(&self) -> usize {
+        size_of::<Self>() + self.subject.len() + self.reply_to.len() + self.payload.len()
     }
 
     /// Borrow the subject bytes.
@@ -175,16 +165,12 @@ impl Message {
     /// Returns `ClientError::NoReplyAddress` if reply_to is empty or not
     /// in the encoded (0xFF stream_id prefix) format.
     ///
-    /// This is a fire-and-forget publish via a leased producer — it does
-    /// not wait for broker confirmation.
-    pub(crate) fn reply(&self, payload: &[u8]) -> Result<(), ClientError> {
-        let (target_stream_id, subject) =
+    /// Waits for room in the outgoing ring, not for the broker's
+    /// confirmation.
+    pub(crate) async fn reply(&self, payload: &[u8]) -> Result<(), ClientError> {
+        let (stream_id, subject) =
             decode_reply_to(&self.reply_to).ok_or(ClientError::NoReplyAddress)?;
-
-        let seq = self.inner.seq_alloc.next();
-        let frame =
-            crate::publish::encode_pub_frame_for_reply(seq, target_stream_id, subject, payload);
-        crate::publish::enqueue(&self.inner.pool, frame)
+        crate::publish::publish_parked(&self.inner, stream_id, subject, payload).await
     }
 
     /// Fire-and-forget acknowledgement.
@@ -215,36 +201,22 @@ impl Message {
                 }
             }
         }
-        let cmd = AckCmd {
+        self.inner.ack(AckCmd {
             seq: self.seq,
             consumer_id: self.consumer_id,
             sub_id: self.sub_id,
-        };
-        if self.ack_tx.try_send(cmd).is_err() {
-            let generation = self.inner.ackrel.generation_of(self.consumer_id);
-            self.inner
-                .ackrel
-                .record_deferred(self.consumer_id, generation, self.seq, now_ms());
-            self.inner
-                .metrics
-                .acks_deferred
-                .fetch_add(1, Ordering::Relaxed);
-        }
+        });
     }
 
     /// Fire-and-forget negative acknowledgement (immediate requeue).
     ///
-    /// Enqueues a `NackCmd` into the nack-batcher task. The broker will
-    /// requeue the message for redelivery to this consumer. Silently drops
-    /// if the internal channel is full or the client has disconnected.
+    /// Enqueues a `NackCmd` into the nack-batcher task, which never refuses
+    /// one: the broker will requeue the message for redelivery to this
+    /// consumer. After [`Client::close`](crate::Client::close) it does
+    /// nothing, and the broker requeues what the connection held.
     #[inline]
     pub fn nack(&self) {
-        let _ = self.nack_tx.try_send(NackCmd {
-            seq: self.seq,
-            consumer_id: self.consumer_id,
-            sub_id: self.sub_id,
-            delay_ms: 0,
-        });
+        self.nack_delay(0);
     }
 
     /// Negative acknowledgement with delayed redelivery.
@@ -254,7 +226,7 @@ impl Message {
     /// (clamped by the server's timing wheel resolution).
     #[inline]
     pub fn nack_delay(&self, delay_ms: u32) {
-        let _ = self.nack_tx.try_send(NackCmd {
+        self.inner.nack(NackCmd {
             seq: self.seq,
             consumer_id: self.consumer_id,
             sub_id: self.sub_id,

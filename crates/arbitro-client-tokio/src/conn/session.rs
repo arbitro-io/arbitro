@@ -1,74 +1,31 @@
-//! Per-session lifecycle: dial, handshake, replay subscriptions, spawn
-//! writer + reader, run until either drops, drain pending.
+//! Per-session lifecycle: dial, handshake, replay subscriptions, run writer
+//! and reader until either ends, redial — and the one way out for good.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use arbitro_proto::v2::ingress::hello::Role;
 
+use crate::conn::dial::{dial, ReadHalf, WriteHalf};
 use crate::conn::reconnect::Backoff;
 use crate::error::ClientError;
 use crate::state::Inner;
 use crate::transport::encode::{encode_ack_state_req_v2, encode_auth_v2, encode_hello_v2};
-use crate::transport::frame::{WriteConsumer, WriteFrame, WriteLease};
+use crate::transport::frame::WriteConsumer;
 use crate::transport::reader::reader_task;
-use crate::transport::writer::writer_task;
+use crate::transport::writer::{disconnect_frame, writer_task};
 
-/// Connect a raw `TcpStream` and optionally wrap it with TLS.
-///
-/// Returns `(read_half, write_half)` as boxed trait objects so the
-/// caller doesn't need separate generic paths for plain / TLS.
-async fn dial(
-    inner: &Inner,
-) -> Result<
-    (
-        Box<dyn AsyncRead + Unpin + Send>,
-        Box<dyn AsyncWrite + Unpin + Send>,
-    ),
-    ClientError,
-> {
-    let tcp = TcpStream::connect(&inner.cfg.addr).await?;
-
-    #[cfg(feature = "tls")]
-    {
-        if let Some(ref tls_cfg) = inner.cfg.tls {
-            use tokio_rustls::TlsConnector;
-
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let mut config = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-
-            if tls_cfg.danger_accept_invalid_certs {
-                config
-                    .dangerous()
-                    .set_certificate_verifier(Arc::new(danger::NoCertVerifier));
-            }
-
-            let connector = TlsConnector::from(Arc::new(config));
-            let domain = rustls::pki_types::ServerName::try_from(tls_cfg.server_name.clone())
-                .map_err(|_| ClientError::Tls("invalid server name".into()))?;
-
-            let tls_stream = connector
-                .connect(domain, tcp)
-                .await
-                .map_err(|e| ClientError::Tls(e.to_string()))?;
-
-            let (r, w) = tokio::io::split(tls_stream);
-            return Ok((Box::new(r), Box::new(w)));
-        }
-    }
-
-    // Plain TCP — split into owned halves.
-    let (r, w) = tcp.into_split();
-    Ok((Box::new(r), Box::new(w)))
-}
+/// How long a closing client goes on sending what was already queued.
+const CLOSE_FLUSH: Duration = Duration::from_secs(1);
+/// A session shorter than this did not work: the broker accepted and hung up.
+/// The backoff then goes on growing instead of starting over.
+const STABLE_AFTER: Duration = Duration::from_secs(1);
 
 /// Spawn the background connection loop.
 ///
@@ -78,87 +35,93 @@ async fn dial(
 pub(crate) async fn spawn_connection(
     consumer: WriteConsumer,
     inner: Arc<Inner>,
-    mut session_replay_lease: WriteLease,
 ) -> Result<(), ClientError> {
-    // Initial connection — fast failure path.
-    let (r, mut w) = dial(&inner).await?;
+    let link = connect(&inner).await?;
+    tokio::spawn(supervise(consumer, link, inner));
+    Ok(())
+}
+
+async fn connect(inner: &Inner) -> Result<(ReadHalf, WriteHalf), ClientError> {
+    let (r, mut w) = dial(&inner.cfg).await?;
     write_handshake(&mut w, inner.cfg.auth_token.as_deref()).await?;
-    // Replay any subscriptions (none on first connect — future-proofs reconnect).
-    replay_subscriptions(&inner, &mut session_replay_lease);
-    send_ack_state_reqs(&inner, &mut session_replay_lease);
-    // Re-register any active cron jobs after reconnect.
-    crate::cron::replay_crons(&inner);
+    Ok((r, w))
+}
 
-    let cancel = inner.cancel.clone();
-    tokio::spawn(async move {
-        let mut consumer = consumer;
-        let mut wh: Option<Box<dyn AsyncWrite + Unpin + Send>> = Some(w);
-        let mut rh: Option<Box<dyn AsyncRead + Unpin + Send>> = Some(r);
-        let mut back = Backoff::new(&inner.cfg.reconnect);
+/// Whichever way the supervisor ends, a panic included, nobody is left
+/// waiting on a connection that will not come back.
+struct EndClient(Arc<Inner>);
 
-        loop {
-            let session_cancel = cancel.child_token();
-            *inner.session_cancel.lock().unwrap() = Some(session_cancel.clone());
+impl Drop for EndClient {
+    fn drop(&mut self) {
+        self.0.shut_down();
+        self.0.ended.cancel();
+    }
+}
 
-            let res = if let (Some(w), Some(r)) = (wh.take(), rh.take()) {
-                run_session(
-                    &mut consumer,
-                    w,
-                    r,
-                    Arc::clone(&inner),
-                    session_cancel.clone(),
-                )
-                .await
-            } else {
-                Err(ClientError::Disconnected)
-            };
+async fn supervise(
+    mut consumer: WriteConsumer,
+    mut link: (ReadHalf, WriteHalf),
+    inner: Arc<Inner>,
+) {
+    let _end = EndClient(Arc::clone(&inner));
+    let mut back = Backoff::new(&inner.cfg.reconnect);
 
-            *inner.session_cancel.lock().unwrap() = None;
-            inner.pending.drain_disconnected();
+    loop {
+        let session = inner.cancel.child_token();
+        *inner.session_cancel.lock().unwrap() = Some(session.clone());
+        let started = Instant::now();
+        let res = run_session(&mut consumer, link, &inner, session).await;
+        *inner.session_cancel.lock().unwrap() = None;
+        inner.pending.drain_disconnected();
 
-            if cancel.is_cancelled() {
-                debug!("connection cancelled");
-                return;
-            }
+        if inner.cancel.is_cancelled() {
+            debug!("connection closed");
+            return;
+        }
+        warn!(error = ?res, "session ended, will reconnect");
 
-            warn!(error = ?res, "session ended, will reconnect");
+        if started.elapsed() >= STABLE_AFTER {
+            back.reset();
+        }
+        let Some(next) = redial(&inner, &mut back).await else {
+            warn_discarded(&mut consumer);
+            return;
+        };
+        link = next;
+        inner.metrics.reconnects.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
-            // Back-off loop — keep retrying until we get a new connection.
-            loop {
-                let Some(delay) = back.next() else {
-                    debug!("reconnect attempts exhausted");
-                    return;
-                };
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(delay) => {}
-                }
-                match dial(&inner).await {
-                    Ok((r, mut w)) => {
-                        if let Err(e) =
-                            write_handshake(&mut w, inner.cfg.auth_token.as_deref()).await
-                        {
-                            warn!(?e, "handshake write failed");
-                            continue;
-                        }
-                        // Replay subscriptions + crons before the new session starts.
-                        replay_subscriptions(&inner, &mut session_replay_lease);
-                        send_ack_state_reqs(&inner, &mut session_replay_lease);
-                        crate::cron::replay_crons(&inner);
-                        rh = Some(r);
-                        wh = Some(w);
-                        back.reset();
-                        break;
-                    }
-                    Err(e) => {
-                        warn!(?e, "reconnect dial failed");
-                    }
-                }
+/// Keep trying until there is a connection. `None` when the client was closed
+/// or ran out of attempts.
+async fn redial(inner: &Inner, back: &mut Backoff) -> Option<(ReadHalf, WriteHalf)> {
+    while let Some(delay) = back.next() {
+        let attempt = async {
+            tokio::time::sleep(delay).await;
+            connect(inner).await
+        };
+        tokio::select! {
+            _ = inner.cancel.cancelled() => return None,
+            r = attempt => match r {
+                Ok(link) => return Some(link),
+                Err(e) => warn!(?e, "reconnect failed"),
             }
         }
-    });
+    }
+    warn!(attempts = back.attempts(), "reconnect attempts exhausted, giving up");
+    None
+}
 
-    Ok(())
+/// Say what is being thrown away: fire-and-forget publishes got an `Ok` for
+/// reaching the ring, and there is no connection left to send them on.
+fn warn_discarded(consumer: &mut WriteConsumer) {
+    let mut frames = 0u64;
+    while consumer.try_recv().is_some() {
+        frames += 1;
+    }
+    if frames > 0 {
+        warn!(frames, "client ended while disconnected; queued frames discarded");
+    }
 }
 
 /// Write the v2 handshake: Hello, then the Auth frame when a token is set.
@@ -194,27 +157,22 @@ async fn write_handshake<W: AsyncWrite + Unpin + ?Sized>(
     Ok(())
 }
 
-/// Enqueue all stored `sub_body` frames via the dedicated session-replay lease.
-///
-/// Called after a successful handshake so the broker re-registers all
-/// active consumers.  Fire-and-forget — writer picks them up.
-///
-/// Unconditionally resets `last_pong_ns` on every session start (not just
-/// when there are subscriptions to replay) — heartbeat now runs for the
-/// whole Client lifetime rather than per-session, so this is the only
-/// place left that gives it a fresh timeout window after a reconnect.
-fn replay_subscriptions(inner: &Inner, lease: &mut WriteLease) {
-    inner.last_pong_ns.store(Inner::now_ns(), Ordering::Relaxed);
-    for sub_body in inner.subscriptions.replay_frames() {
-        let _ = lease.try_send(WriteFrame::Mono(sub_body));
-    }
+/// Everything the broker forgot with the old connection: the subscriptions,
+/// the cursor requests and the crons.
+fn replay_frames(inner: &Inner) -> Vec<Bytes> {
+    let mut frames = inner
+        .subscriptions
+        .replay_frames(|seq| inner.pending.awaits(seq));
+    frames.extend(ack_state_reqs(inner));
+    frames.extend(crate::cron::replay_frames(inner));
+    frames
 }
 
 /// Ack-reliability: request the broker's cursor/retention state for every
 /// consumer with outstanding deferred acks, AND for every consumer that
-/// carries a durable ackstore slot. Pipelined, fire-and-forget — the
-/// `AckStateRep` handler in `transport::reader` drives the follow-up
-/// `AckBatchFrame` flush and the WAL `confirm_up_to` purge.
+/// carries a durable ackstore slot. The `AckStateRep` handler in
+/// `ackrel::broker` drives the follow-up `AckBatchFrame` flush and the WAL
+/// `confirm_up_to` purge.
 ///
 /// The slotted sweep exists for the reconnect-purge guarantee: WAL entries
 /// recorded by a session that died before its `AckBatchResp` arrived are
@@ -222,211 +180,164 @@ fn replay_subscriptions(inner: &Inner, lease: &mut WriteLease) {
 /// consumer asks the broker for its authoritative cursor once and drops
 /// everything at or below it. Cold path — one 24 B frame per consumer per
 /// (re)connect, nothing added to the delivery/ack hot path.
-fn send_ack_state_reqs(inner: &Inner, lease: &mut WriteLease) {
-    let consumers = inner.ackrel.active_consumers();
-    let mut sent: std::collections::HashSet<u32> =
-        consumers.iter().map(|&(cid, _)| cid).collect();
-    for (consumer_id, generation) in consumers {
-        let seq = inner.seq_alloc.next();
-        let _ = lease.try_send(WriteFrame::Mono(encode_ack_state_req_v2(
-            seq,
-            consumer_id,
-            generation,
-        )));
-    }
+fn ack_state_reqs(inner: &Inner) -> Vec<Bytes> {
+    let mut consumers = inner.ackrel.active_consumers();
     // Durable-dedup consumers with no outstanding deferred acks still need
     // the cursor snapshot (idle consumers never see an AckBatchResp).
     for consumer_id in inner.subscriptions.dedup_consumers() {
-        if !sent.insert(consumer_id) {
-            continue; // already covered by the deferred-ack sweep above
+        if !consumers.iter().any(|&(id, _)| id == consumer_id) {
+            consumers.push((consumer_id, inner.ackrel.generation_of(consumer_id)));
         }
-        let seq = inner.seq_alloc.next();
-        let generation = inner.ackrel.generation_of(consumer_id);
-        let _ = lease.try_send(WriteFrame::Mono(encode_ack_state_req_v2(
-            seq,
-            consumer_id,
-            generation,
-        )));
     }
+    consumers
+        .into_iter()
+        .map(|(id, generation)| encode_ack_state_req_v2(inner.seq_alloc.next(), id, generation))
+        .collect()
 }
 
-/// Run writer + reader concurrently under a child token.
-/// Returns when the first of the two finishes (error or clean exit).
-///
-/// After the select resolves, if the parent cancel (`inner.cancel`) was
-/// the trigger, we send a Disconnect frame so the server releases
-/// bindings immediately (the select may drop the writer future before
-/// it could flush the frame, so we do it here where `w` is still owned).
-async fn run_session<W, R>(
+/// Run writer + reader concurrently until the first of the two ends, or the
+/// client closes and its queues are flushed.
+async fn run_session(
     consumer: &mut WriteConsumer,
-    mut w: W,
-    r: R,
-    inner: Arc<Inner>,
-    cancel: CancellationToken,
-) -> Result<(), ClientError>
-where
-    W: AsyncWrite + Unpin + Send + 'static,
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    let inner_r = Arc::clone(&inner);
-    let cancel_r = cancel.clone();
+    (r, mut w): (ReadHalf, WriteHalf),
+    inner: &Arc<Inner>,
+    session: CancellationToken,
+) -> Result<(), ClientError> {
+    // Heartbeat runs for the whole client, not per session: this is what
+    // gives a new session a fresh timeout window.
+    inner.last_pong_ns.store(Inner::now_ns(), Ordering::Relaxed);
+    let mut reader = tokio::spawn(reader_task(r, Arc::clone(inner), session.clone()));
 
-    let reader_h = tokio::spawn(reader_task(r, inner_r, cancel_r));
-
-    let result = tokio::select! {
-        r = writer_task(consumer, &mut w, cancel.clone()) => {
-            cancel.cancel();
-            r
-        }
-        r = reader_h => {
-            cancel.cancel();
-            match r {
-                Ok(v) => v,
-                Err(_) => Err(ClientError::Disconnected),
+    let result = {
+        let writer = write_side(consumer, &mut w, inner, session.clone());
+        let overdue = async {
+            inner.cancel.cancelled().await;
+            tokio::time::sleep(CLOSE_FLUSH).await;
+        };
+        tokio::pin!(writer);
+        tokio::select! {
+            r = &mut writer => r,
+            r = &mut reader, if !inner.cancel.is_cancelled() => {
+                // A closing client ends the reader first; the writer is still
+                // flushing and must not be cut in the middle of a frame.
+                if inner.cancel.is_cancelled() {
+                    let _ = tokio::time::timeout(CLOSE_FLUSH, writer).await;
+                }
+                r.unwrap_or(Err(ClientError::Disconnected))
             }
+            _ = overdue => Err(ClientError::Timeout),
         }
     };
 
-    // If the client initiated close, send Disconnect so the server
-    // retires bindings immediately rather than waiting for keepalive.
-    if inner.cancel.is_cancelled() {
-        let _ = w
-            .write_all(&crate::transport::writer::disconnect_frame())
-            .await;
-    }
+    session.cancel();
     let _ = w.shutdown().await;
-
+    // Not before it is gone: it would hand old frames to the next session.
+    if !reader.is_finished() {
+        let _ = reader.await;
+    }
     result
+}
+
+/// The writer's session: what has to be replayed, then the queue, then — if
+/// the client is closing — what is left in it and a goodbye.
+async fn write_side(
+    consumer: &mut WriteConsumer,
+    w: &mut WriteHalf,
+    inner: &Inner,
+    session: CancellationToken,
+) -> Result<(), ClientError> {
+    let mut replay = BytesMut::new();
+    for frame in replay_frames(inner) {
+        replay.extend_from_slice(&frame);
+    }
+    w.write_all(&replay).await?;
+
+    writer_task(consumer, w, session).await?;
+    if !inner.cancel.is_cancelled() {
+        return Ok(());
+    }
+    let close_when_flushed = async {
+        inner.tasks.close();
+        inner.tasks.wait().await;
+        inner.pool.close();
+    };
+    let (_, flushed) = tokio::join!(
+        close_when_flushed,
+        writer_task(consumer, w, CancellationToken::new())
+    );
+    flushed?;
+    // So the server retires bindings immediately rather than waiting for
+    // keepalive.
+    w.write_all(&disconnect_frame()).await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::state::subscriptions::Registration;
     use super::*;
     use crate::config::ClientConfig;
-    use crate::state::{pending::Pending, seq::SeqAllocator, subscriptions::Subscriptions};
+    use crate::state::subscriptions::Registration;
     use crate::transport::frame::{WritePool, WRITE_QUEUE_CAP};
     use arbitro_proto::action::Action;
     use arbitro_proto::v2::header::HEADER_SIZE;
-    use std::sync::atomic::AtomicU64;
+
+    fn registration(
+        id: u32,
+        dedup: Option<Arc<dyn crate::ackstore::SlotRef>>,
+    ) -> Registration<'static> {
+        Registration {
+            consumer_id: id,
+            stream_id: 1,
+            fanout: false,
+            dedup,
+            sub_id: id,
+            filter: b"",
+            frame: Bytes::new(),
+            opened_by: u64::from(id),
+        }
+    }
 
     /// The (re)connect sweep must send one `AckStateReq` per consumer that
     /// carries a durable ackstore slot, even when it has no outstanding
     /// deferred acks — that request is what drives the reconnect WAL purge.
     /// Consumers without a slot and without deferred acks get nothing.
     #[test]
-    fn send_ack_state_reqs_covers_slotted_consumers() {
-        let (pool, mut consumer) = WritePool::new(8, WRITE_QUEUE_CAP);
-        let (ack_tx, _ack_rx) = tokio::sync::mpsc::channel(16);
-        let (nack_tx, _nack_rx) = tokio::sync::mpsc::channel(16);
-        let inner = Inner {
-            cfg: ClientConfig::default(),
-            pool: Arc::clone(&pool),
-            pending: Arc::new(Pending::new()),
-            seq_alloc: SeqAllocator::new(),
-            sub_id_alloc: crate::state::seq::SubIdAllocator::new(),
-            cancel: CancellationToken::new(),
-            subscriptions: Arc::new(Subscriptions::new()),
-            ack_tx,
-            nack_tx,
-            last_pong_ns: AtomicU64::new(0),
-            metrics: Arc::new(crate::metrics::ClientMetrics::new()),
-            cron_state: crate::cron::CronState::new(),
-            session_cancel: std::sync::Mutex::new(None),
-            ackrel: Arc::new(crate::ackrel::AckRelay::new()),
-            ack_store: None,
-        };
+    fn ack_state_reqs_cover_slotted_consumers() {
+        let (pool, _consumer) = WritePool::new(8, WRITE_QUEUE_CAP);
+        let (inner, _) = Inner::new(ClientConfig::default(), pool, None);
 
-        // Consumer 7: durable dedup slot, no deferred acks.
+        // Consumer 7: durable dedup slot, no deferred acks. Consumer 8:
+        // plain subscription, no slot, no deferred acks.
         let store: Arc<dyn crate::ackstore::Store> =
             Arc::new(crate::ackstore::memory::MemoryStore::new(0));
         let slot = store.slot("s", "c").unwrap();
-        let _rx7 = inner
-            .subscriptions
-            .register(Registration {
-                consumer_id: 7,
-                stream_id: 1,
-                fanout: false,
-                dedup: Some(slot),
-                sub_id: 7,
-                filter: b"",
-                frame: bytes::Bytes::new(),
-            });
-        // Consumer 8: plain subscription, no slot, no deferred acks.
-        let _rx8 = inner.subscriptions.register(Registration {
-            consumer_id: 8,
-            stream_id: 1,
-            fanout: false,
-            dedup: None,
-            sub_id: 8,
-            filter: b"",
-            frame: bytes::Bytes::new(),
-        });
+        let _rx7 = inner.subscriptions.register(registration(7, Some(slot)));
+        let _rx8 = inner.subscriptions.register(registration(8, None));
 
-        let mut lease = pool.acquire().expect("fresh pool has slots");
-        send_ack_state_reqs(&inner, &mut lease);
-
-        let mut reqs: Vec<u32> = Vec::new();
-        while let Some(frame) = consumer.try_recv() {
-            let bytes = match frame {
-                WriteFrame::Mono(b) => b,
-                other => panic!("unexpected frame variant: {other:?}"),
-            };
-            let action = u16::from_le_bytes([bytes[0], bytes[1]]);
-            assert_eq!(action, Action::AckStateReq.as_u16());
-            let cid = u32::from_le_bytes(
-                bytes[HEADER_SIZE..HEADER_SIZE + 4].try_into().unwrap(),
-            );
-            reqs.push(cid);
-        }
-        assert_eq!(reqs, vec![7], "exactly the slotted consumer is queried");
+        let asked: Vec<u32> = ack_state_reqs(&inner)
+            .iter()
+            .map(|bytes| {
+                let action = u16::from_le_bytes([bytes[0], bytes[1]]);
+                assert_eq!(action, Action::AckStateReq.as_u16());
+                let id = bytes[HEADER_SIZE..HEADER_SIZE + 4].try_into().unwrap();
+                u32::from_le_bytes(id)
+            })
+            .collect();
+        assert_eq!(asked, vec![7], "exactly the slotted consumer is queried");
     }
-}
 
-// ── TLS: danger_accept_invalid_certs verifier ─────────────────────────
-#[cfg(feature = "tls")]
-mod danger {
-    /// Certificate verifier that accepts **any** server certificate.
-    ///
-    /// Only enabled when `TlsConfig::danger_accept_invalid_certs` is `true`
-    /// — intended for development / testing with self-signed certs.
-    #[derive(Debug)]
-    pub(super) struct NoCertVerifier;
+    /// A subscription whose request is still unanswered has its own frame on
+    /// the way. Replaying it too would get the second one refused.
+    #[test]
+    fn a_subscription_still_being_opened_is_not_replayed() {
+        let (pool, _consumer) = WritePool::new(8, WRITE_QUEUE_CAP);
+        let (inner, _) = Inner::new(ClientConfig::default(), pool, None);
+        let _rx7 = inner.subscriptions.register(registration(7, None));
+        let _rx8 = inner.subscriptions.register(registration(8, None));
 
-    impl rustls::client::danger::ServerCertVerifier for NoCertVerifier {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &rustls::pki_types::CertificateDer<'_>,
-            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-            _server_name: &rustls::pki_types::ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls::pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &rustls::pki_types::CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
+        let awaited = inner.expect_reply(8).unwrap();
+        assert_eq!(replay_frames(&inner).len(), 1);
+        drop(awaited);
+        assert_eq!(replay_frames(&inner).len(), 2);
     }
 }

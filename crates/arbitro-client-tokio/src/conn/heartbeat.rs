@@ -6,122 +6,107 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use tokio_util::sync::CancellationToken;
 
 use arbitro_proto::action::Action;
-use arbitro_proto::v2::header::HEADER_SIZE;
+use arbitro_proto::v2::header::Header;
 
-use crate::config::KeepAlive;
-use crate::error::ClientError;
 use crate::state::Inner;
-use crate::transport::frame::{WriteFrame, WriteLease, INLINE_CAP};
+use crate::transport::frame::{WriteFrame, WriteLease};
 
-#[inline]
-fn now_ns() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
-}
-
-/// Heartbeat watchdog task.
+/// Heartbeat watchdog task. Every `keep_alive.interval` (30 s by default):
 ///
-/// - Sleeps `cfg.interval` (30 s by default).
-/// - Checks whether the last received `Pong` is older than `cfg.timeout` (60 s).
-/// - If stale → cancels the session → returns `Err(Disconnected)`.
-/// - Otherwise → sends a `Ping` header (16 B inline frame, zero heap alloc).
-pub(crate) async fn heartbeat_task(
-    inner: Arc<Inner>,
-    cfg: KeepAlive,
-    cancel: CancellationToken,
-    mut lease: WriteLease,
-) -> Result<(), ClientError> {
-    // Initialise last_pong to now so we don't time-out during handshake.
-    inner.last_pong_ns.store(now_ns(), Ordering::Relaxed);
-
+/// - Checks whether the last received `Pong` is older than
+///   `keep_alive.timeout` (60 s); if so, cancels the session.
+/// - Otherwise sends a `Ping` header (16 B inline frame, zero heap alloc).
+pub(crate) async fn heartbeat_task(inner: Arc<Inner>, mut lease: WriteLease) {
+    let timeout_ns = inner.cfg.keep_alive.timeout.as_nanos() as u64;
     loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(cfg.interval) => {
-                // ── 1. Check liveness ──────────────────────────────────
-                let age_ns = now_ns()
-                    .saturating_sub(inner.last_pong_ns.load(Ordering::Relaxed));
-                let timeout_ns = cfg.timeout.as_nanos() as u64;
-
-                if age_ns > timeout_ns {
-                    if let Some(tok) = inner.session_cancel.lock().unwrap().as_ref() {
-                        tok.cancel();
-                    }
-                    inner.last_pong_ns.store(now_ns(), Ordering::Relaxed);
-                    continue;
-                }
-
-                // ── 2. Send Ping (header-only, 16 B) ──────────────────
-                // Ping = Header { action=0x0601, flags=0, entry_flags=0,
-                //                 msg_len=0, seq=0 }
-                // Write action as little-endian u16 at bytes [0..2];
-                // all other header fields remain zero.
-                let action_le = Action::Ping.as_u16().to_le_bytes();
-                let mut data = [0u8; INLINE_CAP];
-                data[0] = action_le[0];
-                data[1] = action_le[1];
-                let frame = WriteFrame::Inline(data, HEADER_SIZE as u16);
-
-                let _ = lease.try_send(frame);
-            }
+            _ = inner.cancel.cancelled() => return,
+            _ = tokio::time::sleep(inner.cfg.keep_alive.interval) => {}
         }
+        let now = Inner::now_ns();
+        // A reader that stopped on purpose has not seen the Pong either: the
+        // application is slow, the connection is not dead.
+        if inner.backlog.is_paused() {
+            inner.last_pong_ns.store(now, Ordering::Relaxed);
+        }
+        if now.saturating_sub(inner.last_pong_ns.load(Ordering::Relaxed)) > timeout_ns {
+            if let Some(session) = inner.session_cancel.lock().unwrap().as_ref() {
+                session.cancel();
+            }
+            inner.last_pong_ns.store(now, Ordering::Relaxed);
+            continue;
+        }
+
+        inner.last_ping_ns.store(now, Ordering::Relaxed);
+        // A ring full of unsent pings needs no other one.
+        let _ = lease.try_send(WriteFrame::inline(&Header::new(Action::Ping.as_u16(), 0, 0)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::KeepAlive;
+    use crate::config::{ClientConfig, KeepAlive};
+    use crate::transport::frame::{WriteConsumer, WritePool, WRITE_QUEUE_CAP};
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    fn watched(interval_ms: u64, timeout_ms: u64) -> (Arc<Inner>, WriteConsumer) {
+        let cfg = ClientConfig {
+            keep_alive: KeepAlive {
+                interval: Duration::from_millis(interval_ms),
+                timeout: Duration::from_millis(timeout_ms),
+            },
+            ..ClientConfig::default()
+        };
+        let (pool, consumer) = WritePool::new(8, WRITE_QUEUE_CAP);
+        let lease = pool.acquire_control().unwrap();
+        let (inner, _) = Inner::new(cfg, pool, None);
+        *inner.session_cancel.lock().unwrap() = Some(CancellationToken::new());
+        tokio::spawn(heartbeat_task(Arc::clone(&inner), lease));
+        (inner, consumer)
+    }
+
+    fn session(inner: &Inner) -> CancellationToken {
+        inner.session_cancel.lock().unwrap().clone().unwrap()
+    }
 
     /// Heartbeat exits cleanly when the cancel token fires.
     #[tokio::test]
     async fn heartbeat_exits_on_cancel() {
-        // Use a very long interval so the sleep never fires in the test.
-        let cfg = KeepAlive {
-            interval: std::time::Duration::from_secs(3600),
-            timeout: std::time::Duration::from_secs(7200),
-        };
-        let cancel = CancellationToken::new();
-        cancel.cancel(); // pre-cancel
-
-        // Build a minimal Inner just to satisfy the signature.
-        // We use a real pool so try_send/acquire don't panic.
-        use crate::config::ClientConfig;
-        use crate::state::{pending::Pending, seq::SeqAllocator, subscriptions::Subscriptions};
-        use crate::transport::frame::{WritePool, WRITE_QUEUE_CAP};
-
         let (pool, _consumer) = WritePool::new(8, WRITE_QUEUE_CAP);
-        let lease = pool.acquire().unwrap();
-        let (ack_tx, _ack_rx) = tokio::sync::mpsc::channel(4);
-        let (nack_tx, _nack_rx) = tokio::sync::mpsc::channel(4);
-        let inner = Arc::new(Inner {
-            cfg: ClientConfig::default(),
-            pool,
-            pending: Arc::new(Pending::new()),
-            seq_alloc: SeqAllocator::new(),
-            sub_id_alloc: crate::state::seq::SubIdAllocator::new(),
-            cancel: cancel.clone(),
-            subscriptions: Arc::new(Subscriptions::new()),
-            ack_tx,
-            nack_tx,
-            last_pong_ns: std::sync::atomic::AtomicU64::new(0),
-            metrics: Arc::new(crate::metrics::ClientMetrics::new()),
-            cron_state: crate::cron::CronState::new(),
-            session_cancel: std::sync::Mutex::new(None),
-            ackrel: Arc::new(crate::ackrel::AckRelay::new()),
-            ack_store: None,
-        });
+        let lease = pool.acquire_control().unwrap();
+        let (inner, _) = Inner::new(ClientConfig::default(), pool, None);
+        inner.cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), heartbeat_task(inner, lease))
+            .await
+            .expect("still running");
+    }
 
-        // Should return immediately because cancel is already fired.
-        let result = heartbeat_task(inner, cfg, cancel, lease).await;
-        assert!(result.is_ok());
+    #[tokio::test]
+    async fn a_silent_broker_ends_the_session() {
+        let (inner, mut consumer) = watched(5, 20);
+        let ended = session(&inner);
+        tokio::time::timeout(Duration::from_secs(2), ended.cancelled())
+            .await
+            .expect("no Pong ever came");
+        assert!(consumer.try_recv().is_some(), "it never asked");
+        inner.cancel.cancel();
+    }
+
+    /// The reader stops while the application is busy, and then it does not
+    /// see the Pong. Reconnecting there would deliver the backlog again.
+    #[tokio::test]
+    async fn a_reader_stopped_on_purpose_is_not_a_dead_connection() {
+        let (inner, _consumer) = watched(5, 20);
+        let stopped = Arc::clone(&inner);
+        let reader = tokio::spawn(async move { stopped.backlog.hold_while(|_| true).await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!session(&inner).is_cancelled(), "the session was cut");
+        reader.abort();
+        inner.cancel.cancel();
     }
 }

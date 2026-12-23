@@ -12,18 +12,17 @@
 //! consumer. No caller ever has to sequence a teardown.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
+use arbitro_proto::v2::header::{Header, HEADER_SIZE};
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use zerocopy::FromBytes;
 
 use crate::ackstore::SlotRef;
 use crate::consume::message::Message;
+use crate::state::backlog::{delivery_queue, Backlog, DeliveryRx, DeliveryTx, Mark, Sent};
 
 type Map<K, V> = HashMap<K, V, foldhash::fast::FixedState>;
-
-/// Delivery-channel capacity, per subscription.
-const CHANNEL_CAP: usize = 4096;
 
 /// Subject filter, classified once at subscribe time so the delivery path
 /// never parses a pattern it could have parsed earlier.
@@ -78,7 +77,21 @@ pub(crate) struct Subscription {
     matcher: Matcher,
     /// Pre-encoded SubFrame, replayed verbatim on reconnect.
     frame: Bytes,
-    tx: mpsc::Sender<Message>,
+    opened_by: u64,
+    tx: DeliveryTx,
+}
+
+impl Subscription {
+    #[inline]
+    pub fn send(&self, msg: Message) -> Option<Sent> {
+        self.tx.send(msg)
+    }
+
+    /// The `seq` the replayed frame carries, which its reply echoes.
+    fn replay_seq(&self) -> Option<u64> {
+        let head = self.frame.get(..HEADER_SIZE)?;
+        Header::ref_from_bytes(head).ok().map(|h| h.seq.get())
+    }
 }
 
 /// One consumer and every subscription on it.
@@ -97,25 +110,46 @@ pub(crate) struct Consumer {
 /// What one wire entry resolves to. `stream_id` and `dedup` are copied in
 /// so the delivery path never has to reach the `Consumer`; `subs` is the
 /// same allocation the consumer holds.
-struct Route {
+pub(crate) struct Route {
     consumer_id: u32,
-    stream_id: u32,
+    pub stream_id: u32,
     fanout: bool,
     idx: u32,
-    dedup: Option<Arc<dyn SlotRef>>,
+    pub dedup: Option<Arc<dyn SlotRef>>,
     subs: Arc<[Subscription]>,
 }
 
-/// One delivery destination.
-pub(crate) struct Target {
-    pub sub_id: u32,
-    pub tx: mpsc::Sender<Message>,
+impl Route {
+    /// Every subscription one entry goes to.
+    ///
+    /// Queue mode has exactly one: the broker already picked it, and it only
+    /// picks ones whose filter matched, so re-checking here would redo the
+    /// server's work. Fanout collapses to one copy per
+    /// `(connection, consumer)`, so the filter decides here.
+    #[inline]
+    pub fn targets<'a>(&'a self, subject: &'a [u8]) -> impl Iterator<Item = &'a Subscription> {
+        let picked = self.idx as usize;
+        let range = if self.fanout {
+            0..self.subs.len()
+        } else {
+            picked..picked + 1
+        };
+        self.subs[range]
+            .iter()
+            .filter(move |s| !self.fanout || s.matcher.accepts(subject))
+    }
 }
 
-/// Per-message context the caller needs after routing.
-pub(crate) struct Delivery {
-    pub stream_id: u32,
-    pub dedup: Option<Arc<dyn SlotRef>>,
+/// The routing table held still for one frame: one lock for all its entries.
+pub(crate) struct Routes<'a>(RwLockReadGuard<'a, Index>);
+
+impl Routes<'_> {
+    /// `None` for an unknown subscription — a delivery that arrived after the
+    /// handle was dropped, or before a reconnect replay confirmed it.
+    #[inline]
+    pub fn get(&self, sub_id: u32) -> Option<&Route> {
+        self.0.by_sub.get(&sub_id)
+    }
 }
 
 /// What a caller supplies to open a subscription.
@@ -127,6 +161,8 @@ pub(crate) struct Registration<'a> {
     pub sub_id: u32,
     pub filter: &'a [u8],
     pub frame: Bytes,
+    /// The request that opens it: until that is answered, the reply decides.
+    pub opened_by: u64,
 }
 
 #[derive(Default)]
@@ -137,9 +173,9 @@ struct Index {
 
 /// The client's routing table. Both maps live under one lock so they can
 /// never disagree about which subscriptions a consumer has.
-#[derive(Default)]
 pub(crate) struct Subscriptions {
     inner: RwLock<Index>,
+    backlog: Arc<Backlog>,
 }
 
 impl std::fmt::Debug for Subscriptions {
@@ -153,52 +189,28 @@ impl std::fmt::Debug for Subscriptions {
 }
 
 impl Subscriptions {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(backlog: Arc<Backlog>) -> Self {
+        Self {
+            inner: RwLock::default(),
+            backlog,
+        }
     }
 
     // ── Delivery ────────────────────────────────────────────────────────
 
-    /// Resolve one wire entry. Appends every destination to `targets`,
-    /// which the caller owns and reuses across entries.
-    ///
-    /// Queue mode has exactly one destination: the broker already picked
-    /// the subscription, and it only picks ones whose filter matched, so
-    /// re-checking here would redo the server's work. Fanout collapses to
-    /// one copy per `(connection, consumer)`, so the filter decides here.
-    ///
-    /// Returns `None` for an unknown subscription — a delivery that
-    /// arrived after the handle was dropped, or before a reconnect replay
-    /// confirmed it.
-    pub fn route(
-        &self,
-        sub_id: u32,
-        subject: &[u8],
-        targets: &mut Vec<Target>,
-    ) -> Option<Delivery> {
+    #[inline]
+    pub fn routes(&self) -> Routes<'_> {
+        Routes(self.inner.read().unwrap())
+    }
+
+    /// Whether reading on would give some subscription work it lacks. With
+    /// none open there is nothing to hold back for.
+    pub fn any_hungry(&self, mark: Mark) -> bool {
         let g = self.inner.read().unwrap();
-        let r = g.by_sub.get(&sub_id)?;
-
-        if r.fanout {
-            for s in r.subs.iter() {
-                if s.matcher.accepts(subject) {
-                    targets.push(Target {
-                        sub_id: s.id,
-                        tx: s.tx.clone(),
-                    });
-                }
-            }
-        } else if let Some(s) = r.subs.get(r.idx as usize) {
-            targets.push(Target {
-                sub_id: s.id,
-                tx: s.tx.clone(),
-            });
-        }
-
-        Some(Delivery {
-            stream_id: r.stream_id,
-            dedup: r.dedup.clone(),
-        })
+        g.by_consumer.is_empty()
+            || g.by_consumer
+                .values()
+                .any(|c| c.subs.iter().any(|s| s.tx.is_hungry(mark)))
     }
 
     // ── Lifecycle ───────────────────────────────────────────────────────
@@ -209,12 +221,13 @@ impl Subscriptions {
     /// dropped and its receiver sees the close. Consumer-level fields come
     /// from the newest registration, which is what a reconnect replay
     /// wants.
-    pub fn register(&self, reg: Registration<'_>) -> mpsc::Receiver<Message> {
-        let (tx, rx) = mpsc::channel(CHANNEL_CAP);
+    pub fn register(&self, reg: Registration<'_>) -> DeliveryRx {
+        let (tx, rx) = delivery_queue(Arc::clone(&self.backlog));
         let fresh = Subscription {
             id: reg.sub_id,
             matcher: Matcher::new(reg.filter),
             frame: reg.frame,
+            opened_by: reg.opened_by,
             tx,
         };
 
@@ -282,8 +295,32 @@ impl Subscriptions {
     /// it — a stale route would otherwise sit in the table until teardown and
     /// catch deliveries if the id were ever recycled.
     pub fn remove_consumer(&self, consumer_id: u32) {
-        let mut g = self.inner.write().unwrap();
-        drop_consumer(&mut g, consumer_id);
+        drop_consumer(&mut self.inner.write().unwrap(), consumer_id);
+        // Without it, the ones left may be hungry again.
+        self.backlog.nudge();
+    }
+
+    /// The connection is over for good. Every reader sees its stream end once
+    /// it has taken what was already queued.
+    pub fn close_all(&self) {
+        *self.inner.write().unwrap() = Index::default();
+        self.backlog.nudge();
+    }
+
+    /// The broker answered `seq` with an error and nobody was waiting for it.
+    /// If it was a subscription replayed after a reconnect, that one is not
+    /// open on the broker: end it, so its reader does not wait forever.
+    /// Returns its `(consumer, subscription)`.
+    pub fn refuse_replay(&self, seq: u64) -> Option<(u32, u32)> {
+        let found = {
+            let g = self.inner.read().unwrap();
+            g.by_consumer.values().find_map(|c| {
+                let s = c.subs.iter().find(|s| s.replay_seq() == Some(seq))?;
+                Some((c.id, s.id))
+            })
+        }?;
+        self.remove(found.1);
+        Some(found)
     }
 
     // The stream-level counterpart is deliberately absent: `delete_stream`
@@ -305,12 +342,16 @@ impl Subscriptions {
             .and_then(|c| c.dedup.clone())
     }
 
-    /// Every stored SubFrame, for reconnect replay. Non-destructive.
-    pub fn replay_frames(&self) -> Vec<Bytes> {
+    /// The SubFrame of every open subscription, for reconnect replay. One
+    /// whose request is still `awaited` is not open yet: its own frame is on
+    /// the way, and a second one would be answered with an error.
+    pub fn replay_frames(&self, awaited: impl Fn(u64) -> bool) -> Vec<Bytes> {
         let g = self.inner.read().unwrap();
         g.by_consumer
             .values()
-            .flat_map(|c| c.subs.iter().map(|s| s.frame.clone()))
+            .flat_map(|c| c.subs.iter())
+            .filter(|s| !awaited(s.opened_by))
+            .map(|s| s.frame.clone())
             .collect()
     }
 
@@ -357,6 +398,7 @@ fn clone_sub(s: &Subscription) -> Subscription {
             Matcher::Pattern(p) => Matcher::Pattern(p.clone()),
         },
         frame: s.frame.clone(),
+        opened_by: s.opened_by,
         tx: s.tx.clone(),
     }
 }
@@ -417,6 +459,18 @@ fn drop_consumer(g: &mut Index, consumer_id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    fn table() -> Subscriptions {
+        Subscriptions::new(Arc::new(Backlog::new(1 << 20)))
+    }
+
+    /// The subscriptions one entry goes to, or `None` for an unknown one.
+    fn targets(s: &Subscriptions, sub_id: u32, subject: &[u8]) -> Option<Vec<u32>> {
+        let routes = s.routes();
+        let route = routes.get(sub_id)?;
+        Some(route.targets(subject).map(|t| t.id).collect())
+    }
 
     fn reg(consumer_id: u32, sub_id: u32, filter: &[u8], fanout: bool) -> Registration<'_> {
         Registration {
@@ -427,12 +481,13 @@ mod tests {
             sub_id,
             filter,
             frame: Bytes::from_static(b"frame"),
+            opened_by: 0,
         }
     }
 
     #[test]
     fn siblings_coexist_and_each_keeps_its_channel() {
-        let s = Subscriptions::new();
+        let s = table();
         let mut a = s.register(reg(7, 1, b"orders.*", true));
         let mut b = s.register(reg(7, 2, b"payments.*", true));
         let mut c = s.register(reg(7, 3, b"", true));
@@ -440,11 +495,12 @@ mod tests {
 
         // A copy arrives stamped with sub 3; fanout gives it to whoever
         // matches, not to whoever the broker happened to stamp.
-        let mut t = Vec::new();
-        let d = s.route(3, b"orders.created", &mut t).unwrap();
-        assert_eq!(d.stream_id, 1);
-        let ids: Vec<u32> = t.iter().map(|x| x.sub_id).collect();
-        assert_eq!(ids, vec![1, 3], "orders.* and the catch-all, not payments.*");
+        assert_eq!(s.routes().get(3).map(|r| r.stream_id), Some(1));
+        assert_eq!(
+            targets(&s, 3, b"orders.created"),
+            Some(vec![1, 3]),
+            "orders.* and the catch-all, not payments.*"
+        );
 
         // Every channel is live — the old registry overwrote the first two.
         assert!(a.try_recv().is_err() && b.try_recv().is_err() && c.try_recv().is_err());
@@ -452,34 +508,32 @@ mod tests {
 
     #[test]
     fn queue_mode_delivers_only_to_the_named_subscription() {
-        let s = Subscriptions::new();
+        let s = table();
         s.register(reg(7, 1, b"orders.*", false));
         s.register(reg(7, 2, b"", false));
 
-        let mut t = Vec::new();
-        s.route(2, b"orders.created", &mut t).unwrap();
         assert_eq!(
-            t.iter().map(|x| x.sub_id).collect::<Vec<_>>(),
-            vec![2],
+            targets(&s, 2, b"orders.created"),
+            Some(vec![2]),
             "the broker already chose; the client must not second-guess it"
         );
     }
 
     #[test]
     fn removing_one_subscription_leaves_the_others() {
-        let s = Subscriptions::new();
+        let s = table();
         s.register(reg(7, 1, b"a.*", true));
         s.register(reg(7, 2, b"b.*", true));
 
         s.remove(1);
         assert_eq!(s.sizes(), (1, 1));
-        assert!(s.route(1, b"a.x", &mut Vec::new()).is_none());
-        assert!(s.route(2, b"b.x", &mut Vec::new()).is_some());
+        assert_eq!(targets(&s, 1, b"a.x"), None);
+        assert_eq!(targets(&s, 2, b"b.x"), Some(vec![2]));
     }
 
     #[test]
     fn last_subscription_out_takes_the_consumer_with_it() {
-        let s = Subscriptions::new();
+        let s = table();
         s.register(reg(7, 1, b"", true));
         s.remove(1);
         assert_eq!(s.sizes(), (0, 0), "no consumer left behind");
@@ -487,20 +541,20 @@ mod tests {
 
     #[test]
     fn dropping_a_consumer_erases_every_route_under_it() {
-        let s = Subscriptions::new();
+        let s = table();
         s.register(reg(7, 1, b"a.*", true));
         s.register(reg(7, 2, b"b.*", true));
         s.register(reg(8, 3, b"", true));
 
         s.remove_consumer(7);
         assert_eq!(s.sizes(), (1, 1), "only consumer 8 survives");
-        assert!(s.route(1, b"a.x", &mut Vec::new()).is_none());
-        assert!(s.route(3, b"anything", &mut Vec::new()).is_some());
+        assert_eq!(targets(&s, 1, b"a.x"), None);
+        assert_eq!(targets(&s, 3, b"anything"), Some(vec![3]));
     }
 
     #[test]
     fn re_registering_replaces_instead_of_accumulating() {
-        let s = Subscriptions::new();
+        let s = table();
         let mut first = s.register(reg(7, 1, b"a.*", true));
         s.register(reg(7, 1, b"b.*", true));
         assert_eq!(s.sizes(), (1, 1));
@@ -508,15 +562,11 @@ mod tests {
         // The replaced channel is closed, not orphaned in the map.
         assert!(matches!(
             first.try_recv(),
-            Err(mpsc::error::TryRecvError::Disconnected)
+            Err(TryRecvError::Disconnected)
         ));
 
-        let mut t = Vec::new();
-        s.route(1, b"b.x", &mut t).unwrap();
-        assert_eq!(t.len(), 1, "the new filter is the live one");
-        t.clear();
-        s.route(1, b"a.x", &mut t).unwrap();
-        assert!(t.is_empty(), "the old filter is gone");
+        assert_eq!(targets(&s, 1, b"b.x"), Some(vec![1]), "the new filter is live");
+        assert_eq!(targets(&s, 1, b"a.x"), Some(vec![]), "the old filter is gone");
     }
 
     #[test]
@@ -533,7 +583,7 @@ mod tests {
 
     #[test]
     fn unknown_subscription_routes_nowhere() {
-        let s = Subscriptions::new();
-        assert!(s.route(99, b"x", &mut Vec::new()).is_none());
+        let s = table();
+        assert_eq!(targets(&s, 99, b"x"), None);
     }
 }

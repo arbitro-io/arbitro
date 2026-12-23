@@ -25,6 +25,22 @@ use arbitro_proto::v2::ingress::pub_with_reply::PubWithReplyFrame;
 use arbitro_proto::v2::ingress::{BatchPubFrame, BATCH_PUB_ENTRY_HEADER_SIZE};
 use arbitro_proto::v2::manager::SubjectLimit;
 
+use crate::error::ClientError;
+
+/// Subjects and ids travel behind a `u16` length: a longer one would be cut
+/// there, and its tail read as whatever comes next in the frame.
+#[inline]
+pub(crate) fn fits_u16(what: &str, bytes: &[u8]) -> Result<(), ClientError> {
+    if bytes.len() <= usize::from(u16::MAX) {
+        return Ok(());
+    }
+    Err(ClientError::InvalidConfig(format!(
+        "{what} is {} bytes, the protocol carries at most {}",
+        bytes.len(),
+        u16::MAX
+    )))
+}
+
 // ─── BatchEntry ───────────────────────────────────────────────────────
 
 /// One entry of a batch publish: a borrowed subject plus an owned

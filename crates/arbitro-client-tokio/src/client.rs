@@ -4,21 +4,18 @@
 //! producer from the shared `WritePool` for the duration of a single
 //! `try_send`.  `Inner` holds all cold / shared state.
 
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio_util::sync::CancellationToken;
 
 use crate::config::ClientConfig;
+use crate::conn::heartbeat::heartbeat_task;
 use crate::conn::session::spawn_connection;
+use crate::consume::batcher::{ack_batcher_task, control_sender_task, nack_batcher_task};
 use crate::consume::SubscriptionHandle;
 use crate::error::ClientError;
 use crate::queue::QueueOptions;
-use crate::state::pending::Pending;
-use crate::state::seq::SeqAllocator;
-use crate::state::subscriptions::Subscriptions;
-use crate::state::Inner;
+use crate::state::{Held, Inner};
 use crate::transport::frame::{WritePool, MAX_WRITE_PRODUCERS};
 
 /// One entry of a batch publish: `{ subject: &[u8], payload: Bytes }`.
@@ -29,9 +26,13 @@ pub use crate::transport::encode::BatchEntry;
 /// Cloning is a pure `Arc` bump — every publish/manage call leases a
 /// producer from the shared `WritePool` for the duration of a single
 /// `try_send`, so there is no per-clone producer to hand out or reclaim.
+///
+/// The connection closes with [`Client::close`], or when the last clone, the
+/// last [`SubscriptionHandle`] and the last [`CronHandle`](crate::CronHandle)
+/// are gone.
 #[derive(Clone)]
 pub struct Client {
-    pub(crate) inner: Arc<Inner>,
+    pub(crate) inner: Arc<Held>,
 }
 
 impl std::fmt::Debug for Client {
@@ -128,9 +129,8 @@ impl Client {
                 cfg.write_queue_capacity
             )));
         }
-        // heartbeat, ack, nack and session-replay each hold a lease for the
-        // client's lifetime, so publish/manage needs at least one slot beyond
-        // them or the first `acquire()` below fails.
+        // Heartbeat, both batchers and the control sender each hold a lease
+        // for the client's lifetime; publishes need at least one beyond them.
         const RESERVED_LEASES: usize = 4;
         if cfg.max_write_producers <= RESERVED_LEASES
             || cfg.max_write_producers > MAX_WRITE_PRODUCERS
@@ -148,86 +148,48 @@ impl Client {
         let (pool, consumer) =
             WritePool::new(cfg.max_write_producers, cfg.write_queue_capacity);
 
-        // Ack-batcher and nack-batcher channels (tokio mpsc — Sender is Clone + Sync).
-        let (ack_tx, ack_rx) = tokio::sync::mpsc::channel(cfg.ack_queue_capacity);
-        let (nack_tx, nack_rx) = tokio::sync::mpsc::channel(cfg.ack_queue_capacity);
-
-        let cancel = CancellationToken::new();
-
-        let inner = Arc::new(Inner {
-            cfg: cfg.clone(),
-            pool: Arc::clone(&pool),
-            pending: Arc::new(Pending::new()),
-            seq_alloc: SeqAllocator::new(),
-            sub_id_alloc: crate::state::seq::SubIdAllocator::new(),
-            cancel: cancel.clone(),
-            subscriptions: Arc::new(Subscriptions::new()),
-            ack_tx,
-            nack_tx,
-            last_pong_ns: AtomicU64::new(Inner::now_ns()),
-            metrics: Arc::new(crate::metrics::ClientMetrics::new()),
-            cron_state: crate::cron::CronState::new(),
-            session_cancel: std::sync::Mutex::new(None),
-            ackrel: Arc::new(crate::ackrel::AckRelay::new()),
-            ack_store,
-        });
-
         // Dedicated leases for the long-lived background tasks — carved out
-        // up front so they never contend with ad-hoc publish/manage leases.
-        let heartbeat_lease = pool
-            .acquire_control()
-            .expect("validated: max_write_producers > RESERVED_LEASES");
-        let ack_lease = pool
-            .acquire_control()
-            .expect("validated: max_write_producers > RESERVED_LEASES");
-        let nack_lease = pool
-            .acquire_control()
-            .expect("validated: max_write_producers > RESERVED_LEASES");
-        let session_replay_lease = pool
-            .acquire_control()
-            .expect("validated: max_write_producers > RESERVED_LEASES");
+        // up front so they never contend with ad-hoc publish leases.
+        let [beat_lease, ack_lease, nack_lease, control_lease]: [_; RESERVED_LEASES] =
+            std::array::from_fn(|_| {
+                pool.acquire_control()
+                    .expect("validated: max_write_producers > RESERVED_LEASES")
+            });
+        let (inner, inputs) = Inner::new(cfg, pool, ack_store);
 
-        // Heartbeat runs for the Client lifetime (not per-session) so it can
-        // hold a single dedicated lease across reconnects.
-        tokio::spawn(crate::conn::heartbeat::heartbeat_task(
-            Arc::clone(&inner),
-            cfg.keep_alive.clone(),
-            cancel.clone(),
-            heartbeat_lease,
-        ));
-
-        // Spawn the ack-batcher and nack-batcher — both live for the Client lifetime.
-        tokio::spawn(crate::consume::ack_batcher_task(
-            ack_rx,
-            Arc::clone(&inner),
-            cancel.clone(),
-            ack_lease,
-        ));
-        tokio::spawn(crate::consume::nack_batcher_task(
-            nack_rx,
-            Arc::clone(&inner),
-            cancel.clone(),
-            nack_lease,
-        ));
+        // They run for the client's lifetime, not per session, so each keeps
+        // its lease across reconnects.
+        let tasks = &inner.tasks;
+        tasks.spawn(heartbeat_task(Arc::clone(&inner), beat_lease));
+        tasks.spawn(ack_batcher_task(inputs.ack, Arc::clone(&inner), ack_lease));
+        tasks.spawn(nack_batcher_task(inputs.nack, Arc::clone(&inner), nack_lease));
+        tasks.spawn(control_sender_task(inputs.control, Arc::clone(&inner), control_lease));
 
         // Establish the first connection; background loop handles reconnects.
-        if let Err(e) = spawn_connection(consumer, Arc::clone(&inner), session_replay_lease).await {
+        if let Err(e) = spawn_connection(consumer, Arc::clone(&inner)).await {
             // The caller never receives a Client and so can never `close()` it.
-            // Cancel the background tasks (each holds an `Arc<Inner>`, which
-            // owns the store) and release the store's directory lock — without
-            // this, one transient dial failure would turn every subsequent
-            // connect attempt on that directory into `StoreError::Locked`.
-            inner.cancel.cancel();
+            // End the background tasks and release the store's directory
+            // lock — without this, one transient dial failure would turn every
+            // subsequent connect attempt on that directory into
+            // `StoreError::Locked`.
+            inner.shut_down();
             if let Some(store) = &inner.ack_store {
                 let _ = store.close();
             }
             return Err(e);
         }
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Arc::new(Held(inner)),
+        })
     }
 
-    /// Cancel every spawned task immediately.  Idempotent.
+    /// Close the connection. Idempotent, and returns at once.
+    ///
+    /// Every pending call and every `recv()` ends now. What was already
+    /// queued — publishes, acks, nacks — still goes out, for up to a second;
+    /// await [`Client::closed`] before leaving the process, or it is cut
+    /// short.
     ///
     /// If a durable ackstore is configured, its buffered records are flushed
     /// and the log is closed (final fsync) before returning.
@@ -235,11 +197,20 @@ impl Client {
         // Cancel the background tasks FIRST so the ack-batcher's periodic
         // `store.sync()` can't race a spurious call against a store we're
         // about to close, then do the final flush + close.
-        self.inner.cancel.cancel();
+        self.inner.close();
         if let Some(store) = &self.inner.ack_store {
-            let _ = store.sync();
-            let _ = store.close();
+            let flushed = store.sync().and_then(|()| store.close());
+            if let Err(e) = flushed {
+                tracing::error!(error = %e, "ackstore: the last records were not saved");
+            }
         }
+    }
+
+    /// Wait until the connection is over for good and its queues are flushed:
+    /// after [`Client::close`], a refused credential, or the last reconnect
+    /// attempt.
+    pub async fn closed(&self) {
+        self.inner.ended.cancelled().await;
     }
 
     // ── publish ───────────────────────────────────────────────────────────────
@@ -269,21 +240,7 @@ impl Client {
         msg_id: &[u8],
         payload: Bytes,
     ) -> Result<(), ClientError> {
-        let r = crate::publish::publish_async(
-            &self.inner.pool,
-            &self.inner.seq_alloc,
-            stream_id,
-            subject,
-            msg_id,
-            payload,
-        );
-        if r.is_ok() {
-            self.inner
-                .metrics
-                .publishes_sent
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        r
+        crate::publish::publish(&self.inner, stream_id, subject, msg_id, &payload)
     }
 
     #[inline]
@@ -293,7 +250,7 @@ impl Client {
         subject: &[u8],
         payload: &[u8],
     ) -> Result<(), ClientError> {
-        self.publish(stream_id, subject, Bytes::copy_from_slice(payload))
+        crate::publish::publish(&self.inner, stream_id, subject, &[], payload)
     }
 
     /// Publish and **wait for the broker's OK** (RepOk with first_seq).
@@ -323,11 +280,8 @@ impl Client {
         msg_id: &[u8],
         payload: Bytes,
     ) -> impl std::future::Future<Output = Result<Bytes, ClientError>> + Send {
-        crate::publish::publish_wait_async(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
-            self.inner.cfg.max_block,
+        crate::publish::publish_wait(
+            &self.inner,
             stream_id,
             subject,
             msg_id,
@@ -335,42 +289,29 @@ impl Client {
         )
     }
 
+    /// Fire-and-forget batch publish. More than
+    /// [`PUBLISH_BATCH_MAX`](crate::PUBLISH_BATCH_MAX) entries travel as
+    /// several frames, so an error can leave the first ones sent.
     pub fn publish_batch(
         &self,
         stream_id: u32,
         entries: &[BatchEntry<'_>],
     ) -> Result<(), ClientError> {
-        let r = crate::publish::publish_batch_async(
-            &self.inner.pool,
-            &self.inner.seq_alloc,
-            stream_id,
-            entries,
-        );
-        if r.is_ok() {
-            self.inner
-                .metrics
-                .publish_batch_entries
-                .fetch_add(entries.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        r
+        crate::publish::publish_batch(&self.inner, stream_id, entries)
     }
 
     /// Batch publish and wait for the broker's OK (RepOk with the batch's
     /// `first_seq`). "wait" = wait for acknowledgement, not a disk fsync — the
     /// stream's persistence policy decides what the OK guarantees.
+    ///
+    /// The OK covers every entry, however many frames they took. After an
+    /// error some may be stored: give the entries a `msg_id` to retry safely.
     pub fn publish_batch_wait(
         &self,
         stream_id: u32,
         entries: &[BatchEntry<'_>],
     ) -> impl std::future::Future<Output = Result<Bytes, ClientError>> + Send {
-        crate::publish::publish_batch_wait_async(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
-            self.inner.cfg.max_block,
-            stream_id,
-            entries,
-        )
+        crate::publish::publish_batch_wait(&self.inner, stream_id, entries)
     }
 
     // ── Deprecated `*_sync` aliases ─────────────────────────────────────────
@@ -426,16 +367,7 @@ impl Client {
         payload: Bytes,
         delay_ms: u64,
     ) -> impl std::future::Future<Output = Result<Bytes, ClientError>> + Send {
-        crate::publish::publish_delayed_async(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
-            self.inner.cfg.max_block,
-            stream_id,
-            subject,
-            payload,
-            delay_ms,
-        )
+        crate::publish::publish_delayed(&self.inner, stream_id, subject, payload, delay_ms)
     }
 
     /// Publish a message with a reply-to subject (request/reply RPC pattern).
@@ -453,11 +385,8 @@ impl Client {
         reply_to: &[u8],
         payload: Bytes,
     ) -> impl std::future::Future<Output = Result<Bytes, ClientError>> + Send {
-        crate::publish::publish_with_reply_async(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
-            self.inner.cfg.max_block,
+        crate::publish::publish_with_reply(
+            &self.inner,
             stream_id,
             subject,
             reply_to,
@@ -478,11 +407,8 @@ impl Client {
         msg_id: &[u8],
         payload: Bytes,
     ) -> impl std::future::Future<Output = Result<Bytes, ClientError>> + Send {
-        crate::publish::publish_with_reply_async(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
-            self.inner.cfg.max_block,
+        crate::publish::publish_with_reply(
+            &self.inner,
             stream_id,
             subject,
             reply_to,
@@ -506,16 +432,7 @@ impl Client {
         headers: &[(&[u8], &[u8])],
         payload: Bytes,
     ) -> impl std::future::Future<Output = Result<Bytes, ClientError>> + Send {
-        crate::publish::publish_with_headers_sync_async(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
-            self.inner.cfg.max_block,
-            stream_id,
-            subject,
-            headers,
-            payload,
-        )
+        crate::publish::publish_with_headers(&self.inner, stream_id, subject, headers, payload)
     }
 
     // ── subscribe ─────────────────────────────────────────────────────────────
@@ -747,9 +664,7 @@ impl Client {
         idempotency_window_ms: u32,
     ) -> Result<Bytes, ClientError> {
         crate::manage::create_stream(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             name,
             filter,
             max_msgs,
@@ -766,9 +681,7 @@ impl Client {
 
     pub async fn delete_stream(&self, name: &[u8]) -> Result<Bytes, ClientError> {
         crate::manage::delete_stream(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             name,
         )
         .await
@@ -776,9 +689,7 @@ impl Client {
 
     pub async fn get_stream(&self, name: &[u8]) -> Result<Bytes, ClientError> {
         crate::manage::get_stream(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             name,
         )
         .await
@@ -786,9 +697,7 @@ impl Client {
 
     pub async fn purge_stream(&self, name: &[u8]) -> Result<Bytes, ClientError> {
         crate::manage::purge_stream(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             name,
         )
         .await
@@ -796,9 +705,7 @@ impl Client {
 
     pub async fn drain_subject(&self, name: &[u8], subject: &[u8]) -> Result<Bytes, ClientError> {
         crate::manage::drain_subject(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             name,
             subject,
         )
@@ -813,9 +720,7 @@ impl Client {
     /// tombstoned.
     pub async fn delete_message(&self, name: &[u8], seq: u64) -> Result<Bytes, ClientError> {
         crate::manage::delete_message(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             name,
             seq,
         )
@@ -824,9 +729,7 @@ impl Client {
 
     pub async fn list_streams(&self, offset: u32, limit: u32) -> Result<Bytes, ClientError> {
         crate::manage::list_streams(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             offset,
             limit,
         )
@@ -911,9 +814,7 @@ impl Client {
         subject_limits: &[arbitro_proto::v2::manager::SubjectLimit<'_>],
     ) -> Result<Bytes, ClientError> {
         crate::manage::create_consumer(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             stream_id,
             name,
             group,
@@ -937,9 +838,7 @@ impl Client {
     /// deliveries if the id were ever recycled.
     pub async fn delete_consumer(&self, consumer_id: u32) -> Result<Bytes, ClientError> {
         let resp = crate::manage::delete_consumer(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             consumer_id,
         )
         .await?;
@@ -951,9 +850,7 @@ impl Client {
     /// stops dispatching until [`Client::resume_consumer`] is called.
     pub async fn pause_consumer(&self, consumer_id: u32) -> Result<Bytes, ClientError> {
         crate::manage::pause_consumer(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             consumer_id,
         )
         .await
@@ -962,9 +859,7 @@ impl Client {
     /// Resume delivery for a paused consumer (broker action `0x0507`).
     pub async fn resume_consumer(&self, consumer_id: u32) -> Result<Bytes, ClientError> {
         crate::manage::resume_consumer(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             consumer_id,
         )
         .await
@@ -972,9 +867,7 @@ impl Client {
 
     pub async fn get_consumer(&self, stream_id: u32, name: &[u8]) -> Result<Bytes, ClientError> {
         crate::manage::get_consumer(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             stream_id,
             name,
         )
@@ -988,9 +881,7 @@ impl Client {
         limit: u32,
     ) -> Result<Bytes, ClientError> {
         crate::manage::list_consumers(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             stream_id,
             offset,
             limit,
@@ -1121,9 +1012,7 @@ impl Client {
     /// per shard; cheap enough to poll from a dashboard.
     pub async fn get_pending(&self, consumer_id: u32) -> Result<u64, ClientError> {
         let resp = crate::manage::consumer_stats(
-            &self.inner.pool,
-            &self.inner.pending,
-            &self.inner.seq_alloc,
+            &self.inner,
             consumer_id,
         )
         .await?;
@@ -1169,11 +1058,7 @@ impl Client {
     /// the hot layer. `0` if nothing is pending.
     #[inline]
     pub fn oldest_pending_age_ms(&self) -> u64 {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        self.inner.ackrel.oldest_pending_age_ms(now_ms)
+        self.inner.ackrel.oldest_pending_age_ms(Inner::unix_ms())
     }
 
     // ── Cron scheduling ────────────────────────────────────────────────

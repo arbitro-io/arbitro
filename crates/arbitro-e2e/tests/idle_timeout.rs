@@ -10,7 +10,11 @@ mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
 use arbitro_client_tokio::{ClientConfig, ReconnectPolicy};
+use arbitro_proto::v2::header::HEADER_SIZE;
+use arbitro_proto::v2::ingress::hello::{HelloFrame, Role};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zerocopy::IntoBytes;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 // Sweep frequently relative to idle_timeout so eviction happens close to
@@ -31,54 +35,32 @@ fn no_reconnect_config(addr: &str) -> ClientConfig {
     }
 }
 
+/// A peer that leaves the broker's Pings unanswered is gone for all the broker
+/// knows. The client library answers them, so this one is a bare socket.
 #[tokio::test(flavor = "multi_thread")]
-async fn idle_client_disconnected_active_client_stays_connected() {
+async fn a_peer_that_answers_no_ping_is_disconnected() {
     let mut server = TestServerBuilder::new()
         .idle_timeout(IDLE_TIMEOUT)
         .keepalive_interval(KEEPALIVE_INTERVAL)
         .spawn()
         .await;
+    let mut silent = tokio::net::TcpStream::connect(&server.addr).await.unwrap();
+    let hello = HelloFrame::new(Role::Client);
+    silent.write_all(hello.as_bytes()).await.unwrap();
 
-    let idle_client = server
-        .connect_with_config(no_reconnect_config(&server.addr))
-        .await;
-    let active_client = server
-        .connect_with_config(no_reconnect_config(&server.addr))
-        .await;
-
-    // Touch both once at t=0 via a real request (registry.touch runs on
-    // every dispatched frame), then let the idle client go completely
-    // silent while the active client keeps sending well within the
-    // idle window.
-    idle_client.list_streams(0, 10).await.unwrap();
-    active_client.list_streams(0, 10).await.unwrap();
-
-    let deadline = tokio::time::Instant::now() + IDLE_TIMEOUT + Duration::from_secs(3);
-    let mut active_pings = 0u32;
-    while tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        active_client
-            .list_streams(0, 10)
-            .await
-            .expect("active client must stay connected while it keeps sending requests");
-        active_pings += 1;
-    }
-    assert!(active_pings > 0, "test did not exercise the active client");
-
-    // The idle client has now been silent for well over IDLE_TIMEOUT —
-    // the next request must fail because the server evicted it.
-    // On some platforms (WSL) the TCP close isn't propagated promptly,
-    // so a timeout is also valid evidence of eviction.
-    let idle_result =
-        tokio::time::timeout(Duration::from_secs(3), idle_client.list_streams(0, 10)).await;
-    match idle_result {
-        Err(_timeout) => {} // no response — server evicted (WSL)
-        Ok(Err(_)) => {}    // error — server evicted (native)
-        Ok(Ok(_)) => panic!(
-            "idle client should have been disconnected after {:?} of inactivity",
-            IDLE_TIMEOUT
-        ),
-    }
+    let connected = tokio::time::Instant::now();
+    let mut pings = 0;
+    let hung_up = async {
+        let mut frame = [0u8; HEADER_SIZE];
+        while silent.read_exact(&mut frame).await.is_ok() {
+            pings += 1;
+        }
+    };
+    tokio::time::timeout(IDLE_TIMEOUT + Duration::from_secs(2), hung_up)
+        .await
+        .expect("still connected long after the idle timeout");
+    assert!(connected.elapsed() >= IDLE_TIMEOUT, "evicted before its time");
+    assert!(pings > 0, "evicted without being asked");
 
     server.shutdown().await;
 }

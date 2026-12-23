@@ -27,8 +27,8 @@
 //! Everything outbound funnels into one fan-in channel and one writer task,
 //! but not everything wants the same ring depth. Publishes are bursty and
 //! want a deep ring; the four long-lived control tasks — heartbeat, the ack
-//! and nack batchers, session replay — send a frame at a time and would waste
-//! a deep one.
+//! and nack batchers, the control sender — send a frame at a time and would
+//! waste a deep one.
 //!
 //! [`MpscLazy`] makes that a runtime choice: depth is picked per producer at
 //! claim time and the slot array is allocated on the first claim, so an
@@ -53,8 +53,8 @@ pub const WRITE_QUEUE_CAP: usize = 4096;
 
 /// Depth of a control producer's ring, in frames.
 ///
-/// Heartbeat, the ack and nack batchers and session replay each hold a lease
-/// for the life of the connection and send one frame at a time. A deep ring
+/// Heartbeat, the ack and nack batchers and the control sender each hold a
+/// lease for the life of the client and send one frame at a time. A deep ring
 /// would buy them nothing: if the writer task is so far behind that 64 control
 /// frames are outstanding, 4096 would only defer the same problem.
 pub const CONTROL_QUEUE_CAP: usize = 64;
@@ -157,6 +157,17 @@ pub enum WriteFrame {
 }
 
 impl WriteFrame {
+    /// Store a fixed-size wire struct inline. Refuses to compile for one
+    /// that does not fit.
+    #[inline]
+    pub(crate) fn inline<F: zerocopy::IntoBytes + zerocopy::Immutable>(frame: &F) -> Self {
+        const { assert!(size_of::<F>() <= INLINE_CAP) };
+        let bytes = frame.as_bytes();
+        let mut data = [0u8; INLINE_CAP];
+        data[..bytes.len()].copy_from_slice(bytes);
+        WriteFrame::Inline(data, bytes.len() as u16)
+    }
+
     /// Returns the wire bytes to write, regardless of variant.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {

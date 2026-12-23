@@ -1,7 +1,5 @@
-//! Client configuration — connection target, reconnect policy, heartbeat.
-//!
-//! Values mirror `arbitro-client::ClientConfig` defaults. Fields will be
-//! consumed by `conn::session` (Step 4) and `conn::reconnect` (Step 4).
+//! Client configuration — connection target, limits, reconnect policy,
+//! heartbeat.
 
 use std::time::Duration;
 
@@ -20,16 +18,17 @@ pub struct ClientConfig {
     /// [`Client::connect`](crate::Client::connect) rejects anything else.
     ///
     /// The four long-lived control tasks (heartbeat, the ack and nack
-    /// batchers, session replay) do not use this depth; they take
+    /// batchers, the control sender) do not use this depth; they take
     /// [`CONTROL_QUEUE_CAP`](crate::transport::frame::CONTROL_QUEUE_CAP)
     /// instead, so raising this does not multiply their memory too.
     pub write_queue_capacity: usize,
 
     /// How many producers may hold a lease at once — one ring each.
     ///
-    /// Four are reserved for the control tasks; the rest serve publish and
-    /// manage calls, and an exhausted pool surfaces as
+    /// Four are reserved for the control tasks; the rest serve publishes, and
+    /// a fire-and-forget one that finds none free gets
     /// [`ClientError::PoolExhausted`](crate::ClientError::PoolExhausted).
+    /// Calls that await a reply never do.
     ///
     /// Rings are allocated on first claim rather than at connect, so an
     /// unclaimed producer slot costs a five-cache-line skeleton instead of
@@ -46,10 +45,32 @@ pub struct ClientConfig {
     /// and the caller decides.
     pub max_block: Duration,
 
-    /// Depth of the ack and nack batcher channels, in commands.
+    /// How long a call that awaits a broker reply waits for it before giving
+    /// up with [`ClientError::Timeout`](crate::ClientError::Timeout).
+    ///
+    /// The broker may still have executed the request: a timeout says the
+    /// answer did not arrive, not that the work was not done.
+    pub request_timeout: Duration,
+
+    /// How long one attempt to reach the broker may take, TLS included,
+    /// before it counts as failed with
+    /// [`ClientError::Timeout`](crate::ClientError::Timeout).
+    pub connect_timeout: Duration,
+
+    /// Payload bytes the subscriptions may hold between them before the
+    /// client stops reading from the socket, which pushes back on the broker.
+    ///
+    /// A subscription on its own counts as full at 4096 messages. The client
+    /// goes on reading past that while another one has room, so that a slow
+    /// one does not starve its siblings; this is where that ends.
+    pub max_buffered_bytes: usize,
+
+    /// Depth of the ack batcher channel, in commands.
     ///
     /// When full, an ack falls back to the deferred hot tier (`ackrel`) and a
     /// sweep retries it, so a small value costs latency, not correctness.
+    /// Nacks do not count: nothing else keeps them, so their queue is not
+    /// bounded.
     pub ack_queue_capacity: usize,
     /// TTL for hot-tier deferred acks before the sweep drops them unpersisted.
     pub ack_pending_ttl: Duration,
@@ -117,6 +138,9 @@ impl Default for ClientConfig {
             write_queue_capacity: crate::transport::frame::WRITE_QUEUE_CAP,
             max_write_producers: 16,
             max_block: crate::publish::DEFAULT_MAX_BLOCK,
+            request_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(10),
+            max_buffered_bytes: 64 * 1024 * 1024,
             ack_queue_capacity: 4096,
             ack_pending_ttl: Duration::from_secs(24 * 3600),
             ack_store: None,

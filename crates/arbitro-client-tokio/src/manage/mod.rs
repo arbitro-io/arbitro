@@ -1,25 +1,14 @@
-//! Stream / consumer admin API.
-//!
-//! Each call:
-//! 1. allocates a new `seq`,
-//! 2. registers a `Pending` slot,
-//! 3. encodes the v2 manager frame,
-//! 4. enqueues it to the writer,
-//! 5. awaits the broker reply.
+//! Stream / consumer admin API: one round-trip each, through
+//! [`Inner::request`].
 //!
 //! Reply payloads are returned as raw `Bytes`; higher-level decoders
 //! (StreamInfo etc.) live in the engine crate and can be applied by
 //! callers as needed.
 
-use std::sync::Arc;
-
-use bytes::Bytes;
-
 pub use arbitro_proto::v2::manager::SubjectLimit;
 
-use crate::error::ClientError;
-use crate::state::pending::Pending;
-use crate::state::seq::SeqAllocator;
+use crate::error::RequestResult;
+use crate::state::Inner;
 use crate::transport::encode::{
     encode_consumer_stats_v2, encode_create_consumer_v2, encode_create_stream_v2,
     encode_delete_consumer_v2, encode_delete_message_v2, encode_delete_stream_v2,
@@ -27,32 +16,10 @@ use crate::transport::encode::{
     encode_list_consumers_v2, encode_list_streams_v2, encode_pause_consumer_v2,
     encode_purge_stream_v2, encode_resume_consumer_v2,
 };
-use crate::transport::frame::WriteFrame;
-use crate::transport::frame::WritePool;
-
-#[inline]
-async fn request(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq: u64,
-    body: Bytes,
-) -> Result<Bytes, ClientError> {
-    let rx = pending.register(seq);
-    if let Err(e) = crate::publish::enqueue(pool, WriteFrame::Mono(body)) {
-        pending.cancel(seq); // leak-guard: see F3
-        return Err(e);
-    }
-    rx.recv_async()
-        .await
-        .map_err(|_| ClientError::ChannelClosed)
-        .and_then(|r| r)
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_stream(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
+    inner: &Inner,
     name: &[u8],
     filter: &[u8],
     max_msgs: u64,
@@ -63,9 +30,9 @@ pub(crate) async fn create_stream(
     retention: u8,
     discard: u8,
     idempotency_window_ms: u32,
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    let buf = encode_create_stream_v2(
+) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_create_stream_v2(
         seq,
         name,
         filter,
@@ -78,95 +45,45 @@ pub(crate) async fn create_stream(
         discard,
         idempotency_window_ms,
     );
-    request(pool, pending, seq, buf).await
+    inner.request(seq, frame).await
 }
 
-pub(crate) async fn delete_stream(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    name: &[u8],
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(pool, pending, seq, encode_delete_stream_v2(seq, name)).await
+pub(crate) async fn delete_stream(inner: &Inner, name: &[u8]) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    inner.request(seq, encode_delete_stream_v2(seq, name)).await
 }
 
-pub(crate) async fn get_stream(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    name: &[u8],
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(pool, pending, seq, encode_get_stream_v2(seq, name)).await
+pub(crate) async fn get_stream(inner: &Inner, name: &[u8]) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    inner.request(seq, encode_get_stream_v2(seq, name)).await
 }
 
-pub(crate) async fn purge_stream(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    name: &[u8],
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(pool, pending, seq, encode_purge_stream_v2(seq, name)).await
+pub(crate) async fn purge_stream(inner: &Inner, name: &[u8]) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    inner.request(seq, encode_purge_stream_v2(seq, name)).await
 }
 
-pub(crate) async fn drain_subject(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    name: &[u8],
-    subject: &[u8],
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(
-        pool,
-        pending,
-        seq,
-        encode_drain_subject_v2(seq, name, subject),
-    )
-    .await
+pub(crate) async fn drain_subject(inner: &Inner, name: &[u8], subject: &[u8]) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_drain_subject_v2(seq, name, subject);
+    inner.request(seq, frame).await
 }
 
-pub(crate) async fn delete_message(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    name: &[u8],
-    msg_seq: u64,
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(
-        pool,
-        pending,
-        seq,
-        encode_delete_message_v2(seq, name, msg_seq),
-    )
-    .await
+pub(crate) async fn delete_message(inner: &Inner, name: &[u8], msg_seq: u64) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_delete_message_v2(seq, name, msg_seq);
+    inner.request(seq, frame).await
 }
 
-pub(crate) async fn list_streams(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    offset: u32,
-    limit: u32,
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(
-        pool,
-        pending,
-        seq,
-        encode_list_streams_v2(seq, offset, limit),
-    )
-    .await
+pub(crate) async fn list_streams(inner: &Inner, offset: u32, limit: u32) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_list_streams_v2(seq, offset, limit);
+    inner.request(seq, frame).await
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_consumer(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
+    inner: &Inner,
     stream_id: u32,
     name: &[u8],
     group: &[u8],
@@ -178,9 +95,9 @@ pub(crate) async fn create_consumer(
     ack_wait_ms: u32,
     start_seq: u64,
     subject_limits: &[SubjectLimit<'_>],
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    let buf = encode_create_consumer_v2(
+) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_create_consumer_v2(
         seq,
         stream_id,
         name,
@@ -194,104 +111,46 @@ pub(crate) async fn create_consumer(
         start_seq,
         subject_limits,
     );
-    request(pool, pending, seq, buf).await
+    inner.request(seq, frame).await
 }
 
-pub(crate) async fn delete_consumer(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    consumer_id: u32,
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(
-        pool,
-        pending,
-        seq,
-        encode_delete_consumer_v2(seq, consumer_id),
-    )
-    .await
+pub(crate) async fn delete_consumer(inner: &Inner, consumer_id: u32) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_delete_consumer_v2(seq, consumer_id);
+    inner.request(seq, frame).await
 }
 
-pub(crate) async fn consumer_stats(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    consumer_id: u32,
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(
-        pool,
-        pending,
-        seq,
-        encode_consumer_stats_v2(seq, consumer_id),
-    )
-    .await
+pub(crate) async fn consumer_stats(inner: &Inner, consumer_id: u32) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_consumer_stats_v2(seq, consumer_id);
+    inner.request(seq, frame).await
 }
 
-pub(crate) async fn pause_consumer(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    consumer_id: u32,
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(
-        pool,
-        pending,
-        seq,
-        encode_pause_consumer_v2(seq, consumer_id),
-    )
-    .await
+pub(crate) async fn pause_consumer(inner: &Inner, consumer_id: u32) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_pause_consumer_v2(seq, consumer_id);
+    inner.request(seq, frame).await
 }
 
-pub(crate) async fn resume_consumer(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    consumer_id: u32,
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(
-        pool,
-        pending,
-        seq,
-        encode_resume_consumer_v2(seq, consumer_id),
-    )
-    .await
+pub(crate) async fn resume_consumer(inner: &Inner, consumer_id: u32) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_resume_consumer_v2(seq, consumer_id);
+    inner.request(seq, frame).await
 }
 
-pub(crate) async fn get_consumer(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
-    stream_id: u32,
-    name: &[u8],
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(
-        pool,
-        pending,
-        seq,
-        encode_get_consumer_v2(seq, stream_id, name),
-    )
-    .await
+pub(crate) async fn get_consumer(inner: &Inner, stream_id: u32, name: &[u8]) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_get_consumer_v2(seq, stream_id, name);
+    inner.request(seq, frame).await
 }
 
 pub(crate) async fn list_consumers(
-    pool: &Arc<WritePool>,
-    pending: &Pending,
-    seq_alloc: &SeqAllocator,
+    inner: &Inner,
     stream_id: u32,
     offset: u32,
     limit: u32,
-) -> Result<Bytes, ClientError> {
-    let seq = seq_alloc.next();
-    request(
-        pool,
-        pending,
-        seq,
-        encode_list_consumers_v2(seq, stream_id, offset, limit),
-    )
-    .await
+) -> RequestResult {
+    let seq = inner.seq_alloc.next();
+    let frame = encode_list_consumers_v2(seq, stream_id, offset, limit);
+    inner.request(seq, frame).await
 }

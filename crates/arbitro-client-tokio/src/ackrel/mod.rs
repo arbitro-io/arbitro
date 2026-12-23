@@ -5,6 +5,7 @@
 //! Redelivery dedup now lives in the durable [`crate::ackstore`] WAL, which
 //! replaced both the old in-memory `SeenCache` and the SQLite cold tier.
 
+pub(crate) mod broker;
 pub(crate) mod pending;
 
 use std::sync::atomic::Ordering;

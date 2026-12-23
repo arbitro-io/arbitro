@@ -1,8 +1,6 @@
-//! Connection orchestration — `ConnState` machine, dial → handshake →
-//! resub → run → teardown. Implementations land in Step 4 of the plan.
+//! Connection orchestration — dial → handshake → replay → run → teardown.
 
-#![allow(dead_code)]
-
+pub(crate) mod dial;
 pub(crate) mod heartbeat;
 pub(crate) mod reconnect;
 pub(crate) mod session;

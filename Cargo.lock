@@ -101,6 +101,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-uring",
+ "tokio-util",
  "zerocopy",
 ]
 
