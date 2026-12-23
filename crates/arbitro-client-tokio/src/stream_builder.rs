@@ -22,8 +22,8 @@
 //!   never enforces — name is a non-empty identifier of at most 255 bytes,
 //!   filter is required, at least one replica — are checked here. Violations
 //!   surface as [`ClientError::InvalidConfig`] with no round-trip.
-//! - Ends in [`Self::create`] (fails if the stream exists) or
-//!   [`Self::upsert`] (creates, or succeeds if an identical one is there).
+//! - Ends in [`StreamBuilder::create`], or in [`StreamBuilder::upsert`],
+//!   which also tells whether the stream is new.
 //!
 //! Example:
 //!
@@ -156,8 +156,7 @@ impl<'a> StreamBuilder<'a> {
 
     /// Create the stream. Returns its `stream_id`.
     ///
-    /// Fails if a stream with this name already exists — use
-    /// [`Self::upsert`] when that is acceptable.
+    /// One that is already there with the same filter gets these limits.
     pub async fn create(self, client: &Client) -> Result<u32, ClientError> {
         self.validate()?;
 
@@ -179,8 +178,7 @@ impl<'a> StreamBuilder<'a> {
         Ok(number_in(&resp)? as u32)
     }
 
-    /// Create the stream, or succeed if one with this configuration is
-    /// already there. Returns `true` when this call created it.
+    /// Like [`Self::create`]. Returns `true` when there was no such stream.
     pub async fn upsert(self, client: &Client) -> Result<bool, ClientError> {
         self.validate()?;
 

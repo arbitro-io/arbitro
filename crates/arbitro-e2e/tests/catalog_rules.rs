@@ -4,16 +4,11 @@
 //! and every subject a subscription can see must lie inside its consumer's.
 //! Siblings never overlap: two streams cannot claim the same slice, and a
 //! consumer cannot nest under another consumer on the same stream.
-//!
-//! Only B1 is enforced today (93c08b0). The rest are red on purpose: each
-//! one names a rule the broker accepts silently, which is the failure mode
-//! worth pinning — a consumer that exists, reports success, and quietly
-//! receives the wrong traffic.
 
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::Client;
+use arbitro_client_tokio::{Client, ClientError, StreamBuilder};
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -53,10 +48,6 @@ async fn drain_subjects(sub: &mut arbitro_client_tokio::SubscriptionHandle) -> V
 
 /// S1 — a name identifies one stream, so a second create under the same
 /// name with a DIFFERENT filter must not be waved through.
-///
-/// `handle_create_stream` returns `ok` for both new and existing, so the
-/// `StreamAlreadyExists` arm in `v2_create_stream` is unreachable: the
-/// second create replies RepOk and the new filter is dropped in silence.
 #[tokio::test(flavor = "multi_thread")]
 async fn recreating_a_stream_with_a_different_filter_is_rejected() {
     let mut server = TestServerBuilder::new().spawn().await;
@@ -113,8 +104,7 @@ async fn a_stream_filter_may_not_be_global() {
 }
 
 /// S3 — two streams claiming the same slice makes "which stream owns this
-/// subject" undecidable. `subjects_overlap()` already answers this and has
-/// 24 assertions behind it; nothing calls it.
+/// subject" undecidable.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_streams_may_not_claim_the_same_filter() {
     let mut server = TestServerBuilder::new().spawn().await;
@@ -311,6 +301,37 @@ async fn subscribe_validates_against_stream_and_consumer_together() {
     );
 }
 
+// ── Upsert ───────────────────────────────────────────────────────────────
+
+async fn upsert_consumer(client: &Client, stream: u32, name: &[u8]) -> Result<bool, ClientError> {
+    client.upsert_consumer(stream, name, name, b"", 100, 1, 0, 0, 30_000, 0).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upsert_tells_whether_it_was_new() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let orders = || StreamBuilder::new(b"orders").filter(b"orders.>");
+    assert!(orders().upsert(&client).await.unwrap());
+    assert!(!orders().upsert(&client).await.unwrap());
+
+    let stream = make_stream(&client, b"orders", b"orders.>").await;
+    assert!(upsert_consumer(&client, stream, b"reader").await.unwrap());
+    assert!(!upsert_consumer(&client, stream, b"reader").await.unwrap());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upsert_that_is_refused_is_not_taken_for_one_that_exists() {
+    let mut server = TestServerBuilder::new().max_consumers_per_conn(1).spawn().await;
+    let client = server.connect().await;
+    let stream = make_stream(&client, b"orders", b"orders.>").await;
+    upsert_consumer(&client, stream, b"first").await.unwrap();
+    let second = upsert_consumer(&client, stream, b"second").await;
+    assert!(second.is_err(), "{second:?}, and there is no such consumer");
+    server.shutdown().await;
+}
+
 // ── The verdict must reach the client intact ─────────────────────────────
 //
 // Every rule above pins only THAT a creation was refused. The code carrying
@@ -321,10 +342,7 @@ async fn subscribe_validates_against_stream_and_consumer_together() {
 //
 // These pin the code itself, so the mapping cannot collapse again.
 
-async fn rejection_code(
-    result: Result<Bytes, arbitro_client_tokio::ClientError>,
-) -> u16 {
-    use arbitro_client_tokio::ClientError;
+async fn rejection_code(result: Result<Bytes, ClientError>) -> u16 {
     match result {
         Err(ClientError::Broker { code }) => code.as_u16(),
         other => panic!("expected a broker rejection, got {other:?}"),

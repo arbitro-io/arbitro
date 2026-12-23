@@ -503,9 +503,9 @@ impl Client {
     ///
     /// Identical to [`Client::subscribe`], but resolves an [`ackstore`] slot
     /// so that after a restart an already-processed message is recognized and
-    /// re-acked instead of re-delivered to your handler. Requires the client
-    /// to have been created with [`Client::connect_with_ackstore`]; without a
-    /// store, this behaves exactly like `subscribe` (no dedup).
+    /// re-acked instead of re-delivered to your handler. Without
+    /// [`ClientConfig::ack_store`] or [`Client::connect_with_ackstore`] this
+    /// behaves exactly like `subscribe` (no dedup).
     ///
     /// The names MUST match those used to create the stream and consumer — the
     /// numeric `consumer_id` is ephemeral (it changes on delete+recreate) and
@@ -928,10 +928,9 @@ impl Client {
         }
     }
 
-    /// L13: create-or-return-existing variant of `create_stream`. Returns
-    /// `Ok(true)` when the stream was freshly created, `Ok(false)` when an
-    /// existing definition was returned. `StreamAlreadyExists` is treated
-    /// as the idempotent path.
+    /// L13: [`Client::create_stream`] that tells whether the stream is new.
+    /// `Ok(false)`: it was there, and now has these limits. Two that create it
+    /// at the same moment may both be told `true`.
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_stream(
         &self,
@@ -946,32 +945,27 @@ impl Client {
         discard: u8,
         idempotency_window_ms: u32,
     ) -> Result<bool, ClientError> {
-        match self
-            .create_stream(
-                name,
-                filter,
-                max_msgs,
-                max_bytes,
-                max_age_secs,
-                replicas,
-                journal_kind,
-                retention,
-                discard,
-                idempotency_window_ms,
-            )
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(ClientError::Broker {
-                code: arbitro_proto::error::ErrorCode::StreamAlreadyExists,
-            }) => Ok(false),
-            Err(e) => Err(e),
-        }
+        let new = !self.stream_exists(name).await?;
+        self.create_stream(
+            name,
+            filter,
+            max_msgs,
+            max_bytes,
+            max_age_secs,
+            replicas,
+            journal_kind,
+            retention,
+            discard,
+            idempotency_window_ms,
+        )
+        .await?;
+        Ok(new)
     }
 
-    /// L13: create-or-return-existing variant of `create_consumer`. Same
-    /// `Ok(true)`/`Ok(false)` semantics as `upsert_stream`. Treats
-    /// `ConsumerAlreadyExists` as the idempotent path.
+    /// L13: [`Client::create_consumer`] that tells whether the consumer is
+    /// new. `Ok(false)`: it was there with this very configuration. With
+    /// another one it stays as it is, and the answer is
+    /// `InvalidConsumerConfig`.
     ///
     /// Like [`Client::create_consumer`], `group` is passed through
     /// verbatim and must be non-empty.
@@ -989,27 +983,21 @@ impl Client {
         ack_wait_ms: u32,
         start_seq: u64,
     ) -> Result<bool, ClientError> {
-        match self
-            .create_consumer(
-                stream_id,
-                name,
-                group,
-                subject,
-                max_inflight,
-                ack_policy,
-                deliver_policy,
-                deliver_mode,
-                ack_wait_ms,
-                start_seq,
-            )
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(ClientError::Broker {
-                code: arbitro_proto::error::ErrorCode::ConsumerAlreadyExists,
-            }) => Ok(false),
-            Err(e) => Err(e),
-        }
+        let new = !self.consumer_exists(stream_id, name).await?;
+        self.create_consumer(
+            stream_id,
+            name,
+            group,
+            subject,
+            max_inflight,
+            ack_policy,
+            deliver_policy,
+            deliver_mode,
+            ack_wait_ms,
+            start_seq,
+        )
+        .await?;
+        Ok(new)
     }
 
     /// Live pending-ack count for one consumer (broker round-trip).
