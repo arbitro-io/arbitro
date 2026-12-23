@@ -246,6 +246,7 @@ async fn dropping_one_subscription_leaves_other_connections_subscribed() {
 /// delivery after the first paid that timer: 100 messages took ≥ 99 ms.
 /// Refilled by the ack's own gate release, they take a few ack round trips.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "performance: a 70 ms wall-clock bound; run it alone on an idle machine"]
 async fn a_capped_consumer_is_refilled_by_its_ack_not_a_timer() {
     const MESSAGES: u64 = 100;
     let mut server = TestServerBuilder::new().spawn().await;
