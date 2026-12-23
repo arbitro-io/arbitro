@@ -21,6 +21,7 @@ use arbitro_proto::wire::cron::{
     decode_cron_fire, encode_create_cron, encode_cron_ack, encode_delete_cron, CreateCronBody,
 };
 
+use crate::client::Client;
 use crate::error::ClientError;
 use crate::state::{Held, Inner};
 
@@ -133,7 +134,7 @@ impl Drop for Unconfirmed<'_> {
 /// ```
 #[derive(Debug)]
 pub struct CronBuilder<'a> {
-    client: &'a crate::client::Client,
+    client: &'a Client,
     name: Bytes,
     every: Option<String>,
     tz: Option<String>,
@@ -141,8 +142,15 @@ pub struct CronBuilder<'a> {
     overlap: bool,
 }
 
+impl Client {
+    /// Start building a cron job, see [`CronBuilder`].
+    pub fn cron<'a>(&'a self, name: &[u8]) -> CronBuilder<'a> {
+        CronBuilder::new(self, name)
+    }
+}
+
 impl<'a> CronBuilder<'a> {
-    pub(crate) fn new(client: &'a crate::client::Client, name: &[u8]) -> Self {
+    fn new(client: &'a Client, name: &[u8]) -> Self {
         Self {
             client,
             name: Bytes::copy_from_slice(name),

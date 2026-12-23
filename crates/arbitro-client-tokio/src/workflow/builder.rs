@@ -63,8 +63,15 @@ impl std::fmt::Debug for WorkflowBuilder {
     }
 }
 
+impl Client {
+    /// Start building a workflow, see [`workflow`](crate::workflow).
+    pub fn workflow(&self, name: &[u8]) -> WorkflowBuilder {
+        WorkflowBuilder::new(self.clone(), name)
+    }
+}
+
 impl WorkflowBuilder {
-    pub(crate) fn new(client: Client, name: &[u8]) -> Self {
+    fn new(client: Client, name: &[u8]) -> Self {
         Self {
             client,
             name: name.to_vec(),

@@ -1,28 +1,81 @@
-//! Tuning knobs for [`Client::queue_subscribe_with`].
-//!
-//! [`QueueOptions`] is a plain value, not a consuming builder: you can store
-//! it, reuse it across several queues, or assemble it conditionally —
-//!
-//! ```ignore
-//! let mut opts = QueueOptions::new().filter(b"orders.>");
-//! if slow_worker { opts = opts.ack_wait_ms(120_000); }
-//! if low_memory  { opts = opts.max_inflight(10); }
-//! client.queue_subscribe_with(stream_id, b"workers", opts).await?;
-//! ```
-//!
-//! Every field already carries a sane default, so there is no
-//! `..Default::default()` tail to write and nothing to fill in for the
-//! common case.
-//!
-//! [`AckPolicy`] is deliberately absent: a work queue is always
-//! `AckPolicy::Explicit`. Allowing `None` here would let a caller build a
-//! queue that silently drops jobs when a worker dies, which is the one thing
-//! a queue exists to prevent.
-//!
-//! [`Client::queue_subscribe_with`]: crate::Client::queue_subscribe_with
-//! [`AckPolicy`]: arbitro_proto::config::AckPolicy
+//! A work queue in one call: [`Client::queue_subscribe`].
 
-use arbitro_proto::config::DeliverPolicy;
+use arbitro_proto::config::{AckPolicy, DeliverMode, DeliverPolicy};
+use arbitro_proto::v2::manager::SubjectLimit;
+
+use crate::client::Client;
+use crate::consume::SubscriptionHandle;
+use crate::error::ClientError;
+use crate::manage::number_in;
+
+impl Client {
+    /// Join the work queue `queue` of a stream. Each message goes to one of
+    /// those that joined.
+    ///
+    /// ```ignore
+    /// // In as many workers as you like:
+    /// let mut sub = client.queue_subscribe(stream_id, b"workers", b"orders.>").await?;
+    /// while let Some(msg) = sub.recv().await {
+    ///     handle(&msg);
+    ///     msg.ack();
+    /// }
+    /// ```
+    ///
+    /// The queue is a consumer with this name and this group, created by the
+    /// first that joins. It outlives its workers and the broker: what one took
+    /// and did not ack goes to another. Each queue of a stream gets every
+    /// message.
+    pub async fn queue_subscribe(
+        &self,
+        stream_id: u32,
+        queue: &[u8],
+        filter: &[u8],
+    ) -> Result<SubscriptionHandle, ClientError> {
+        self.queue_subscribe_with(stream_id, queue, QueueOptions::new().filter(filter))
+            .await
+    }
+
+    /// [`Client::queue_subscribe`] with [`QueueOptions`].
+    pub async fn queue_subscribe_with(
+        &self,
+        stream_id: u32,
+        queue: &[u8],
+        opts: QueueOptions,
+    ) -> Result<SubscriptionHandle, ClientError> {
+        if queue.is_empty() {
+            return Err(ClientError::InvalidConfig(
+                "a work queue needs a name".into(),
+            ));
+        }
+        let limits: Vec<_> = opts
+            .subject_limits
+            .iter()
+            .map(|(pattern, limit)| SubjectLimit {
+                pattern,
+                limit: *limit,
+            })
+            .collect();
+        let reply = self
+            .create_consumer_with_limits(
+                stream_id,
+                queue,
+                queue,
+                // Workers of one queue may listen to different subjects, so
+                // the filter goes with the subscription.
+                b"",
+                opts.max_inflight,
+                AckPolicy::Explicit as u8,
+                opts.deliver_policy as u8,
+                DeliverMode::Queue as u8,
+                opts.ack_wait_ms,
+                opts.start_seq,
+                &limits,
+            )
+            .await?;
+        let consumer_id = number_in(&reply)? as u32;
+        self.subscribe(stream_id, consumer_id, &opts.filter).await
+    }
+}
 
 /// Optional settings for a durable work queue. Start from
 /// [`QueueOptions::new`] and set only what you need.

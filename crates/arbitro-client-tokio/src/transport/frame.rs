@@ -1,12 +1,9 @@
 //! `WriteFrame` — work item for the single-writer task — and the pool of
 //! producer rings that feed it.
 //!
-//! Three frame variants cover every outbound shape:
-//! - `Inline`   : frame ≤ `INLINE_CAP` bytes stored inline in the ring slot —
-//!                **zero heap allocation** on the producer hot path.
-//! - `Mono`     : pre-encoded `Bytes` for frames that exceed `INLINE_CAP`
-//!                (admin / ack / sub / hello / large pub).
-//! - `PubBatch` : single contiguous `Bytes` (batch pub).
+//! - `Inline`: up to `INLINE_CAP` bytes, in the ring slot itself. No
+//!   allocation on the hot path of a publish.
+//! - `Mono`: longer ones, as pre-encoded `Bytes`.
 //!
 //! ## Why `Inline`?
 //!
@@ -58,12 +55,11 @@ pub const WRITE_QUEUE_CAP: usize = 4096;
 /// only defer the same problem.
 pub const CONTROL_QUEUE_CAP: usize = 64;
 
-/// Max concurrent producers — i.e. max simultaneous `Client` clones plus the
-/// long-lived control leases.
-///
-/// Rings are allocated on first claim, so an unused producer slot costs its
-/// skeleton (five cache lines) rather than its slots. Raising this is cheap
-/// in a way it was not when every ring was preallocated at connect.
+/// The heartbeat and the sender hold a producer each. Publishes share the rest.
+pub(crate) const CONTROL_LEASES: usize = 2;
+
+/// Most producers there can be, publishes at the same moment and the control
+/// leases. An unused one costs its skeleton of five cache lines.
 pub(crate) const MAX_WRITE_PRODUCERS: usize = MAX_LAZY_PRODUCERS;
 
 /// Receiving end drained by the single writer task.
@@ -138,8 +134,6 @@ pub enum WriteFrame {
     Inline([u8; INLINE_CAP], u16),
     /// Pre-encoded heap buffer for frames that exceed `INLINE_CAP`.
     Mono(Bytes),
-    /// Batch-pub: single contiguous heap buffer.
-    PubBatch(Bytes),
 }
 
 impl WriteFrame {
@@ -157,7 +151,7 @@ impl WriteFrame {
     pub(crate) fn into_bytes(self) -> Bytes {
         match self {
             WriteFrame::Inline(..) => Bytes::copy_from_slice(self.as_slice()),
-            WriteFrame::Mono(b) | WriteFrame::PubBatch(b) => b,
+            WriteFrame::Mono(b) => b,
         }
     }
 
@@ -166,7 +160,7 @@ impl WriteFrame {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             WriteFrame::Inline(data, len) => &data[..*len as usize],
-            WriteFrame::Mono(b) | WriteFrame::PubBatch(b) => b.as_ref(),
+            WriteFrame::Mono(b) => b.as_ref(),
         }
     }
 }

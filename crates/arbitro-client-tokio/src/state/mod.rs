@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use arbitro_proto::v2::cold::ColdBody;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -146,6 +147,12 @@ impl Inner {
             .manage_requests_sent
             .fetch_add(1, Ordering::Relaxed);
         slot.wait(self.cfg.request_timeout).await
+    }
+
+    /// [`Inner::request`] for a body that encodes itself.
+    pub(crate) async fn ask<B: ColdBody>(&self, body: &B) -> RequestResult {
+        let seq = self.seq_alloc.next();
+        self.request(seq, body.encode(seq)).await
     }
 
     /// Queue one ack. It is only refused by a closed client, and then the

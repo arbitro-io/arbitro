@@ -1,51 +1,31 @@
-//! Ergonomic builder for [`Client::create_consumer_with_limits`].
-//!
-//! The wire-facing client method takes 10 positional `u8`/`u32`/`u64`
-//! arguments plus a slice of [`SubjectLimit`]. That signature is hard
-//! to read at the call site and — worse — bypasses the invariant checks
-//! that live in [`arbitro_proto::config::consumer::ConsumerConfigBuilder`].
-//!
-//! `ConsumerBuilder` solves both problems:
-//!
-//! - **Fluent API.** Set only the fields you care about; sensible defaults
-//!   for the rest (`DeliverPolicy::All`, `DeliverMode::Queue`, no filter,
-//!   no subject limits). The queue group defaults to the consumer name
-//!   (then the stream name, if you supplied one) — never to empty.
-//! - **`max_subject_inflight(pattern, limit)`** wired directly — matches
-//!   the proto builder. Multiple calls accumulate; you can pin every
-//!   pattern you need without juggling a `Vec<SubjectLimit>` by hand.
-//! - **Validates invariants on `.create()`** before sending the wire:
-//!   `ack_policy` must be set; `max_inflight`, `max_subject_inflight` and
-//!   `ack_wait_ms` only make sense with `AckPolicy::Explicit`;
-//!   `DeliverPolicy::ByStartSeq` needs a non-zero `start_seq`. Violations
-//!   surface as [`ClientError::InvalidConfig`] — no round-trip to the
-//!   broker, no silently-dropped caps.
-//!
-//! Example:
+//! Create a consumer with a name for every setting.
 //!
 //! ```ignore
-//! use arbitro_client_tokio::{ConsumerBuilder, AckPolicy};
+//! use arbitro_client_tokio::{AckPolicy, ConsumerBuilder};
 //!
 //! let consumer_id = ConsumerBuilder::new(b"isolation_tester")
 //!     .filter(b">")
 //!     .max_inflight(10_000)
 //!     .ack_policy(AckPolicy::Explicit)
 //!     .max_subject_inflight(b"orders.basic.>", 1)
-//!     .max_subject_inflight(b"orders.premium.>", 1)
 //!     .ack_wait_ms(30_000)
 //!     .create(&client, stream_id)
 //!     .await?;
 //! ```
+//!
+//! What makes no sense is [`ClientError::InvalidConfig`], before anything is
+//! sent. The broker would take some of it and not do it: a limit on what may
+//! be in flight, say, on a consumer that never acks.
 
-use arbitro_proto::config::{AckPolicy, ConsumerConfig, DeliverMode, DeliverPolicy};
+use arbitro_proto::config::{AckPolicy, DeliverMode, DeliverPolicy};
+use arbitro_proto::v2::cold::CreateConsumer;
 use arbitro_proto::v2::manager::SubjectLimit;
 
 use crate::client::Client;
 use crate::error::ClientError;
-use crate::group::resolve_group;
-use crate::manage::number_in;
+use crate::manage::{consumers::owned, number_in};
 
-/// Fluent builder that validates invariants and ends in [`Self::create`].
+/// Set what you need, and end with [`Self::create`].
 #[derive(Debug)]
 pub struct ConsumerBuilder<'a> {
     name: &'a [u8],
@@ -62,29 +42,9 @@ pub struct ConsumerBuilder<'a> {
 }
 
 impl<'a> ConsumerBuilder<'a> {
-    /// Start a builder for the consumer named `name`.
-    ///
-    /// Defaults: no filter, `DeliverPolicy::All`, `DeliverMode::Queue`,
-    /// no inflight cap, no subject-inflight caps, no ack_wait.
-    /// `ack_policy` is **unset** and **must** be picked explicitly before
-    /// `.create()`.
-    ///
-    /// `DeliverMode::Queue` is the default in every client (TS, Go, Rust,
-    /// C) so the same call means the same thing in every language. It is
-    /// also the safer of the two: a caller who sets a group obviously
-    /// wants a queue, and a caller who sets nothing gets work SHARED
-    /// across consumers rather than silently duplicated N times. Fanout
-    /// stays available — via [`Self::deliver_mode`] — but has to be asked
-    /// for. A lone consumer is a queue group of one, so the default costs
-    /// single-consumer setups nothing.
-    ///
-    /// The queue group defaults to `name` — resolved at `.create()` time,
-    /// so a [`Self::group`] call in any order still wins. It is NOT left
-    /// empty: the broker does not default it (the stream-name fallback in
-    /// `arbitro-proto`'s `ConsumerConfigBuilder` is unreachable from the
-    /// wire) and an empty group in `DeliverMode::Queue` keys one anonymous
-    /// shared queue that every group-less consumer on the stream joins.
-    /// Use [`Self::stream_name`] to supply the last fallback.
+    /// For the consumer named `name`: every subject, from the first message
+    /// on, [`DeliverMode::Queue`], no limits. [`Self::ack_policy`] has no
+    /// default, it has to be set.
     pub fn new(name: &'a [u8]) -> Self {
         Self {
             name,
@@ -101,42 +61,34 @@ impl<'a> ConsumerBuilder<'a> {
         }
     }
 
-    /// Queue group. Consumers sharing a group on the same stream share
-    /// a round-robin ready queue (queue groups).
-    ///
-    /// Leaving this unset (or passing `b""`) defaults the group to the
-    /// consumer name, then to [`Self::stream_name`].
+    /// Consumers of a stream with the same group share its messages. Not set
+    /// or empty: the name of the consumer, or else [`Self::stream_name`].
     pub fn group(mut self, group: &'a [u8]) -> Self {
         self.group = group;
         self
     }
 
-    /// Name of the stream this consumer will be created on — used only as
-    /// the last fallback for the queue group, when neither a group nor a
-    /// consumer name was given.
-    ///
-    /// `.create()` takes a numeric `stream_id`, so the builder cannot
-    /// discover the name on its own; supply it here if you want the full
-    /// group → name → stream-name chain.
+    /// The group of a consumer that has neither a group nor a name.
     pub fn stream_name(mut self, stream_name: &'a [u8]) -> Self {
         self.stream_name = stream_name;
         self
     }
 
-    /// Subject filter for the subscription. `b">"` matches all subjects.
+    /// The subjects it gets. `b">"` is all of them.
     pub fn filter(mut self, filter: &'a [u8]) -> Self {
         self.filter = filter;
         self
     }
 
-    /// Global cap on in-flight (delivered, unacked) messages for this
-    /// consumer. Requires [`AckPolicy::Explicit`].
+    /// How many messages may be delivered and not acked. Only with
+    /// [`AckPolicy::Explicit`].
     pub fn max_inflight(mut self, v: u16) -> Self {
         self.max_inflight = v;
         self
     }
 
-    /// `None` = fire-and-forget; `Explicit` = consumer must ack.
+    /// `Explicit`: a message that is not acked is delivered again. `None`: a
+    /// message is delivered once, and forgotten.
     pub fn ack_policy(mut self, v: AckPolicy) -> Self {
         self.ack_policy = Some(v);
         self
@@ -147,346 +99,159 @@ impl<'a> ConsumerBuilder<'a> {
         self
     }
 
-    /// How the broker fans messages out. Defaults to
-    /// [`DeliverMode::Queue`] — consumers sharing a group split the work
-    /// round-robin.
-    ///
-    /// Pass [`DeliverMode::Fanout`] to have EVERY consumer on the stream
-    /// receive EVERY matching message. Note the broker treats this byte as
-    /// the sole determinant and discards the group under `Fanout`, so a
-    /// group + `Fanout` is not a "group of one" — it is a plain broadcast.
+    /// [`DeliverMode::Queue`], the default in every client: a message goes to
+    /// one of the group. [`DeliverMode::Fanout`]: everyone gets every message,
+    /// whatever the group.
     pub fn deliver_mode(mut self, v: DeliverMode) -> Self {
         self.deliver_mode = v;
         self
     }
 
+    /// After how long without an ack a message is delivered again. Only with
+    /// [`AckPolicy::Explicit`].
     pub fn ack_wait_ms(mut self, v: u32) -> Self {
         self.ack_wait_ms = v;
         self
     }
 
+    /// Where [`DeliverPolicy::ByStartSeq`] starts.
     pub fn start_seq(mut self, v: u64) -> Self {
         self.start_seq = v;
         self
     }
 
-    /// Pin every subject matching `pattern` to at most `limit` in-flight
-    /// messages. Each unique subject keeps its own counter (so 1 000
-    /// subjects matching `notif.user.>` with `limit=1` allow 1 000
-    /// concurrent in-flights, one per subject).
-    ///
-    /// Multiple calls accumulate. Requires [`AckPolicy::Explicit`].
+    /// How many messages of each subject that matches `pattern` may be
+    /// delivered and not acked. With `notif.user.>` and `1`, a thousand users
+    /// may have one each. Can be called again for other patterns. Only with
+    /// [`AckPolicy::Explicit`].
     pub fn max_subject_inflight(mut self, pattern: &'a [u8], limit: u32) -> Self {
         self.subject_limits.push(SubjectLimit { pattern, limit });
         self
     }
 
-    /// Validate invariants and send the `CreateConsumer` frame.
-    ///
-    /// Validation delegates to [`ConsumerConfigBuilder::build`] in
-    /// `arbitro-proto`, so the rules stay in lock-step with the
-    /// engine-side config. The wire request is only built if validation
-    /// passes; on failure the call returns
-    /// [`ClientError::InvalidConfig`] without touching the broker.
-    ///
-    /// The queue group is resolved here, not in [`Self::new`], so setting
-    /// a group after the name (or in any other order) still wins.
-    ///
-    /// Returns the freshly-allocated `consumer_id`.
+    /// Create the consumer. Returns its `consumer_id`.
     pub async fn create(self, client: &Client, stream_id: u32) -> Result<u32, ClientError> {
-        let (ack_policy, group) = self.validate()?;
-
-        let resp = client
-            .create_consumer_with_limits(
-                stream_id,
-                self.name,
-                group,
-                self.filter,
-                self.max_inflight,
-                ack_policy as u8,
-                self.deliver_policy as u8,
-                self.deliver_mode as u8,
-                self.ack_wait_ms,
-                self.start_seq,
-                &self.subject_limits,
-            )
-            .await?;
-
-        Ok(number_in(&resp)? as u32)
+        let reply = client.inner.ask(&self.request(stream_id)?).await?;
+        Ok(number_in(&reply)? as u32)
     }
 
-    /// Run the same invariant checks `ConsumerConfigBuilder::build` runs,
-    /// but without materialising a `ConsumerConfig` (which would also
-    /// require `stream_name`). On success returns the resolved
-    /// [`AckPolicy`] so the wire-encoding step doesn't `.unwrap()` again,
-    /// plus the resolved queue group (group → name → stream name).
-    fn validate(&self) -> Result<(AckPolicy, &'a [u8]), ClientError> {
-        // Mirror invariants from
-        //   arbitro_proto::config::consumer::ConsumerConfigBuilder::build
-        // so the two paths cannot drift apart.
-        let _ = ConsumerConfig::new(self.name, b"placeholder");
+    fn request(&self, stream_id: u32) -> Result<CreateConsumer, ClientError> {
+        let ack_policy = self.checked_ack_policy().map_err(refuse)?;
+        Ok(CreateConsumer {
+            stream_id,
+            name: self.name.to_vec(),
+            group: self.resolved_group().map_err(refuse)?.to_vec(),
+            subject: self.filter.to_vec(),
+            max_inflight: self.max_inflight,
+            ack_policy: ack_policy as u8,
+            deliver_policy: self.deliver_policy as u8,
+            deliver_mode: self.deliver_mode as u8,
+            ack_wait_ms: self.ack_wait_ms,
+            start_seq: self.start_seq,
+            subject_limits: owned(&self.subject_limits),
+            max_nack: None,
+        })
+    }
 
-        let ack_policy = self.ack_policy.ok_or_else(|| {
-            ClientError::InvalidConfig(
-                "ack_policy must be set explicitly (AckPolicy::None or \
-                 AckPolicy::Explicit) — there is no safe default"
-                    .into(),
-            )
-        })?;
-
-        if ack_policy == AckPolicy::None {
-            if self.max_inflight != 0 {
-                return Err(ClientError::InvalidConfig(
-                    "max_inflight requires AckPolicy::Explicit (fire-and-forget \
-                     consumers don't track inflight)"
-                        .into(),
-                ));
-            }
-            if !self.subject_limits.is_empty() {
-                return Err(ClientError::InvalidConfig(
-                    "max_subject_inflight requires AckPolicy::Explicit \
-                     (fire-and-forget consumers don't track inflight)"
-                        .into(),
-                ));
-            }
-            if self.ack_wait_ms != 0 {
-                return Err(ClientError::InvalidConfig(
-                    "ack_wait_ms requires AckPolicy::Explicit".into(),
-                ));
-            }
+    fn checked_ack_policy(&self) -> Result<AckPolicy, &'static str> {
+        let policy = self.ack_policy.ok_or(
+            "ack_policy must be set, AckPolicy::None or AckPolicy::Explicit: there is no safe \
+             default",
+        )?;
+        let acks = policy == AckPolicy::Explicit;
+        if !acks && self.max_inflight != 0 {
+            return Err("max_inflight requires AckPolicy::Explicit");
         }
-
+        if !acks && !self.subject_limits.is_empty() {
+            return Err("max_subject_inflight requires AckPolicy::Explicit");
+        }
+        if !acks && self.ack_wait_ms != 0 {
+            return Err("ack_wait_ms requires AckPolicy::Explicit");
+        }
         if self.deliver_policy == DeliverPolicy::ByStartSeq && self.start_seq == 0 {
-            return Err(ClientError::InvalidConfig(
-                "DeliverPolicy::ByStartSeq requires start_seq > 0".into(),
-            ));
+            return Err("DeliverPolicy::ByStartSeq requires start_seq > 0");
         }
-
-        // group → name → stream_name. Never empty on the wire.
-        let group = resolve_group(self.group, self.name, self.stream_name)?;
-
-        Ok((ack_policy, group))
+        Ok(policy)
     }
+
+    /// The same in every client. The broker has no default, and refuses an
+    /// empty one.
+    fn resolved_group(&self) -> Result<&'a [u8], &'static str> {
+        [self.group, self.name, self.stream_name]
+            .into_iter()
+            .find(|g| !g.is_empty())
+            .ok_or("a queue group is needed: set a group, a consumer name or a stream name")
+    }
+}
+
+fn refuse(why: &str) -> ClientError {
+    ClientError::InvalidConfig(why.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Verifies the validation step rejects the same shapes the proto
-    /// builder rejects, without going through the wire.
+    fn acking(name: &[u8]) -> ConsumerBuilder<'_> {
+        ConsumerBuilder::new(name).ack_policy(AckPolicy::Explicit)
+    }
+
+    fn forgetful() -> ConsumerBuilder<'static> {
+        ConsumerBuilder::new(b"c").ack_policy(AckPolicy::None)
+    }
+
     #[test]
-    fn missing_ack_policy_is_rejected() {
-        let err = ConsumerBuilder::new(b"c").validate().unwrap_err();
-        match err {
-            ClientError::InvalidConfig(msg) => assert!(msg.contains("ack_policy")),
-            other => panic!("expected InvalidConfig, got {other:?}"),
+    fn what_makes_no_sense_is_refused() {
+        let from_a_seq = acking(b"c").deliver_policy(DeliverPolicy::ByStartSeq);
+        let mistakes = [
+            (ConsumerBuilder::new(b"c"), "ack_policy"),
+            (forgetful().max_inflight(10), "max_inflight"),
+            (forgetful().max_subject_inflight(b"foo.>", 1), "max_subject_inflight"),
+            (forgetful().ack_wait_ms(5_000), "ack_wait_ms"),
+            (from_a_seq, "ByStartSeq"),
+            (acking(b""), "queue group"),
+        ];
+        for (builder, word) in mistakes {
+            match builder.request(7) {
+                Err(ClientError::InvalidConfig(why)) => assert!(why.contains(word), "{why}"),
+                other => panic!("{word}: {other:?}"),
+            }
         }
     }
 
     #[test]
-    fn max_inflight_with_ack_none_is_rejected() {
-        let err = ConsumerBuilder::new(b"c")
-            .ack_policy(AckPolicy::None)
-            .max_inflight(10)
-            .validate()
-            .unwrap_err();
-        match err {
-            ClientError::InvalidConfig(msg) => assert!(msg.contains("max_inflight")),
-            other => panic!("expected InvalidConfig, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn subject_inflight_with_ack_none_is_rejected() {
-        let err = ConsumerBuilder::new(b"c")
-            .ack_policy(AckPolicy::None)
-            .max_subject_inflight(b"foo.>", 1)
-            .validate()
-            .unwrap_err();
-        match err {
-            ClientError::InvalidConfig(msg) => assert!(msg.contains("max_subject_inflight")),
-            other => panic!("expected InvalidConfig, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn ack_wait_with_ack_none_is_rejected() {
-        let err = ConsumerBuilder::new(b"c")
-            .ack_policy(AckPolicy::None)
-            .ack_wait_ms(5_000)
-            .validate()
-            .unwrap_err();
-        match err {
-            ClientError::InvalidConfig(msg) => assert!(msg.contains("ack_wait_ms")),
-            other => panic!("expected InvalidConfig, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn by_start_seq_without_start_seq_is_rejected() {
-        let err = ConsumerBuilder::new(b"c")
-            .ack_policy(AckPolicy::Explicit)
-            .deliver_policy(DeliverPolicy::ByStartSeq)
-            .validate()
-            .unwrap_err();
-        match err {
-            ClientError::InvalidConfig(msg) => assert!(msg.contains("ByStartSeq")),
-            other => panic!("expected InvalidConfig, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn explicit_with_full_config_validates() {
-        ConsumerBuilder::new(b"c")
-            .ack_policy(AckPolicy::Explicit)
-            .filter(b">")
+    fn every_setting_is_in_the_request() {
+        let full = acking(b"c")
+            .group(b"g")
+            .filter(b"orders.>")
             .max_inflight(10_000)
             .max_subject_inflight(b"orders.basic.>", 1)
-            .max_subject_inflight(b"orders.premium.>", 1)
+            .max_subject_inflight(b"orders.premium.>", 2)
             .ack_wait_ms(30_000)
-            .validate()
-            .expect("valid config must pass");
+            .deliver_policy(DeliverPolicy::ByStartSeq)
+            .start_seq(5)
+            .deliver_mode(DeliverMode::Fanout);
+        let r = full.request(7).unwrap();
+        assert_eq!((r.stream_id, r.name, r.group), (7, b"c".to_vec(), b"g".to_vec()));
+        assert_eq!((r.subject, r.max_inflight), (b"orders.>".to_vec(), 10_000));
+        assert_eq!((r.ack_policy, r.ack_wait_ms), (AckPolicy::Explicit as u8, 30_000));
+        assert_eq!((r.deliver_policy, r.start_seq), (DeliverPolicy::ByStartSeq as u8, 5));
+        assert_eq!(r.deliver_mode, DeliverMode::Fanout as u8);
+        let limits: Vec<_> = r.subject_limits.iter().map(|l| l.limit).collect();
+        assert_eq!(limits, [1, 2]);
+        assert!(forgetful().request(7).is_ok());
     }
 
+    /// The broker assumes neither, so the defaults have to be on the wire.
     #[test]
-    fn ack_none_minimal_validates() {
-        ConsumerBuilder::new(b"c")
-            .ack_policy(AckPolicy::None)
-            .validate()
-            .expect("fire-and-forget consumer must validate");
-    }
-
-    // ── queue-group defaulting ───────────────────────────────────────
-
-    #[test]
-    fn unset_group_defaults_to_consumer_name() {
-        let (_, group) = ConsumerBuilder::new(b"orders_worker")
-            .ack_policy(AckPolicy::Explicit)
-            .validate()
-            .expect("valid");
-        assert_eq!(group, b"orders_worker");
-    }
-
-    #[test]
-    fn explicit_group_wins_even_when_set_last() {
-        // Resolution happens at create()/validate() time, not in new(),
-        // so ordering of the builder calls cannot change the outcome.
-        let (_, group) = ConsumerBuilder::new(b"orders_worker")
-            .ack_policy(AckPolicy::Explicit)
-            .group(b"workers")
-            .validate()
-            .expect("valid");
-        assert_eq!(group, b"workers");
-    }
-
-    #[test]
-    fn empty_group_and_name_fall_back_to_stream_name() {
-        let (_, group) = ConsumerBuilder::new(b"")
-            .ack_policy(AckPolicy::Explicit)
-            .stream_name(b"orders")
-            .validate()
-            .expect("valid");
-        assert_eq!(group, b"orders");
-    }
-
-    #[test]
-    fn nothing_to_default_from_is_rejected() {
-        let err = ConsumerBuilder::new(b"")
-            .ack_policy(AckPolicy::Explicit)
-            .validate()
-            .unwrap_err();
-        match err {
-            ClientError::InvalidConfig(msg) => assert!(msg.contains("queue group")),
-            other => panic!("expected InvalidConfig, got {other:?}"),
-        }
-    }
-
-    // ── deliver-mode defaulting ──────────────────────────────────────
-
-    /// Cross-client parity: TS, Go, Rust and C all default to Queue, so
-    /// the same call means the same thing in every language. Sharing is
-    /// also the safer default — the old `Fanout` silently duplicated
-    /// every message to every consumer on the stream.
-    #[test]
-    fn unset_deliver_mode_defaults_to_queue() {
-        assert_eq!(ConsumerBuilder::new(b"c").deliver_mode, DeliverMode::Queue);
-        assert_eq!(ConsumerBuilder::new(b"c").deliver_mode as u8, 1);
-    }
-
-    #[test]
-    fn explicit_fanout_still_wins() {
-        let b = ConsumerBuilder::new(b"c").deliver_mode(DeliverMode::Fanout);
-        assert_eq!(b.deliver_mode, DeliverMode::Fanout);
-        assert_eq!(b.deliver_mode as u8, 0);
-    }
-
-    /// The default must reach the WIRE: the broker never assumes a
-    /// deliver_mode, so whatever byte the builder picks is the behaviour.
-    #[test]
-    fn defaulted_deliver_mode_reaches_the_wire_as_queue() {
-        use arbitro_proto::v2::cold::{ColdBody, CreateConsumer as CreateConsumerCold};
-        use arbitro_proto::v2::header::HEADER_SIZE;
-
-        let b = ConsumerBuilder::new(b"orders_worker").ack_policy(AckPolicy::Explicit);
-        let (ack_policy, group) = b.validate().expect("valid");
-
-        let frame = crate::transport::encode::encode_create_consumer_v2(
-            1,
-            7,
-            b.name,
-            group,
-            b.filter,
-            b.max_inflight,
-            ack_policy as u8,
-            b.deliver_policy as u8,
-            b.deliver_mode as u8,
-            b.ack_wait_ms,
-            b.start_seq,
-            &b.subject_limits,
-        );
-
-        let decoded = CreateConsumerCold::decode_body(&frame[HEADER_SIZE..])
-            .expect("decodes as CreateConsumer");
-        assert_eq!(
-            decoded.deliver_mode, 1,
-            "unset deliver_mode must be sent as Queue (1), matching TS/Go/C"
-        );
-    }
-
-    /// The defaulted group must reach the WIRE, not just the builder:
-    /// encode the exact frame `create()` sends and decode it back.
-    #[test]
-    fn defaulted_group_reaches_the_wire_as_the_consumer_name() {
-        use arbitro_proto::v2::cold::{ColdBody, CreateConsumer as CreateConsumerCold};
-        use arbitro_proto::v2::header::HEADER_SIZE;
-
-        let b = ConsumerBuilder::new(b"orders_worker").ack_policy(AckPolicy::Explicit);
-        let (ack_policy, group) = b.validate().expect("valid");
-
-        let frame = crate::transport::encode::encode_create_consumer_v2(
-            1,
-            7,
-            b.name,
-            group,
-            b.filter,
-            b.max_inflight,
-            ack_policy as u8,
-            b.deliver_policy as u8,
-            b.deliver_mode as u8,
-            b.ack_wait_ms,
-            b.start_seq,
-            &b.subject_limits,
-        );
-
-        let decoded =
-            CreateConsumerCold::decode_body(&frame[HEADER_SIZE..]).expect("decodes as CreateConsumer");
-        assert_eq!(decoded.name, b"orders_worker".to_vec());
-        assert_eq!(
-            decoded.group,
-            b"orders_worker".to_vec(),
-            "unset group must be sent as the consumer name, never empty"
-        );
-        assert!(!decoded.group.is_empty());
+    fn the_defaults_are_those_of_every_client() {
+        let named = acking(b"orders_worker").request(7).unwrap();
+        assert_eq!(named.deliver_mode, DeliverMode::Queue as u8);
+        assert_eq!(named.group, b"orders_worker");
+        // In whatever order they are called.
+        let grouped = acking(b"orders_worker").group(b"workers").stream_name(b"orders");
+        assert_eq!(grouped.request(7).unwrap().group, b"workers");
+        let nameless = acking(b"").stream_name(b"orders").request(7).unwrap();
+        assert_eq!(nameless.group, b"orders");
     }
 }

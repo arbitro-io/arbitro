@@ -3,6 +3,9 @@
 
 use std::time::Duration;
 
+use crate::error::ClientError;
+use crate::transport::frame::{CONTROL_LEASES, MAX_WRITE_PRODUCERS, WRITE_QUEUE_CAP};
+
 /// Top-level client configuration.
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
@@ -121,12 +124,11 @@ pub const MAX_AUTH_TOKEN_LEN: usize = 4096;
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
-            // Server defaults to "0.0.0.0:9898" — see
-            // `crates/arbitro-server/src/config.rs::ARBITRO_LISTEN`.
+            // The port a broker listens on by default.
             addr: "127.0.0.1:9898".to_string(),
             reconnect: ReconnectPolicy::default(),
             keep_alive: KeepAlive::default(),
-            write_queue_capacity: crate::transport::frame::WRITE_QUEUE_CAP,
+            write_queue_capacity: WRITE_QUEUE_CAP,
             max_write_producers: 16,
             max_block: crate::publish::DEFAULT_MAX_BLOCK,
             request_timeout: Duration::from_secs(30),
@@ -140,6 +142,36 @@ impl Default for ClientConfig {
             #[cfg(feature = "tls")]
             tls: None,
         }
+    }
+}
+
+impl ClientConfig {
+    /// What the broker or the write pool would choke on, before anything is
+    /// opened.
+    pub(crate) fn check(&self) -> Result<(), ClientError> {
+        // The broker hangs up on a longer one with a code that does not say
+        // why, and the client would dial again for ever.
+        let token = self.auth_token.as_ref().map_or(0, String::len);
+        if token > MAX_AUTH_TOKEN_LEN {
+            return Err(ClientError::InvalidConfig(format!(
+                "auth_token is {token} bytes, the broker accepts at most {MAX_AUTH_TOKEN_LEN}"
+            )));
+        }
+        let depth = self.write_queue_capacity;
+        if !depth.is_power_of_two() {
+            return Err(ClientError::InvalidConfig(format!(
+                "write_queue_capacity must be a non-zero power of two, got {depth}"
+            )));
+        }
+        let producers = self.max_write_producers;
+        if producers <= CONTROL_LEASES || producers > MAX_WRITE_PRODUCERS {
+            return Err(ClientError::InvalidConfig(format!(
+                "max_write_producers must be {}..={MAX_WRITE_PRODUCERS} ({CONTROL_LEASES} are \
+                 reserved for background tasks), got {producers}",
+                CONTROL_LEASES + 1,
+            )));
+        }
+        Ok(())
     }
 }
 
