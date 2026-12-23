@@ -372,6 +372,48 @@ fn compact_shrinks_file() {
 }
 
 #[test]
+fn the_log_does_not_grow_for_ever() {
+    const DEAD_BYTES: i64 = 70 * 1024 * 1024;
+    let dir = tmp_dir();
+    let w = Wal::open(WalConfig::new(&dir)).unwrap();
+    // Long names, so that few records make a long log.
+    let stream = "s".repeat(60_000);
+    let mut written = 0;
+    while written < DEAD_BYTES {
+        w.slot(&stream, "c").unwrap();
+        w.delete_slot(&stream, "c").unwrap();
+        written += stream.len() as i64;
+    }
+    w.sync().unwrap();
+    let left = w.metrics().file_size;
+    assert!(left < 1024, "nothing is live, and the log has {left} bytes");
+    w.close().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_log_that_is_all_live_is_not_rewritten_at_every_sync() {
+    let dir = tmp_dir();
+    let mut cfg = WalConfig::new(&dir);
+    cfg.compact_at_bytes = 1024;
+    let w = Wal::open(cfg).unwrap();
+    let s = w.slot("s", "c").unwrap();
+    for seq in 1..=1_000 {
+        s.record(seq).unwrap();
+    }
+    w.sync().unwrap();
+    let live = w.metrics().file_size;
+    assert!(live > 1024, "all of it is live");
+
+    s.record(1_001).unwrap();
+    let with_one_more = w.metrics().file_size;
+    w.sync().unwrap();
+    assert_eq!(w.metrics().file_size, with_one_more, "there was nothing to win");
+    w.close().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn compact_survives_restart() {
     let dir = tmp_dir();
     {

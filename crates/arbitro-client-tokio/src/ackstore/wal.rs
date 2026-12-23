@@ -72,7 +72,9 @@ pub struct WalConfig {
     pub max_cap: usize,
     /// Records between auto-snapshots; 0 disables.
     pub snapshot_every_n: usize,
-    /// File size that triggers auto-compaction on sync; 0 disables.
+    /// File size that triggers auto-compaction on sync; 0 disables. Acks wait
+    /// for it, about 3 ms per MiB; default 8 MiB. A log that stays longer than
+    /// this is rewritten only when it has doubled.
     pub compact_at_bytes: i64,
     pub(crate) now: Clock,
 }
@@ -102,7 +104,7 @@ impl Default for WalConfig {
             fsync: false,
             max_cap: 1_000_000,
             snapshot_every_n: 0,
-            compact_at_bytes: 0,
+            compact_at_bytes: 8 * 1024 * 1024,
             now: Arc::new(system_now_ms),
         }
     }
@@ -144,6 +146,8 @@ pub(crate) struct Counters {
 pub(crate) struct Writer {
     pub file: BufWriter<File>,
     pub size: i64,
+    /// What the last compaction left: that much is live.
+    pub compacted: i64,
     pub closed: bool,
     pub scratch: Vec<u8>,
 }
@@ -246,6 +250,7 @@ impl Wal {
             writer: Mutex::new(Writer {
                 file: BufWriter::new(file),
                 size: 0,
+                compacted: 0,
                 closed: false,
                 scratch: Vec::with_capacity(4096),
             }),
@@ -473,11 +478,13 @@ impl Store for Wal {
             .store((self.core.cfg.now)() as u64, Ordering::Relaxed);
 
         // Auto-compaction supersedes auto-snapshot when both would fire.
-        if self.core.cfg.compact_at_bytes > 0 {
-            let size = self.core.writer.lock().unwrap().size;
-            if size >= self.core.cfg.compact_at_bytes {
-                return self.compact();
-            }
+        let at = self.core.cfg.compact_at_bytes;
+        let long = {
+            let w = self.core.writer.lock().unwrap();
+            at > 0 && w.size >= at.max(2 * w.compacted)
+        };
+        if long {
+            return self.compact();
         }
         if self.core.cfg.snapshot_every_n > 0
             && self.core.counters.recs_since_snap.load(Ordering::Relaxed) as usize

@@ -166,6 +166,8 @@ The stream, the subjects and the reply address keep their format.
   there" about one that the broker had refused to create.
 - The ackstore remembered every ack until the next reconnect. It now forgets
   them while it is connected.
+- The log of the ackstore grew for ever, 29 bytes for each ack. It is now
+  rewritten at 8 MiB (`WalConfig::compact_at_bytes`).
 
 ### Performance
 

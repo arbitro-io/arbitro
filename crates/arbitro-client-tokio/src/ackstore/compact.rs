@@ -97,6 +97,7 @@ impl Wal {
         bw.get_mut().seek(SeekFrom::End(0))?;
         w.file = bw;
         w.size = new_size;
+        w.compacted = new_size;
         self.core
             .counters
             .recs_since_snap
