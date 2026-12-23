@@ -35,24 +35,47 @@ pub(crate) async fn reader_task<R: AsyncRead + Unpin>(
     cancel: CancellationToken,
 ) -> Result<(), ClientError> {
     let mut buf = BytesMut::with_capacity(READ_BUF_INITIAL);
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {}
+        ended = read_frames(&mut r, &mut buf, &inner) => return ended,
+    }
+    if inner.cancel.is_cancelled() {
+        discard_rest(&mut r, buf).await?;
+    }
+    Ok(())
+}
+
+async fn read_frames<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut BytesMut,
+    inner: &Arc<Inner>,
+) -> Result<(), ClientError> {
     loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(()),
-            res = r.read_buf(&mut buf) => {
-                if res? == 0 {
-                    return Err(ClientError::Disconnected);
-                }
+        if r.read_buf(buf).await? == 0 {
+            return Err(ClientError::Disconnected);
+        }
+        while let Some(frame) = next_frame(buf)? {
+            if dispatch(inner, frame)? {
+                inner
+                    .backlog
+                    .hold_while(|mark| inner.must_stop_reading(mark))
+                    .await;
             }
         }
-        while let Some(frame) = next_frame(&mut buf)? {
-            if dispatch(&inner, frame)? {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Ok(()),
-                    _ = inner.backlog.hold_while(|mark| inner.must_stop_reading(mark)) => {}
-                }
-            }
+    }
+}
+
+/// Read until the broker hangs up. Closing a socket with unread bytes resets
+/// it, and the reset throws away what the broker had not read yet.
+async fn discard_rest<R: AsyncRead + Unpin>(
+    r: &mut R,
+    mut buf: BytesMut,
+) -> Result<(), ClientError> {
+    loop {
+        buf.clear();
+        if r.read_buf(&mut buf).await? == 0 {
+            return Ok(());
         }
     }
 }

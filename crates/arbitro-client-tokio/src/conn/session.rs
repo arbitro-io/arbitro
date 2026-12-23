@@ -75,7 +75,13 @@ async fn supervise(
         inner.pending.drain_disconnected();
 
         if inner.cancel.is_cancelled() {
-            debug!("connection closed");
+            match res {
+                Ok(()) => debug!("connection closed"),
+                Err(e) => {
+                    warn!(error = %e, "closed before the broker had read everything");
+                    warn_discarded(&mut consumer);
+                }
+            }
             return;
         }
         warn!(error = ?res, "session ended, will reconnect");
@@ -218,8 +224,8 @@ async fn run_session(
         tokio::select! {
             r = &mut writer => r,
             r = &mut reader, if !inner.cancel.is_cancelled() => {
-                // A closing client ends the reader first; the writer is still
-                // flushing and must not be cut in the middle of a frame.
+                // The writer is still flushing and must not be cut in the
+                // middle of a frame.
                 if inner.cancel.is_cancelled() {
                     let _ = tokio::time::timeout(CLOSE_FLUSH, writer).await;
                 }
@@ -231,9 +237,13 @@ async fn run_session(
 
     session.cancel();
     let _ = w.shutdown().await;
-    // Not before it is gone: it would hand old frames to the next session.
-    if !reader.is_finished() {
-        let _ = reader.await;
+    // Not before it is gone: it would hand old frames to the next session. A
+    // closing client also waits here for the broker to read everything.
+    if !reader.is_finished()
+        && tokio::time::timeout(CLOSE_FLUSH, &mut reader).await.is_err()
+    {
+        reader.abort();
+        return Err(ClientError::Timeout);
     }
     result
 }
