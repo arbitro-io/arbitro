@@ -142,6 +142,17 @@ The stream, the subjects and the reply address keep their format.
 - A stream could have 6,250 delayed messages waiting, now 125,000. The whole
   broker could have 100,000, now 500,000. Together they take up to 256 MB.
 - Nacks that a client sent in one frame all waited as long as the longest one.
+- A health probe that was being answered while the broker stopped could panic.
+
+### Fixed — deployment
+
+- `docker compose up` could not build the image. It now needs `arbitro-kit` and
+  `arbitro-raft` next to this repository, and opens its port to this machine
+  only.
+- The image has TLS, and reports its health to docker.
+- Kubernetes: an update waited for ever for the volume of the old pod, the
+  broker could not write to its volume, and the probes only opened a socket. The
+  version of the image is fixed. `kubectl apply -k deploy/k8s`.
 
 ### Fixed — clusters
 
@@ -187,6 +198,9 @@ The stream, the subjects and the reply address keep their format.
 
 ### Added
 
+- `arbitro-server --healthcheck` asks the broker at `ARBITRO_HEALTH_LISTEN`
+  whether it is alive, for a container without a shell.
+- The README says how to back up a broker.
 - `Client::closed()` waits until the client is closed for good.
 - `TlsConfig::root_ca_pem`: the client trusts a certificate authority of your
   own. `TlsConfig` has a `Default`.
@@ -195,7 +209,7 @@ The stream, the subjects and the reply address keep their format.
 
 - `cargo deny --all-features check` passes. arc-swap 1.9.5 fixes undefined
   behaviour on the publish path. chrono, rustls-pemfile and aws-lc-rs are gone.
-  Rust 1.85 or newer is needed.
+- Rust 1.92 or newer is needed, as `arbitro-kit` always did. Cargo now says so.
 
 ## [0.8.0] — 2026-08-17
 

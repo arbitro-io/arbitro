@@ -15,7 +15,8 @@ wsl.exe -d Ubuntu -- bash -lc 'cd /mnt/d/.../arbitro && cargo test -p <crate> <t
 ```
 
 - After a fix: the one failing test first. The full workspace suite at the end.
-- Some suites need `RUST_MIN_STACK=67108864`.
+- Tests run in parallel, on 4 CPUs too: that is what CI has. Try a new one with
+  `taskset -c 0-3`. A port and a data directory of its own, no fixed waits.
 - `timeout` kills cargo, not the broker that a test started. Before blaming a
   race, look for leftovers: `ps -eo pid,etime,args | grep target/`.
 

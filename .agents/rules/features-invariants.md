@@ -19,14 +19,14 @@ it. Messages are told apart by `created_at_seq`, the stream's birth seq.
 
 ## Feature Matrix
 1. **Fanout (`DeliverMode::Fanout`)**: Every matching binding receives a copy.
-   - *Invariant*: Unique consumer names and distinct groups (shared groups cause silent queueing).
+   - *Invariant*: A fanout consumer is in no queue (`QueueId(0)`), whatever its group.
 2. **Queue (`DeliverMode::Queue`)**: Round-robin across bindings with the same `QueueId`.
    - *Invariant*: All members must share the same `group` and `stream_id`.
 3. **`max_subject_inflight`**: Caps outstanding deliveries per `(consumer, subject)`.
-   - *Invariant*: `AckPolicy::Explicit` required. `AckPolicy::None` will wedge immediately.
-   - *Gap*: Limit is set at creation; re-creation with different limit fails (`ConsumerAlreadyExists`).
+   - *Invariant*: Only with `AckPolicy::Explicit`. With `None` nothing would free a full subject, so `catalog/consumers.rs` drops the limits.
+   - *Invariant*: Set at creation. Creating the consumer again with another configuration is `InvalidConsumerConfig`, and the old one stays.
 4. **`max_inflight`**: Total outstanding pendings per `ConsumerId`.
-   - *Invariant*: `AckPolicy::Explicit` required. `u32::MAX` means unbounded.
+   - *Invariant*: Only with `AckPolicy::Explicit`. `0` on the wire is no limit, `u32::MAX` in the engine.
 5. **Pause / Resume**: Sets `paused = true` on bindings.
    - *Invariant*: Cached on `ActiveBinding`. Paused consumers still accumulate pendings already in-flight.
 6. **Ack / Nack**: `Ack` removes pending; `Nack` flags for redelivery.
@@ -42,12 +42,8 @@ it. Messages are told apart by `created_at_seq`, the stream's birth seq.
 9. **Deletion**: `delete_stream` / `delete_consumer`.
    - *Invariant*: `retire_binding` MUST decrement inflight counters to avoid credit leaks. Deleting a stream deletes its consumers.
 
-## Validation Gaps (Severity Order)
-- **AckPolicy::None + Limits**: Accepted at creation but wedges immediately.
-- **Stale Config**: Re-creation error leaves old config active.
-- **Unknown Ack Seq**: Silently dropped (masks client bugs).
-- **Fanout with Groups**: Silently becomes Queue.
-
-## Client API — Idempotent Helpers
-- `get_or_create_stream` / `get_or_create_consumer`: Swallow `AlreadyExists` errors.
-- Use raw `create_*` for bootstrap flows requiring hard failure on config drift.
+## Creating what is already there
+- **Stream**, same name and filter: succeeds, and it gets the new limits. Another filter is refused. `StreamAlreadyExists` is only for another name with the same hash.
+- **Consumer**, same configuration: succeeds. Another one: `InvalidConsumerConfig`. `ConsumerAlreadyExists` is only for no id left, or the quota of the connection.
+- `upsert_stream` / `upsert_consumer` of the client do the same, and tell whether it is new.
+- An ack of a seq that is not pending changes nothing and is no error: a client repeats its acks after a reconnect.
