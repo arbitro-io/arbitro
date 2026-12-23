@@ -6,6 +6,8 @@ members  = ["crates/arbitro-client-tokio", "crates/arbitro-common", "crates/arbi
 version = "0.8.0"
 edition = "2021"
 license = "MIT"
+# What arbitro-kit asks for. rust-toolchain.toml has the same, so CI tests it.
+rust-version = "1.92"
 
 [workspace.dependencies]
 arbitro-engine-v2 = { path = "crates/arbitro-engine", package = "arbitro-engine" }

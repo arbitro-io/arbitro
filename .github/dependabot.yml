@@ -4,12 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    target-branch: "main"
     open-pull-requests-limit: 5
 
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories: ["/", "/.github/actions/*"]
     schedule:
       interval: "weekly"
-    target-branch: "main"
     open-pull-requests-limit: 5

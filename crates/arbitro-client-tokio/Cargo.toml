@@ -3,6 +3,7 @@ name    = "arbitro-client-tokio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 description = "Pure-tokio Arbitro client built on arbitro-kit primitives (Mpsc, OneShotAsync, Pipe, Hub) with reconnect state machine + heartbeat watchdog."
 

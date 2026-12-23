@@ -48,12 +48,7 @@ async fn connect(addr: &str) -> Client {
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
-/// Spawn 4 publisher loops, call `close()`, verify all loops exit within 500 ms.
-///
-/// Each loop calls `publish()` + `yield_now()` in a cycle.  Once the writer
-/// task is cancelled and the MPSC consumer is dropped, `publish()` returns
-/// `Err(ChannelClosed)` and the loop exits.  If any loop hangs, the test
-/// fails via timeout.
+/// Four publishers in a loop hear of a `close()` within 500 ms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drop_client_cancels_all_tasks_under_500ms() {
     let addr = start_server().await;
@@ -65,7 +60,6 @@ async fn drop_client_cancels_all_tasks_under_500ms() {
         .expect("create_stream");
     let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
-    // Spawn 4 publisher tasks that loop until they see ChannelClosed.
     let mut handles = Vec::new();
     for _ in 0..4 {
         let c = client.clone();
@@ -77,12 +71,12 @@ async fn drop_client_cancels_all_tasks_under_500ms() {
                     b"shutdown.subj",
                     Bytes::from(i.to_le_bytes().to_vec()),
                 ) {
-                    Ok(()) => {}
-                    Err(ClientError::ChannelClosed) => break, // cancel propagated
+                    // They are quicker than the socket on a small machine.
+                    Ok(()) | Err(ClientError::QueueFull) => {}
+                    Err(ClientError::ChannelClosed) => break,
                     Err(e) => panic!("unexpected publish error: {e}"),
                 }
                 i = i.wrapping_add(1);
-                // Yield to the scheduler so the cancel token can be observed.
                 tokio::task::yield_now().await;
             }
         });
@@ -93,9 +87,8 @@ async fn drop_client_cancels_all_tasks_under_500ms() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let start = std::time::Instant::now();
-    client.close(); // cancel token fires → writer task exits → consumer dropped
+    client.close();
 
-    // All publisher tasks must exit within 500 ms.
     let join_all = async {
         for h in handles {
             h.await.expect("publisher task panicked");

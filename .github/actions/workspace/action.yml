@@ -1,0 +1,32 @@
+name: Workspace
+description: >
+  Puts arbitro-kit and arbitro-raft next to arbitro/, which has to be checked out
+  there already, with the toolchain of rust-toolchain.toml and a cache.
+
+inputs:
+  cache:
+    description: Restore and save the build output.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # Fixed, and only here: the same commit of the broker always builds the same
+    # binary, and a push to one of them cannot break it.
+    - uses: actions/checkout@v4
+      with:
+        repository: arbitro-io/arbitro-kit
+        ref: e7b4277d4f342db9308f80f680f4f747b2741b8f
+        path: arbitro-kit
+    - uses: actions/checkout@v4
+      with:
+        repository: arbitro-io/arbitro-raft
+        ref: 2465e9205605881382e76d099d54fa2ffd269405
+        path: arbitro-raft
+    - run: rustup toolchain install
+      shell: bash
+      working-directory: arbitro
+    - if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: arbitro

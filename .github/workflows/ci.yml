@@ -2,350 +2,172 @@ name: CI
 
 on:
   push:
-    branches: [ main, master ]
-    tags:     [ 'v*' ]
+    branches: [master]
+    tags: ["v*"]
   pull_request:
-    branches: [ main, master ]
+    branches: [master]
+  # Advisories are published between two pushes.
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+# A newer push to a pull request makes the run of the older one useless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
-  # Debug test builds construct the client write-pool rings (16 x 4096 x ~136 B
-  # WriteFrame) on the stack; the 2 MB default test-thread stack overflows in
-  # debug (release elides the copy). Give test threads a large stack so the
-  # unit + e2e suites don't abort. Verified locally: 47/47 client lib tests green.
-  RUST_MIN_STACK: "67108864"
 
-# arbitro-kit lives as a sibling crate (path = "../arbitro-kit"). The
-# checkout step pulls it into a parallel path so the workspace builds.
 defaults:
   run:
     working-directory: arbitro
 
 jobs:
-  # ── Quick checks (fast, fail-fast) ────────────────────────────────────
-  # ── Informational gates ───────────────────────────────────────────────
-  # fmt + clippy run informationally — they catch style/lint drift but
-  # don't fail the build. Required gates are: unit-tests, e2e-integration,
-  # e2e-persistence, bench-compile. This matches the arbitro-kit policy.
-  fmt:
-    name: rustfmt (informational)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}/arbitro
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: arbitro
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-kit
-          ref: v0.1.1
-          path: arbitro-kit
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-raft
-          ref: v0.4.1
-          path: arbitro-raft
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
-  # L17: clippy is now a required gate (-D warnings). Crate-level
-  # #![allow] attributes silence the stylistic lints the project has
-  # accepted (too_many_arguments, type_complexity, doc_overindented_list_items).
   clippy:
-    name: clippy (required, -D warnings)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}/arbitro
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: arbitro
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-kit
-          ref: v0.1.1
-          path: arbitro-kit
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-raft
-          ref: v0.4.1
-          path: arbitro-raft
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      # Clippy gates on the library surface — test helpers naturally
-       # have shared dead code across binaries (each integration test
-       # only uses a subset of the helper API).
-      - run: cargo clippy --workspace --lib -- -D warnings
+        with: { path: arbitro }
+      - uses: ./arbitro/.github/actions/workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-  # ── Unit tests (per-crate, fast) ──────────────────────────────────────
-  unit-tests:
-    name: unit tests
+  # Unit, end to end and the examples of the documentation, in parallel: every
+  # broker has a port and a directory of its own.
+  test:
+    name: test (${{ matrix.build }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}/arbitro
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: default
+            features: ""
+          - build: all features
+            features: --all-features
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: arbitro
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-kit
-          ref: v0.1.1
-          path: arbitro-kit
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-raft
-          ref: v0.4.1
-          path: arbitro-raft
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --lib
+        with: { path: arbitro }
+      - uses: ./arbitro/.github/actions/workspace
+      - run: cargo test --locked --workspace --no-fail-fast ${{ matrix.features }}
 
-  # ── E2E integration tests (no persistence) ────────────────────────────
-  e2e-integration:
-    name: e2e integration
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}/arbitro
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: arbitro
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-kit
-          ref: v0.1.1
-          path: arbitro-kit
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-raft
-          ref: v0.4.1
-          path: arbitro-raft
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      # E2E tests spin up a real broker per test and are NOT parallel-safe
-      # (port/broker contention → hangs). Run serial, like the persistence job.
-      - name: Integration tests
-        run: cargo test -p arbitro-e2e --test integration -- --test-threads=1
-      - name: Client ack invariants
-        run: cargo test -p arbitro-e2e --test client_ack_invariants -- --test-threads=1
-      - name: Invariants
-        run: cargo test -p arbitro-e2e --test invariants -- --test-threads=1
-      - name: Lifecycle flow
-        run: cargo test -p arbitro-e2e --test lifecycle_flow -- --test-threads=1
-      - name: Shutdown
-        run: cargo test -p arbitro-e2e --test shutdown -- --test-threads=1
-
-  # ── Persistence tests (separate: disk I/O, longer, isolated) ──────────
-  e2e-persistence:
-    name: e2e persistence
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}/arbitro
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: arbitro
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-kit
-          ref: v0.1.1
-          path: arbitro-kit
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-raft
-          ref: v0.4.1
-          path: arbitro-raft
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Persistence tests
-        run: cargo test -p arbitro-e2e --test persistence -- --test-threads=1
-        timeout-minutes: 10
-
-  # ── Benches compile (no run; just ensure they don't bit-rot) ──────────
-  bench-compile:
+  benches:
     name: benches compile
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}/arbitro
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: arbitro
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-kit
-          ref: v0.1.1
-          path: arbitro-kit
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-raft
-          ref: v0.4.1
-          path: arbitro-raft
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+        with: { path: arbitro }
+      - uses: ./arbitro/.github/actions/workspace
       - run: cargo bench --workspace --no-run
 
-  # ── Cluster feature build (verifies cluster code compiles) ────────────
-  cluster-build:
-    name: cluster build
+  dependencies:
+    name: advisories and licenses
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}/arbitro
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: arbitro
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-kit
-          ref: v0.1.1
-          path: arbitro-kit
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-raft
-          ref: v0.4.1
-          path: arbitro-raft
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p arbitro-server --features cluster
+        with: { path: arbitro }
+      - uses: ./arbitro/.github/actions/workspace
+        with: { cache: "false" }
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-deny }
+      - run: cargo deny --all-features check
 
-  # ── Security audit ─────────────────────────────────────────────────────
-  audit:
-    name: cargo audit + deny
+  coverage:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}/arbitro
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: arbitro
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-kit
-          ref: v0.1.1
-          path: arbitro-kit
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-raft
-          ref: v0.4.1
-          path: arbitro-raft
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-audit & cargo-deny
-        run: cargo install cargo-audit cargo-deny --locked
-      - name: cargo audit
-        run: cargo audit
-      - name: cargo deny
-        run: cargo deny check
+        with: { path: arbitro }
+      - uses: ./arbitro/.github/actions/workspace
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-llvm-cov }
+      - run: rustup component add llvm-tools-preview
+      - run: |
+          cargo llvm-cov --workspace --all-features --summary-only | tee coverage.log
+          { echo '```'; grep -E '^(Filename|TOTAL)' coverage.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-  # ── Docker image build (musl static + scratch) ────────────────────────
-  # PRs only verify the build succeeds (no push). Pushes to master/main
-  # additionally publish to GHCR with `latest` + commit-SHA tags.
-  docker:
-    name: docker image
+  manifests:
+    name: Kubernetes manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: arbitro }
+      - run: |
+          kubectl kustomize deploy/k8s |
+            docker run --rm -i ghcr.io/yannh/kubeconform:v0.6.7 -strict -summary
+
+  # Built and tried on every run; published from master and from a tag.
+  image:
+    needs: [clippy, test]
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [unit-tests, e2e-integration, e2e-persistence]
     permissions:
       contents: read
-      packages: write        # push to ghcr.io
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}
+      packages: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/arbitro-server
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: arbitro
-      # Release image builds against PINNED dependency tags, not moving main,
-      # so a given arbitro tag always produces the same binary. (Other jobs
-      # stay on default branch to catch kit/raft integration drift early.)
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-kit
-          ref: v0.1.1
-          path: arbitro-kit
-      - uses: actions/checkout@v4
-        with:
-          repository: arbitro-io/arbitro-raft
-          ref: v0.4.1
-          path: arbitro-raft
+        with: { path: arbitro }
+      - uses: ./arbitro/.github/actions/workspace
+        with: { cache: "false" }
       - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./arbitro/Dockerfile
+          load: true
+          tags: arbitro-server:try
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      # Only login + push on direct pushes to master/main (not on PRs).
-      - name: Login to GHCR
+      - name: It starts, is healthy, and stops when it is asked to
+        run: |
+          docker run -d --name broker --read-only --cap-drop ALL -v broker:/data arbitro-server:try
+          for _ in $(seq 60); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' broker)" = healthy ] && break
+            sleep 1
+          done
+          docker logs broker
+          [ "$(docker inspect -f '{{.State.Health.Status}}' broker)" = healthy ]
+          docker stop --timeout 15 broker
+          [ "$(docker inspect -f '{{.State.ExitCode}}' broker)" = 0 ]
+
+      # A branch moves `latest`. A tag also gets its version, and no `:0`:
+      # before 1.0 every minor may break something.
+      - name: Tags
+        id: tags
         if: github.event_name == 'push'
-        uses: docker/login-action@v3
+        run: |
+          tags="$IMAGE:latest,$IMAGE:sha-${GITHUB_SHA::7}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+            tags="$tags,$IMAGE:$version,$IMAGE:${version%.*}"
+            [ "${version%%.*}" -gt 0 ] && tags="$tags,$IMAGE:${version%%.*}"
+          fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Tag policy:
-      #   - PR push        → :pr-N (build only, not pushed)
-      #   - branch push    → :latest + :sha-XXX (rolling)
-      #   - git tag v*     → :X.Y.Z + :X.Y + :latest + :sha-XXX
-      #     (pre-1.0: no :X tag; major 0 spans breaking minors)
-      - name: Compute image tags
-        id: tags
-        run: |
-          IMAGE=ghcr.io/${{ github.repository_owner }}/arbitro-server
-          SHA_SHORT=$(echo "${{ github.sha }}" | cut -c1-7)
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "tags=$IMAGE:pr-${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-            MINOR=$(echo "$VERSION" | cut -d. -f1-2)
-            MAJOR=$(echo "$VERSION" | cut -d. -f1)
-            TAGS="$IMAGE:$VERSION,$IMAGE:$MINOR,$IMAGE:latest,$IMAGE:sha-$SHA_SHORT"
-            # Major-only tag stays out for pre-1.0; major bumps are
-            # breaking, so a sticky :0 is a footgun for consumers.
-            if [ "$MAJOR" -gt 0 ]; then
-              TAGS="$TAGS,$IMAGE:$MAJOR"
-            fi
-            echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
-          else
-            # Branch push (master/main).
-            echo "tags=$IMAGE:latest,$IMAGE:sha-$SHA_SHORT" >> "$GITHUB_OUTPUT"
-          fi
-
-      # Docker only reads .dockerignore at the context root. The
-      # source-of-truth list lives at `arbitro/.dockerignore` (so it
-      # ships in the repo at the obvious place); copy it into place at
-      # the actual context root before the build.
-      - name: Stage .dockerignore for context
-        run: cp arbitro/.dockerignore .dockerignore
-
-      # The Dockerfile expects context `arbitro-io/` containing arbitro/
-      # and arbitro-kit/ side-by-side — same layout as local builds.
-      - name: Build (and push on master/main)
-        uses: docker/build-push-action@v5
+      - uses: docker/build-push-action@v5
+        if: github.event_name == 'push'
         with:
           context: .
           file: ./arbitro/Dockerfile
-          push: ${{ github.event_name == 'push' }}
+          push: true
           tags: ${{ steps.tags.outputs.tags }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
