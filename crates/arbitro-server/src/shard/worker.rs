@@ -91,6 +91,10 @@ pub struct ActiveBinding {
     /// the DrainSnapshot so the drain sees the binding and its floor as
     /// one atomic unit — no ring event, no ordering hazard.
     pub(super) deliver_floor: u64,
+    /// First seq this binding is owed; the drain rewinds to it when it first
+    /// sees the binding. Rides in the DrainSnapshot like `deliver_floor`: a
+    /// separate signal could be spent on a snapshot without the binding.
+    pub(super) resume_seq: u64,
     /// Sender to the per-connection async writer task. `try_send` is
     /// non-blocking — no `block_in_place`, no write lock, no runtime handle.
     pub(super) write_tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
@@ -161,6 +165,8 @@ impl DrainWorker {
         // Previous cycle's snapshot — held so the `Arc::ptr_eq` compare is
         // ABA-safe; gates the scratch-cache clear in `drain_read`.
         let mut prev_snap: Option<Arc<DrainSnapshot>> = None;
+        // Binding ids only grow, so anything above this one is new.
+        let mut newest_binding = BindingId(0);
 
         loop {
             crate::lifecycle_trace!("19_1_gate_waiting", self.shard_id as u64, 0, "shard");
@@ -187,16 +193,19 @@ impl DrainWorker {
                 // later `release()` re-opens. `drain_deliver` only re-opens.
                 self.gate.lock();
 
-                // INVARIANT: rewind BEFORE the event ring — see `apply_rewind`.
+                // INVARIANT: rewind and snapshot BEFORE the event ring — a visible
+                // one implies the events pushed ahead of it are in the ring.
                 let rewind = apply_rewind(&self.counters);
+                // Snapshot load — Arc clone (~3ns), no lock on engine.
+                let snap = self.snapshot.load();
+                let snap_changed = prev_snap.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &snap));
+                if snap_changed {
+                    rewind_to_new_bindings(&self.counters, &snap.bindings, &mut newest_binding);
+                }
                 drain_event_ring(&mut self.drain_evt_rx, &mut self.consumer_subjects);
                 probe.cycle_start(&self.counters, rewind);
 
                 let now_ms = cycle_now_ms(&self.drain_config);
-
-                // Snapshot load — Arc clone (~3ns), no lock on engine.
-                let snap = self.snapshot.load();
-                let snap_changed = prev_snap.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &snap));
                 let prev_cursor = self.counters.cursor();
 
                 // Phase split: store lock held for the walk only; delivery
@@ -318,6 +327,23 @@ fn apply_rewind(counters: &SharedCounters) -> RewindApplied {
     }
 }
 
+/// Move the cursor back to the first seq owed to the bindings this snapshot
+/// introduces. Backward only: forward would skip seqs owed to their siblings.
+fn rewind_to_new_bindings(
+    counters: &SharedCounters,
+    bindings: &[ActiveBinding],
+    newest: &mut BindingId,
+) {
+    let seen = *newest;
+    for b in bindings.iter().filter(|b| b.binding_id > seen) {
+        *newest = (*newest).max(b.binding_id);
+        let before_owed = b.resume_seq.saturating_sub(1);
+        if before_owed < counters.cursor() {
+            counters.set_cursor(before_owed);
+        }
+    }
+}
+
 /// Wall clock for TTL filtering — taken only when max-age is armed
 /// (0 on the server path, router.rs).
 #[inline]
@@ -345,7 +371,7 @@ fn park_verdict(gate: &Gate) -> ParkVerdict {
 }
 
 /// BUG2: rewind the drain cursor so seqs released by a retired binding get
-/// redelivered. Mirrors `handle_bind`'s protocol: move the cursor back for
+/// redelivered: move the cursor back for
 /// the common case (drain sleeping) AND `signal_rewind` so a mid-flight
 /// drain cycle can't clobber the cursor when it writes `new_cursor` at the
 /// end of its cycle. `signal_rewind` takes the min, so a smaller pending
@@ -1339,6 +1365,7 @@ impl CommandWorker {
                 fire_and_forget: b.fire_and_forget,
                 ack_wait_ms: b.ack_wait_ms,
                 deliver_floor: b.deliver_floor,
+                resume_seq: b.resume_seq,
                 write_tx: b.write_tx.clone(),
                 write_failed: std::sync::Arc::clone(&b.write_failed),
             })

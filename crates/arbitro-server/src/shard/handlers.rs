@@ -456,6 +456,7 @@ impl CommandWorker {
                         fire_and_forget,
                         ack_wait_ms,
                         deliver_floor,
+                        resume_seq: resume_seq_for(cmd.deliver_policy, cmd.start_seq, persisted),
                         write_tx,
                         write_failed,
                     });
@@ -471,45 +472,6 @@ impl CommandWorker {
             let _had_demand_event = !events.demand_became_available.is_empty();
             for &bid in &events.bindings_retired {
                 self.bindings.retain(|b| b.binding_id != bid);
-            }
-
-            // Position the shared cursor for this deliver_policy. All arms
-            // go through `rewind_released` (BUG3 protocol: backward
-            // set_cursor + durable min-composing signal_rewind) — the
-            // shared cursor only ever moves BACKWARD here. Moving it
-            // FORWARD to express a start position destroyed a
-            // capacity-pinned sibling's re-walk (its owed seqs were never
-            // scanned again — message loss); forward positioning is
-            // per-binding via `deliver_floor`, enforced by the drain.
-            match cmd.deliver_policy {
-                0 => {
-                    // DeliverPolicy::All — resume from the persisted cursor
-                    // (last acked seq) when present, else replay from 0.
-                    let resume = self.names.consumer_cursor(consumer_id).unwrap_or(0);
-                    rewind_released(&self.counters, resume.saturating_add(1));
-                }
-                1 => {
-                    // DeliverPolicy::New — rewind to the creation floor so
-                    // messages published after the consumer was created but
-                    // already scanned past (a sibling advanced the cursor
-                    // while this consumer was not subscribed) are still
-                    // delivered. History at or below the floor is skipped
-                    // per-binding; siblings are shielded by their ack
-                    // floors / suppression sets.
-                    rewind_released(&self.counters, cmd.start_seq.saturating_add(1));
-                }
-                2 => {
-                    // DeliverPolicy::ByStartSeq — replay from `start_seq`
-                    // when the cursor is already past it; the forward-skip
-                    // direction is covered by `deliver_floor` alone.
-                    // start_seq 0 degenerates to a full replay (same as
-                    // the pre-floor behavior).
-                    rewind_released(&self.counters, cmd.start_seq.max(1));
-                }
-                _ => {
-                    // Unknown — default to All-from-0 for safety.
-                    rewind_released(&self.counters, 1);
-                }
             }
 
             // Rebuild snapshot BEFORE gate release — drain must see new binding.
@@ -780,6 +742,7 @@ impl CommandWorker {
                     fire_and_forget,
                     ack_wait_ms,
                     deliver_floor,
+                    resume_seq: 1,
                     write_tx,
                     write_failed,
                 });
@@ -787,13 +750,6 @@ impl CommandWorker {
 
             // Increment demand (but don't release gate yet).
             self.counters.inc_demand(stream_id.raw());
-
-            // Rewind cursor BEFORE snapshot.
-            // Direct set handles the common case (drain sleeping).
-            // signal_rewind guards against a running drain overwriting
-            // cursor in drain_deliver before it sees the new snapshot.
-            self.counters.set_cursor(0);
-            self.counters.signal_rewind(1);
         }
 
         // Retire any bindings from delta.
@@ -1099,5 +1055,18 @@ fn deliver_floor_for(deliver_policy: u8, start_seq: u64) -> u64 {
         1 => start_seq,
         2 => start_seq.saturating_sub(1),
         _ => 0,
+    }
+}
+
+/// First seq a new binding is owed. All (0) resumes after the last acked seq;
+/// New (1) after the creation floor, so what a sibling walked past since then
+/// is still delivered; ByStartSeq (2) at `start_seq`. Unknown replays it all.
+#[inline]
+fn resume_seq_for(deliver_policy: u8, start_seq: u64, last_acked: u64) -> u64 {
+    match deliver_policy {
+        0 => last_acked.saturating_add(1),
+        1 => start_seq.saturating_add(1),
+        2 => start_seq.max(1),
+        _ => 1,
     }
 }

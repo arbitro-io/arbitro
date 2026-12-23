@@ -106,6 +106,7 @@ async fn prefill(client: &Client, stream_id: u32, subject: &[u8], total: u32) {
 /// and subtract until the stall stops reproducing — that names the cause.
 #[derive(Clone, Copy)]
 struct Setup {
+    msgs: u32,
     shards: usize,
     write_buffer_cap: Option<usize>,
     max_connections: Option<u32>,
@@ -118,6 +119,7 @@ struct Setup {
 impl Setup {
     fn invariant() -> Self {
         Self {
+            msgs: cfg_msgs(),
             shards: cfg_shards(),
             write_buffer_cap: None,
             max_connections: None,
@@ -128,6 +130,7 @@ impl Setup {
     /// Mirrors `arbitro-e2e/benches/throughput.rs` replay mode.
     fn bench_parity() -> Self {
         Self {
+            msgs: cfg_msgs(),
             shards: std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(4),
@@ -150,7 +153,7 @@ struct Fixture {
 /// `STREAMS` streams on ONE shard, each prefilled, each with a consumer
 /// created but NOT yet subscribed — no stream has demand when this returns.
 async fn fixture(tag: &str, cfg: Setup) -> Fixture {
-    let msgs = cfg_msgs();
+    let msgs = cfg.msgs;
     let mut builder = TestServerBuilder::new().shard_count(cfg.shards);
     if let Some(cap) = cfg.write_buffer_cap {
         builder = builder.write_buffer_cap(cap);
@@ -202,23 +205,7 @@ async fn fixture(tag: &str, cfg: Setup) -> Fixture {
     // registry write, only `subscribe` raises demand for its stream.
     let mut consumer_ids = Vec::with_capacity(STREAMS);
     for (i, &stream_id) in stream_ids.iter().enumerate() {
-        let name = format!("{tag}_c{i}");
-        let resp = setup
-            .create_consumer(
-                stream_id,
-                name.as_bytes(),
-                name.as_bytes(),
-                b"",
-                u16::MAX,
-                0, // ack_policy = None
-                0, // deliver_policy = All
-                0, // deliver_mode = Push
-                30_000,
-                0,
-            )
-            .await
-            .expect("create consumer");
-        consumer_ids.push(TestServer::parse_id(&resp));
+        consumer_ids.push(create_consumer(&setup, stream_id, &format!("{tag}_c{i}")).await);
     }
 
     let mut readers = Vec::with_capacity(STREAMS);
@@ -233,6 +220,26 @@ async fn fixture(tag: &str, cfg: Setup) -> Fixture {
         consumer_ids,
         msgs,
     }
+}
+
+/// `AckPolicy::None`, `DeliverPolicy::All`: owed the stream's whole backlog.
+async fn create_consumer(client: &Client, stream_id: u32, name: &str) -> u32 {
+    let resp = client
+        .create_consumer(
+            stream_id,
+            name.as_bytes(),
+            name.as_bytes(),
+            b"",
+            u16::MAX,
+            0, // ack_policy = None
+            0, // deliver_policy = All
+            0, // deliver_mode = Push
+            30_000,
+            0,
+        )
+        .await
+        .expect("create consumer");
+    TestServer::parse_id(&resp)
 }
 
 /// Subscribe and consume until `expected` arrive or the drain goes quiet for
@@ -272,8 +279,9 @@ fn assert_all_complete(got: &[u32], expected: u32, what: &str) {
         .collect();
     assert!(
         short.is_empty(),
-        "{what}: {} of {STREAMS} consumers did not receive their full backlog — {}",
+        "{what}: {} of {} consumers did not receive their full backlog — {}",
         short.len(),
+        got.len(),
         short.join(", ")
     );
 }
@@ -340,6 +348,42 @@ async fn backlog_is_complete_when_siblings_join_mid_walk() {
     }
     assert_all_complete(&got, fx.msgs, "siblings joined mid-walk");
     drop(fx);
+}
+
+/// Every join rewinds the walk the previous one started, so each subscribe
+/// lands on a running drain. A drain that takes the rewind but not yet the new
+/// binding steps over one feed window, and the joiner ends 256 messages short.
+#[tokio::test(flavor = "multi_thread")]
+async fn backlog_is_complete_for_consumers_joining_a_running_drain() {
+    const JOINERS: usize = 64;
+    // One round misses the race about half the time.
+    const ROUNDS: usize = 8;
+    // Below the client's 4096-message queue: a backlog that fills it before the
+    // subscribe reply arrives blocks the connection, which is another bug.
+    let cfg = Setup { msgs: 4_000, ..Setup::invariant() };
+
+    for round in 0..ROUNDS {
+        let fx = fixture("running", cfg).await;
+        let stream_id = fx.stream_ids[0];
+
+        let mut consumer_ids = Vec::with_capacity(JOINERS);
+        for i in 0..JOINERS {
+            let name = format!("running_j{i}");
+            consumer_ids.push(create_consumer(&fx.readers[0], stream_id, &name).await);
+        }
+
+        let mut js = tokio::task::JoinSet::new();
+        for (i, consumer_id) in consumer_ids.into_iter().enumerate() {
+            let client = fx.readers[i % STREAMS].clone();
+            js.spawn(drain(client, stream_id, consumer_id, fx.msgs, Arc::new(AtomicU32::new(0))));
+        }
+
+        let mut got = Vec::with_capacity(JOINERS);
+        while let Some(res) = js.join_next().await {
+            got.push(res.expect("drain task"));
+        }
+        assert_all_complete(&got, fx.msgs, &format!("joining a running drain, round {round}"));
+    }
 }
 
 /// Strictly sequential late joiners: each consumer subscribes only after the

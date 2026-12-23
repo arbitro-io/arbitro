@@ -1718,6 +1718,7 @@ mod tests {
             fire_and_forget: false,
             ack_wait_ms: 0,
             deliver_floor: 0,
+            resume_seq: 1,
             write_tx: write_tx.clone(),
             write_failed: Arc::clone(&write_failed),
         };
@@ -1956,6 +1957,7 @@ mod tests {
                 fire_and_forget: ff,
                 ack_wait_ms: 0,
                 deliver_floor: 0,
+                resume_seq: 1,
                 write_tx: write_tx.clone(),
                 write_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
