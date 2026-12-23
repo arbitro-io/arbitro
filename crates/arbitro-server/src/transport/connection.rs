@@ -139,8 +139,9 @@ async fn release(conn_id: u64, service: &Service) {
         let shard = router.shard(i).clone();
         shards.spawn(async move { shard.drain_connection(ConnectionId(conn_id)).await });
     }
-    for released in shards.join_all().await {
-        if let Err(e) = released {
+    // Not `join_all`: it panics when the runtime goes away under it.
+    while let Some(released) = shards.join_next().await {
+        if let Ok(Err(e)) = released {
             tracing::error!(conn_id, error = %e, "a shard kept what a connection held");
         }
     }

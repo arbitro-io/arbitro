@@ -42,7 +42,13 @@ async fn ready(router: &ShardRouter) -> bool {
             matches!(answer, Ok(Ok(_)))
         });
     }
-    probes.join_all().await.into_iter().all(|answered| answered)
+    // Not `join_all`: it panics when the runtime goes away under it.
+    while let Some(answered) = probes.join_next().await {
+        if !matches!(answered, Ok(true)) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -50,6 +56,26 @@ mod tests {
     use super::*;
     use crate::transport::ConnectionRegistry;
     use crate::Config;
+
+    #[test]
+    fn a_probe_ends_quietly_with_its_runtime() {
+        for _ in 0..20 {
+            let broker = tokio::runtime::Runtime::new().unwrap();
+            let probes = broker.block_on(async {
+                let config = Config { shard_count: 16, ..Config::default() };
+                let router = ShardRouter::spawn(&config, &ConnectionRegistry::new(&config));
+                let probe = |router: ShardRouter| async move { while ready(&router).await {} };
+                (0..20).map(|_| tokio::spawn(probe(router.clone()))).collect::<Vec<_>>()
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            drop(broker);
+            let after = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            for probe in probes {
+                let ended = after.block_on(probe);
+                assert!(!ended.is_err_and(|e| e.is_panic()));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_broker_without_its_shards_is_neither_alive_nor_ready() {
