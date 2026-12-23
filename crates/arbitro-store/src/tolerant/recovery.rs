@@ -2,6 +2,7 @@
 //! scanning every byte of a sealed segment.
 
 use std::fs;
+use std::sync::Weak;
 
 use memmap2::Mmap;
 
@@ -12,7 +13,7 @@ use crate::store::StoreError;
 use arbitro_engine_v2::common::wire_hash_32;
 
 /// One record in a `.idx` sidecar, every field little-endian.
-const IDX_RECORD: usize = 8 + 8 + 2 + 4 + 4 + 4 + 4 + 1;
+pub(super) const IDX_RECORD: usize = 8 + 8 + 2 + 4 + 4 + 4 + 4 + 1;
 
 impl Record {
     /// Where the record ends in its segment, CRC included.
@@ -79,19 +80,22 @@ impl TolerantStore {
         for record in records {
             self.index.push(record);
         }
-        self.sealed.push(Sealed { map, first_seq });
+        self.sealed.push(Sealed { map, first_seq, unfinished: Weak::new() });
         Ok(())
     }
 
-    /// Empty when there is none or it is malformed: the scan covers it.
+    /// Empty when there is none or it is damaged: the scan covers it.
     fn read_idx_sidecar(&self, first_seq: u64, number: u32) -> Vec<Record> {
         let Ok(bytes) = fs::read(segment::idx_path(&self.base_path, first_seq)) else {
             return Vec::new();
         };
-        if bytes.len() % IDX_RECORD != 0 {
+        let (records, crc) = bytes.split_at(bytes.len() / IDX_RECORD * IDX_RECORD);
+        // Up to 0.8 an index had no checksum.
+        if !crc.is_empty() && crc32fast::hash(records).to_le_bytes() != crc {
+            tracing::warn!(segment = first_seq, "tolerant store: the index is damaged — reading the segment");
             return Vec::new();
         }
-        bytes.chunks_exact(IDX_RECORD).map(|b| Record::from_idx(b, number)).collect()
+        records.chunks_exact(IDX_RECORD).map(|b| Record::from_idx(b, number)).collect()
     }
 }
 

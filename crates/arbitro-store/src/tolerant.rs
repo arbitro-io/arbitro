@@ -8,8 +8,9 @@ mod tombstones;
 use memmap2::{Mmap, MmapMut};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
-use self::sealing::Sealing;
+use self::sealing::{Full, Sealing};
 use crate::durable_file::sync_dir;
 use crate::index::{LogIndex, Record};
 use crate::numbered::Numbered;
@@ -30,6 +31,8 @@ struct Active {
 struct Sealed {
     map: Mmap,
     first_seq: u64,
+    /// There while its files may still be written.
+    unfinished: Weak<()>,
 }
 
 pub struct TolerantStore {
@@ -38,8 +41,7 @@ pub struct TolerantStore {
     /// Numbered `sealed.next()`. `None` before `init` and after `shutdown`.
     active: Option<Active>,
     sealed: Numbered<Sealed>,
-    /// The last one of them, until its files are complete.
-    sealing: Option<Sealing>,
+    sealing: Sealing,
     index: LogIndex,
     /// FEAT-2: durability policy applied after append writes.
     fsync_policy: FsyncPolicy,
@@ -89,7 +91,7 @@ impl TolerantStore {
             segment_bytes,
             active: None,
             sealed: Numbered::default(),
-            sealing: None,
+            sealing: Sealing::default(),
             index: LogIndex::with_capacity(0),
             fsync_policy: FsyncPolicy::None,
             writes_since_flush: 0,
@@ -133,10 +135,14 @@ impl TolerantStore {
             return Ok(());
         };
         let map = map.make_read_only()?;
-        self.sealed.push(Sealed { map, first_seq });
-        // One at a time: publishers faster than the disk wait for it here.
-        self.sealing = None;
-        self.sealing = Some(Sealing::start(&self.base_path, first_seq, len));
+        let unfinished = Arc::new(());
+        self.sealed.push(Sealed {
+            map,
+            first_seq,
+            unfinished: Arc::downgrade(&unfinished),
+        });
+        let full = Full { first_seq, len, _unfinished: unfinished };
+        self.sealing.queue(&self.base_path, full);
         Ok(())
     }
 
@@ -332,7 +338,7 @@ impl Store for TolerantStore {
         let count = self.index.info().messages;
         let mut files: Vec<u64> = self.sealed.iter().map(|(_, s)| s.first_seq).collect();
         files.extend(self.active.take().map(|a| a.first_seq));
-        self.sealing = None;
+        self.sealing.wait();
         self.sealed.clear();
         self.index.clear();
         for first_seq in files {
@@ -367,14 +373,12 @@ impl Store for TolerantStore {
         let active = self.sealed.next();
         let mut freed = 0;
         for number in self.index.dead_segments(active) {
-            let first_seq = self.sealed.get(number).map(|sealed| sealed.first_seq);
-            let busy = |sealing: &Sealing| first_seq.is_some_and(|seq| sealing.is_busy_with(seq));
             // Its turn comes with the next call.
-            if self.sealing.as_ref().is_some_and(busy) {
+            if self.sealed.get(number).is_some_and(|s| s.unfinished.strong_count() > 0) {
                 continue;
             }
             freed += self.index.drop_dead(number, |_| {});
-            if let Some(Sealed { map, first_seq }) = self.sealed.remove(number) {
+            if let Some(Sealed { map, first_seq, .. }) = self.sealed.remove(number) {
                 drop(map);
                 segment::remove(&self.base_path, first_seq);
             }
@@ -388,7 +392,7 @@ impl Store for TolerantStore {
 
     fn shutdown(&mut self) -> Result<(), StoreError> {
         let sealed = self.seal_active();
-        self.sealing = None;
+        self.sealing.wait();
         sealed
     }
 

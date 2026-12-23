@@ -1,9 +1,11 @@
-//! Finishing a full segment in a thread of its own: a sync of 64 MB takes tens
+//! Finishing full segments in a thread of its own: a sync of 64 MB takes tens
 //! of milliseconds, and whoever publishes would wait for it.
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 
 use memmap2::Mmap;
@@ -12,42 +14,61 @@ use super::recovery::scan_records;
 use crate::durable_file::replace_file;
 use crate::segment;
 
-/// The segment that is being finished. Dropping it waits until it is.
-pub(super) struct Sealing {
-    first_seq: u64,
-    thread: Option<JoinHandle<()>>,
+pub(super) struct Full {
+    pub first_seq: u64,
+    pub len: u32,
+    /// Let go once its files are complete.
+    pub _unfinished: Arc<()>,
 }
 
+/// The thread, from the first full segment on, and what it still has to do.
+/// Nobody waits when the disk is slower than the publishers: the kernel slows
+/// down who writes to too many pages.
+#[derive(Default)]
+pub(super) struct Sealing(Option<(Sender<Full>, JoinHandle<()>)>);
+
 impl Sealing {
-    pub fn start(base: &Path, first_seq: u64, len: u32) -> Self {
-        let dir = base.to_owned();
-        let work = move || finish(&dir, first_seq, len);
-        let thread = Builder::new().name("arbitro-seal".into()).spawn(work);
-        if let Err(e) = &thread {
-            tracing::warn!(error = %e, "tolerant store: no thread to seal a segment, doing it here");
-            finish(base, first_seq, len);
+    pub fn queue(&mut self, base: &Path, full: Full) {
+        if self.0.is_none() {
+            self.0 = start(base);
         }
-        Self { first_seq, thread: thread.ok() }
+        let first_seq = full.first_seq;
+        if self.0.as_ref().is_none_or(|(queue, _)| queue.send(full).is_err()) {
+            tracing::error!(segment = first_seq, "tolerant store: segment not synced or not indexed");
+        }
     }
 
-    /// Whether files named after `first_seq` may still be written.
-    pub fn is_busy_with(&self, first_seq: u64) -> bool {
-        self.first_seq == first_seq && self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    /// Until every segment is finished.
+    pub fn wait(&mut self) {
+        let Some((queue, thread)) = self.0.take() else {
+            return;
+        };
+        drop(queue);
+        if thread.join().is_err() {
+            tracing::error!("tolerant store: sealing a segment panicked");
+        }
     }
 }
 
 impl Drop for Sealing {
     fn drop(&mut self) {
-        if self.thread.take().is_some_and(|thread| thread.join().is_err()) {
-            tracing::error!(segment = self.first_seq, "tolerant store: sealing a segment panicked");
-        }
+        self.wait();
     }
 }
 
+fn start(base: &Path) -> Option<(Sender<Full>, JoinHandle<()>)> {
+    let (queue, full) = channel::<Full>();
+    let dir = base.to_owned();
+    let work = move || full.iter().for_each(|full| finish(&dir, &full));
+    let thread = Builder::new().name("arbitro-seal".into()).spawn(work);
+    let thread = thread.inspect_err(|e| tracing::warn!(error = %e, "tolerant store: no thread"));
+    Some((queue, thread.ok()?))
+}
+
 /// Without its index the next start reads the whole segment, nothing more.
-fn finish(base: &Path, first_seq: u64, len: u32) {
-    if let Err(e) = sync_and_index(base, first_seq, len) {
-        tracing::error!(error = %e, segment = first_seq, "tolerant store: segment not synced or not indexed");
+fn finish(base: &Path, full: &Full) {
+    if let Err(e) = sync_and_index(base, full.first_seq, full.len) {
+        tracing::error!(error = %e, segment = full.first_seq, "tolerant store: segment not synced or not indexed");
     }
 }
 
@@ -65,6 +86,12 @@ fn sync_and_index(base: &Path, first_seq: u64, len: u32) -> io::Result<()> {
     }
     let map = unsafe { Mmap::map(&log)? };
     replace_file(&segment::idx_path(base, first_seq), |out| {
-        scan_records(&map, 0, 0).try_for_each(|record| out.write_all(&record.to_idx()))
+        let mut crc = crc32fast::Hasher::new();
+        for record in scan_records(&map, 0, 0) {
+            let record = record.to_idx();
+            crc.update(&record);
+            out.write_all(&record)?;
+        }
+        out.write_all(&crc.finalize().to_le_bytes())
     })
 }

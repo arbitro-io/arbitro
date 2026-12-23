@@ -722,6 +722,51 @@ fn segments_that_die_while_they_are_sealed_leave_nothing_behind() {
     assert_eq!(store.info().last_seq, 2001);
 }
 
+/// It said that a message was of another stream, and nobody noticed.
+#[test]
+fn a_damaged_index_is_not_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("flipped");
+    let mut store = TolerantStore::new(path.clone());
+    store.init().unwrap();
+    for _ in 0..3 {
+        store.append(EntryRef { stream_id: 7, ..make_entry(b"s", b"value") }, 0).unwrap();
+    }
+    store.shutdown().unwrap();
+    let index = segment::idx_path(&path, 1);
+    let whole = fs::read(&index).unwrap();
+    for at in 0..whole.len() {
+        let mut damaged = whole.clone();
+        damaged[at] ^= 1;
+        fs::write(&index, damaged).unwrap();
+        let mut store = TolerantStore::new(path.clone());
+        store.init().unwrap();
+        assert_eq!(store.stream_usage(7).messages, 3, "byte {at}");
+        let last = store.read(3).unwrap().unwrap();
+        assert_eq!((last.subject, last.payload), (&b"s"[..], &b"value"[..]), "byte {at}");
+    }
+}
+
+/// An index without a checksum, from a broker of before.
+#[test]
+fn an_index_of_an_older_broker_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older");
+    let mut store = TolerantStore::new(path.clone());
+    store.init().unwrap();
+    store.append(make_entry(b"s", b"value"), 0).unwrap();
+    store.shutdown().unwrap();
+    let index = segment::idx_path(&path, 1);
+    let mut bytes = fs::read(&index).unwrap();
+    bytes.truncate(bytes.len() / recovery::IDX_RECORD * recovery::IDX_RECORD);
+    // Only the index says this. What the scan finds has the time of the record.
+    bytes[8] = 9;
+    fs::write(&index, bytes).unwrap();
+    let mut store = TolerantStore::new(path);
+    store.init().unwrap();
+    assert_eq!(store.read(1).unwrap().unwrap().timestamp, 9);
+}
+
 /// The sidecar index may describe records the data file no longer holds.
 #[test]
 fn an_index_past_the_end_of_its_segment_is_not_trusted() {
