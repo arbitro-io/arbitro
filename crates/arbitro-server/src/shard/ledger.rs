@@ -10,11 +10,15 @@ use arbitro_common::{Progress, Slice};
 use arbitro_engine_v2::types::{BindingId, ConsumerId, QueueId};
 
 use crate::shard::open_seqs::OpenSeqs;
-use crate::shard::place::{covers, overlap, Addressee, Filters, PlaceDef, PlaceId};
+use crate::shard::place::{covers, Addressee, Filters, PlaceDef, PlaceId};
 
 /// Places without a reader one addressee may keep. Past it the one that got
 /// least far is forgotten: that filter would start over, nothing is lost.
 const VACANT_CAP: usize = 64;
+
+/// Unfinished messages of one place that are put down one by one. What it was
+/// given from the next one on comes again after a restart, acked or not.
+const OPEN_CAP: usize = 1024;
 
 /// A subscription looking for its place.
 pub(in crate::shard) struct Reader {
@@ -32,11 +36,13 @@ struct Place {
     readers: u32,
     /// Highest seq given, or `start - 1`.
     top: u64,
+    /// Highest seq finished, or `start - 1`.
+    finished: u64,
     /// Given and not finished: in flight, waiting to be given again, or held
     /// back by a subject limit.
     open: OpenSeqs,
-    /// Nothing was given here since the broker started. What was in flight
-    /// before that comes again.
+    /// Nothing from `start` on was given here since the broker started. What
+    /// was in flight before that comes again.
     recalled: bool,
     /// Sweeps seen without a reader. News about it may still be on its way
     /// during the first.
@@ -82,11 +88,14 @@ impl Ledger {
                 addressee,
                 filters: slice.filters,
                 origin: slice.origin,
-                start: slice.origin.max(done + 1),
+                start: slice.origin.max(done.top + 1),
+                owed: done.open.as_slice().into(),
                 joined: 0,
                 acks: true,
             });
-            self.slots[slot as usize].as_mut().expect("just opened").recalled = true;
+            let place = self.slots[slot as usize].as_mut().expect("just opened");
+            place.recalled = true;
+            done.open.into_iter().for_each(|seq| place.open.insert(seq));
         }
     }
 
@@ -101,6 +110,7 @@ impl Ledger {
                     filters: who.filters,
                     origin: who.origin,
                     start,
+                    owed: [].into(),
                     joined: who.end,
                     acks: who.acks,
                 })
@@ -167,8 +177,8 @@ impl Ledger {
         let Some(place) = self.at(place) else {
             return false;
         };
-        place.recalled = false;
         for seq in seqs {
+            place.recalled &= seq < place.def.start;
             place.open.insert(seq);
             place.top = place.top.max(seq);
         }
@@ -181,12 +191,10 @@ impl Ledger {
         let Some(place) = self.at(place) else {
             return;
         };
-        let moves = place.open.first() == Some(seq);
-        let addressee = place.def.addressee;
         place.open.remove(seq);
-        if moves {
-            self.moved.insert(addressee);
-        }
+        place.finished = place.finished.max(seq);
+        let addressee = place.def.addressee;
+        self.moved.insert(addressee);
     }
 
     // ── Progress ────────────────────────────────────────────────────────
@@ -208,31 +216,32 @@ impl Ledger {
         }
     }
 
-    /// What its places could go on from after a restart. Each steps over what
-    /// another was given, so what is open there counts too.
+    /// What its places could go on from after a restart.
+    ///
+    /// All of them up to the same seq: each steps over what another was given,
+    /// so that has to be among what the other one has open. Past the last one
+    /// finished there is nothing to tell.
     pub(in crate::shard) fn progress(&self, addressee: Addressee) -> Progress {
-        // Per slice, the furthest given and the first open of its places.
-        let mut slices: HashMap<Slice, (u64, u64), foldhash::fast::FixedState> = HashMap::default();
-        for place in self.of(addressee).filter(|p| p.def.acks) {
+        let places = || self.of(addressee).filter(|p| p.def.acks);
+        let finished = places().map(|p| p.finished).max().unwrap_or(0);
+        let too_many = places().filter_map(|p| p.open.iter().nth(OPEN_CAP));
+        let cut = too_many.fold(finished, |cut, seq| cut.min(seq - 1));
+        let mut known = Progress::default();
+        for place in places() {
             let slice = Slice {
                 filters: place.def.filters.clone(),
                 origin: place.def.origin,
             };
-            let first = place.open.first().unwrap_or(u64::MAX);
-            let (top, open) = slices.entry(slice).or_insert((0, u64::MAX));
-            *top = place.top.max(*top);
-            *open = first.min(*open);
+            let done = known.entry(slice).or_default();
+            done.top = done.top.max(place.top.min(cut));
+            done.open.extend(place.open.iter().take_while(|&seq| seq <= cut));
         }
-        let finished = |slice: &Slice, top: u64| {
-            slices
-                .iter()
-                .filter(|(other, &(_, open))| open <= top && overlap(&other.filters, &slice.filters))
-                .fold(top, |done, (_, &(_, open))| done.min(open - 1))
-        };
-        slices
-            .iter()
-            .map(|(slice, &(top, _))| (slice.clone(), finished(slice, top)))
-            .collect()
+        for done in known.values_mut() {
+            // Twins have the same ones open.
+            done.open.sort_unstable();
+            done.open.dedup();
+        }
+        known
     }
 
     /// Nothing the addressee was given up to here comes again: a client forgets
@@ -328,6 +337,7 @@ impl Ledger {
         self.by_addressee.entry(def.addressee).or_default().push(slot);
         let place = Place {
             top: def.start - 1,
+            finished: def.start - 1,
             def,
             readers: 0,
             open: OpenSeqs::default(),

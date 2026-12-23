@@ -118,6 +118,8 @@ The stream, the subjects and the reply address keep their format.
   "duplicate" and the message was lost.
 - After a restart, a stream refused as duplicates the ids of other streams of
   its shard, and those of a deleted stream with the same name.
+- One message that nobody acked brought back, after a restart, every message
+  that was acked after it. Now it comes back alone.
 - Purged messages came back after a restart when their segment was sealed.
 - Purging or deleting a stream freed nothing. The space is now given back.
 - A broker that cannot read its journal or its metadata log refuses to start.

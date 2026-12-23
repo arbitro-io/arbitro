@@ -38,8 +38,11 @@ broker refuses to start: it does not come up empty and accept publishes.
 refused. Purging or deleting a stream takes effect at once and survives a
 restart; the disk space comes back when the whole segment is dead.
 
-A consumer position is saved every 500 ms and on a clean shutdown. After a
-crash, a message acked in the last half second can be delivered again.
+How far a consumer got is saved every 500 ms and on a clean shutdown, with the
+messages before that point that were never acked. After a restart those are
+delivered again and the acked ones are not. Two exceptions: after a crash, what
+was acked in the last half second; and with more than 1,024 messages left
+unacked, what was acked after the first 1,024 of them.
 
 ## Delivery
 

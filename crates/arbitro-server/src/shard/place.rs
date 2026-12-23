@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use arbitro_engine_v2::common::{subject_covers, subject_matches, subjects_overlap};
+use arbitro_engine_v2::common::{subject_covers, subject_matches};
 use arbitro_engine_v2::types::{ConsumerId, QueueId};
 
 /// Slots are reused. A birth never is: news about a place that is gone does
@@ -49,12 +49,6 @@ pub(in crate::shard) fn covers(wide: &[Vec<u8>], narrow: &[Vec<u8>]) -> bool {
     wide.is_empty() || (!narrow.is_empty() && narrow.iter().all(inside))
 }
 
-/// Is there a subject both admit?
-pub(in crate::shard) fn overlap(a: &[Vec<u8>], b: &[Vec<u8>]) -> bool {
-    let meets = |x: &Vec<u8>| b.iter().any(|y| subjects_overlap(x, y));
-    a.is_empty() || b.is_empty() || a.iter().any(meets)
-}
-
 /// A place as the drain is told about it. Rides in the `DrainSnapshot`.
 #[derive(Debug, Clone)]
 pub(in crate::shard) struct PlaceDef {
@@ -66,6 +60,9 @@ pub(in crate::shard) struct PlaceDef {
     /// Where it begins. Between `origin` and here everything was finished
     /// before it was opened. Read once, when the drain first sees this birth.
     pub start: u64,
+    /// What of that was not: given before the broker started, and has to be
+    /// given again. Read once, with `start`.
+    pub owed: Arc<[u64]>,
     /// The end of the store when it was opened. Of what is older, only what no
     /// other place of the consumer was given is still to be had.
     pub joined: u64,
@@ -93,7 +90,5 @@ mod tests {
         assert!(covers(&f(&["a.>", "b"]), &f(&["a.x", "b"])));
         assert!(!covers(&f(&["a.>"]), &f(&["a.x", "b"])));
         assert!(admits(&f(&["a.*", "c"]), b"a.x") && !admits(&f(&["a.*", "c"]), b"b.x"));
-        assert!(overlap(&f(&["a.*"]), &f(&["b", "*.x"])) && overlap(&f(&[]), &f(&["b"])));
-        assert!(!overlap(&f(&["a.*"]), &f(&["b.*", "a"])));
     }
 }

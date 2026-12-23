@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::slice::from_ref;
 
-use arbitro_common::Progress;
+use arbitro_common::{Done, Progress};
 use arbitro_engine_v2::types::{ConsumerId, StreamId};
 
 use super::{compaction, records};
@@ -95,10 +95,13 @@ impl MetadataLog {
         let (mut now, mut moved) = (HashMap::new(), Vec::new());
         for (consumer, generation, progress) in names.progress_snapshot() {
             let key = (consumer, generation);
+            let nothing = Done::default();
             let written = |slice| self.progress.get(&key).and_then(|p| p.get(slice));
-            let news = progress.iter().filter(|(slice, done)| written(slice) < Some(done));
-            let news = news.filter(|(_, done)| **done > 0);
-            moved.extend(news.map(|(slice, done)| records::progress(consumer, slice, *done)));
+            for (slice, done) in &progress {
+                if done.is_past(written(slice).unwrap_or(&nothing)) {
+                    records::progress(consumer, slice, done, &mut moved);
+                }
+            }
             now.insert(key, progress);
         }
         self.write(&moved)?;
@@ -146,7 +149,7 @@ mod tests {
 
     fn everything(done: u64) -> Progress {
         let slice = Slice { filters: Vec::new().into(), origin: 1 };
-        [(slice, done)].into_iter().collect()
+        [(slice, Done::up_to(done))].into_iter().collect()
     }
 
     #[test]

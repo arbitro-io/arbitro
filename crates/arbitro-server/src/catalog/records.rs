@@ -3,7 +3,7 @@
 //! The bodies are those of `arbitro_proto::metadata`. Logs of older brokers
 //! have to be read, and older brokers have to read ours.
 
-use arbitro_common::Slice;
+use arbitro_common::{Done, Slice};
 use arbitro_engine_v2::types::ConsumerId;
 use arbitro_proto::metadata::{
     build_consumer_progress, build_create_consumer, build_create_stream, build_cursor_update,
@@ -24,7 +24,7 @@ pub(super) enum Record {
     DeleteStream { name: Vec<u8> },
     CreateConsumer(CreateConsumer),
     DeleteConsumer(ConsumerId),
-    Progress { consumer: ConsumerId, slice: Slice, done: u64 },
+    Progress { consumer: ConsumerId, slice: Slice, done: Done },
 }
 
 /// `None`: broken, or of a kind only a newer broker knows.
@@ -47,7 +47,7 @@ pub(super) fn read(command: &[u8]) -> Option<Record> {
             Some(Record::Progress {
                 consumer: ConsumerId(u32::from_le_bytes(*consumer)),
                 slice: Slice { filters: Vec::new().into(), origin: 1 },
-                done: u64::from_le_bytes(*rest.first_chunk::<8>()?),
+                done: Done::up_to(u64::from_le_bytes(*rest.first_chunk::<8>()?)),
             })
         }
         CMD_CONSUMER_PROGRESS => {
@@ -56,7 +56,7 @@ pub(super) fn read(command: &[u8]) -> Option<Record> {
             Some(Record::Progress {
                 consumer: ConsumerId(view.consumer_id),
                 slice: Slice { filters, origin: view.origin },
-                done: view.done,
+                done: Done { top: view.done, open: view.open().collect() },
             })
         }
         _ => None,
@@ -161,12 +161,16 @@ pub(super) fn delete_consumer(id: ConsumerId) -> Vec<u8> {
     build_delete_consumer(&u64::from(id.raw()).to_le_bytes())
 }
 
-pub(super) fn progress(consumer: ConsumerId, slice: &Slice, done: u64) -> Vec<u8> {
-    // The record that older brokers know says exactly this much.
-    if slice.filters.is_empty() && slice.origin == 1 {
-        return build_cursor_update(consumer.raw(), done);
+/// One or two records. Older brokers know the first, which cannot say all.
+pub(super) fn progress(consumer: ConsumerId, slice: &Slice, done: &Done, out: &mut Vec<Vec<u8>>) {
+    let plain = slice.filters.is_empty() && slice.origin == 1;
+    if plain {
+        out.push(build_cursor_update(consumer.raw(), done.floor()));
     }
-    build_consumer_progress(consumer.raw(), slice.origin, done, &slice.filters)
+    if !plain || !done.open.is_empty() {
+        let Slice { filters, origin } = slice;
+        out.push(build_consumer_progress(consumer.raw(), *origin, done.top, &done.open, filters));
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +226,30 @@ mod tests {
         assert!(matches!(name, Some(Record::DeleteStream { name }) if name == b"orders"));
         let id = read(&delete_consumer(ConsumerId(300)));
         assert!(matches!(id, Some(Record::DeleteConsumer(ConsumerId(300)))));
+    }
+
+    #[test]
+    fn progress_is_read_back_and_an_older_broker_gets_the_floor() {
+        let slice = |filters: Vec<Vec<u8>>, origin| Slice { filters: filters.into(), origin };
+        let of = |slice: &Slice, done: &Done| {
+            let mut records = Vec::new();
+            progress(ConsumerId(3), slice, done, &mut records);
+            let read = records.iter().map(|r| match read(r) {
+                Some(Record::Progress { consumer: ConsumerId(3), slice, done }) => (slice, done),
+                _ => panic!("not the progress of 3"),
+            });
+            (records.iter().map(|r| r[0]).collect::<Vec<_>>(), read.last().unwrap())
+        };
+        let holes = Done { top: 9, open: vec![4, 7] };
+        let (plain, narrow) = (slice(vec![], 1), slice(vec![b"a.>".to_vec()], 1));
+        let (all, none) = (CMD_CONSUMER_PROGRESS, CMD_CURSOR_UPDATE);
+        assert_eq!(of(&plain, &Done::up_to(9)), (vec![none], (plain.clone(), Done::up_to(9))));
+        assert_eq!(of(&plain, &holes), (vec![none, all], (plain.clone(), holes.clone())));
+        assert_eq!(of(&narrow, &holes), (vec![all], (narrow.clone(), holes.clone())));
+
+        let mut records = Vec::new();
+        progress(ConsumerId(3), &plain, &holes, &mut records);
+        assert_eq!(records[0], build_cursor_update(3, 3));
     }
 
     /// The log may say anything: nothing of it may take the broker down.

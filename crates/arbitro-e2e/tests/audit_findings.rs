@@ -4,9 +4,8 @@
 //! finding it names is open. They are expected to be red until fixed.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::{receive, TestServer, TestServerBuilder};
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -107,20 +106,9 @@ async fn fire_and_forget_is_not_redelivered_while_a_sibling_is_capped() {
 
     publish(&client, sid, b"ff.a", N).await;
 
-    let mut seen = HashSet::new();
-    let mut total = 0u64;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
-    while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, free_handle.recv()).await {
-        total += 1;
-        seen.insert(msg.seq);
-    }
-
-    assert_eq!(seen.len() as u64, N, "every message must arrive once");
-    assert_eq!(
-        total, N,
-        "fire-and-forget got {total} deliveries for {N} messages: {} duplicates",
-        total - N
-    );
+    let got = receive(&mut free_handle, N as usize).await;
+    let got: Vec<u64> = got.iter().map(|m| m.seq).collect();
+    assert_eq!(got, (1..=N).collect::<Vec<_>>(), "each message once");
     server.shutdown().await;
 }
 
@@ -149,9 +137,8 @@ async fn an_unacked_gap_survives_a_restart() {
                 msg.ack();
             }
         }
-        // Let the acks reach the broker before it stops.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        drop(handle);
+        // Answered in order, so after this the broker has the acks.
+        client.get_stream(b"gap").await.expect("round trip");
         server.shutdown().await;
         (sid, cid)
     };
@@ -160,15 +147,9 @@ async fn an_unacked_gap_survives_a_restart() {
     let client = server.connect().await;
     let mut handle = client.subscribe(sid, cid, b"").await.expect("resubscribe");
 
-    let mut redelivered = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, handle.recv()).await {
-        redelivered.push(msg.seq);
-    }
-    assert!(
-        redelivered.contains(&2),
-        "seq 2 was never acked, yet after restart the consumer got {redelivered:?}"
-    );
+    let got = receive(&mut handle, 1).await;
+    let got: Vec<u64> = got.iter().map(|m| m.seq).collect();
+    assert_eq!(got, [2], "the one that was not acked");
     server.shutdown().await;
 }
 
@@ -193,8 +174,6 @@ async fn control_unacked_messages_return_after_a_restart() {
                 .expect("delivery")
                 .expect("open");
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        drop(handle);
         server.shutdown().await;
         (sid, cid)
     };
@@ -202,12 +181,9 @@ async fn control_unacked_messages_return_after_a_restart() {
     let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
     let client = server.connect().await;
     let mut handle = client.subscribe(sid, cid, b"").await.expect("resubscribe");
-    let mut redelivered = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, handle.recv()).await {
-        redelivered.push(msg.seq);
-    }
-    assert_eq!(redelivered, vec![1, 2, 3], "nothing acked, all three must return");
+    let got = receive(&mut handle, 3).await;
+    let got: Vec<u64> = got.iter().map(|m| m.seq).collect();
+    assert_eq!(got, [1, 2, 3], "nothing acked, all three must return");
     server.shutdown().await;
 }
 

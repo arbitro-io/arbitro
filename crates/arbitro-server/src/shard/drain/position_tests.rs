@@ -15,6 +15,7 @@ fn place(slot: u32, addressee: Addressee, filter: &str, start: u64) -> PlaceDef 
         filters: filters(filter),
         origin: 1,
         start,
+        owed: [].into(),
         joined: 0,
         acks: true,
     }
@@ -138,6 +139,18 @@ fn what_is_owed_is_asked_about_until_nothing_changes() {
     assert_eq!(plan(&mut p, &[]).0, vec![0]);
     p.at_mut(0).owed.settle(2);
     assert!(plan(&mut p, &[]).0.is_empty());
+}
+
+/// Said once: what was settled meanwhile is not owed again by a new snapshot.
+#[test]
+fn a_place_may_begin_with_something_owed() {
+    let mut p = Positions::default();
+    let defs = [PlaceDef { owed: [2, 3].into(), ..place(0, ALONE, "", 5) }];
+    p.sync(&defs, &[(0, A)]);
+    assert_eq!(plan(&mut p, &[]).0, vec![0]);
+    p.at_mut(0).owed.settle(2);
+    p.sync(&defs, &[(0, A)]);
+    assert!(!p.at(0).owed.contains(2) && p.at(0).owed.contains(3));
 }
 
 #[test]

@@ -129,19 +129,25 @@ pub fn build_cursor_update(consumer_id: u32, last_acked_seq: u64) -> Vec<u8> {
     build_command(CMD_CURSOR_UPDATE, &body)
 }
 
-const PROGRESS_FIXED: usize = 4 + 8 + 8;
+const PROGRESS_FIXED: usize = 4 + 8 + 8 + 4;
 
 /// Build a consumer progress metadata command.
 pub fn build_consumer_progress(
     consumer_id: u32,
     origin: u64,
     done: u64,
+    open: &[u64],
     filters: &[Vec<u8>],
 ) -> Vec<u8> {
-    let mut body = Vec::with_capacity(PROGRESS_FIXED + filters.iter().map(|f| 2 + f.len()).sum::<usize>());
+    let named: usize = filters.iter().map(|f| 2 + f.len()).sum();
+    let mut body = Vec::with_capacity(PROGRESS_FIXED + 8 * open.len() + named);
     body.extend_from_slice(&consumer_id.to_le_bytes());
     body.extend_from_slice(&origin.to_le_bytes());
     body.extend_from_slice(&done.to_le_bytes());
+    body.extend_from_slice(&(open.len() as u32).to_le_bytes());
+    for seq in open {
+        body.extend_from_slice(&seq.to_le_bytes());
+    }
     for filter in filters {
         body.extend_from_slice(&(filter.len() as u16).to_le_bytes());
         body.extend_from_slice(filter);
@@ -150,13 +156,14 @@ pub fn build_consumer_progress(
 }
 
 /// View over the body of a [`CMD_CONSUMER_PROGRESS`] command:
-/// `[4 consumer_id LE][8 origin LE][8 done LE]([2 len LE][filter])*`.
+/// `[4 consumer_id LE][8 origin LE][8 done LE][4 count LE]([8 seq LE])*([2 len LE][filter])*`.
 pub struct ConsumerProgressView<'a> {
     pub consumer_id: u32,
     /// First seq the consumer's deliver policy allowed.
     pub origin: u64,
-    /// Everything the filters admit is finished up to here.
+    /// Everything the filters admit is finished up to here, but for `open`.
     pub done: u64,
+    open: &'a [[u8; 8]],
     filters: &'a [u8],
 }
 
@@ -165,15 +172,24 @@ impl<'a> ConsumerProgressView<'a> {
     pub fn new(body: &'a [u8]) -> Option<Self> {
         let (consumer_id, rest) = body.split_first_chunk::<4>()?;
         let (origin, rest) = rest.split_first_chunk::<8>()?;
-        let (done, filters) = rest.split_first_chunk::<8>()?;
+        let (done, rest) = rest.split_first_chunk::<8>()?;
+        let (count, rest) = rest.split_first_chunk::<4>()?;
+        let open = 8usize.checked_mul(u32::from_le_bytes(*count) as usize)?;
+        let (open, filters) = rest.split_at_checked(open)?;
         let view = Self {
             consumer_id: u32::from_le_bytes(*consumer_id),
             origin: u64::from_le_bytes(*origin),
             done: u64::from_le_bytes(*done),
+            open: open.as_chunks().0,
             filters,
         };
         let named: usize = view.filters().map(|f| 2 + f.len()).sum();
         (named == filters.len()).then_some(view)
+    }
+
+    /// Given and not finished, in order.
+    pub fn open(&self) -> impl Iterator<Item = u64> + 'a {
+        self.open.iter().map(|seq| u64::from_le_bytes(*seq))
     }
 
     pub fn filters(&self) -> impl Iterator<Item = &'a [u8]> {
@@ -296,15 +312,14 @@ mod tests {
     #[test]
     fn roundtrip_consumer_progress() {
         for filters in [vec![], vec![b"a.>".to_vec(), b"b".to_vec()]] {
-            let cmd = build_consumer_progress(7, 3, 99, &filters);
+            let cmd = build_consumer_progress(7, 3, 99, &[5, 60], &filters);
             let body = MetadataCommandView::new(&cmd).unwrap().body();
             let view = ConsumerProgressView::new(body).unwrap();
             assert_eq!((view.consumer_id, view.origin, view.done), (7, 3, 99));
+            assert_eq!(view.open().collect::<Vec<_>>(), [5, 60]);
             assert_eq!(view.filters().collect::<Vec<_>>(), filters);
-            if !filters.is_empty() {
-                assert!(ConsumerProgressView::new(&body[..body.len() - 1]).is_none());
-            }
-            assert!(ConsumerProgressView::new(&body[..19]).is_none());
+            assert!(ConsumerProgressView::new(&body[..body.len() - 1]).is_none());
+            assert!(ConsumerProgressView::new(&body[..23]).is_none());
         }
     }
 

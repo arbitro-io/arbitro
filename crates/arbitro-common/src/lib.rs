@@ -24,7 +24,7 @@ pub use gate::Gate;
 pub use hierarchical_wheel::{HierarchicalTimingWheel, Insert};
 pub use id_pool::{IdPool, PoolError, PoolSnapshot};
 pub use name_registry::NameRegistry;
-pub use progress::{Progress, Slice};
+pub use progress::{Done, Progress, Slice};
 pub use wheel::TimingWheel;
 
 /// Re-export of the foldhash crate so downstream crates can build

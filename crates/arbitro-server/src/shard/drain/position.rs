@@ -39,11 +39,13 @@ pub(in crate::shard) struct Position {
 
 impl Position {
     fn new(def: PlaceDef) -> Self {
+        let mut owed = Owed::new();
+        def.owed.iter().for_each(|&seq| owed.add(seq));
         Self {
             next: Some(def.start),
             def,
             readers: Vec::new(),
-            owed: Owed::new(),
+            owed,
             family: 0,
             shared_socket: None,
             moving: false,

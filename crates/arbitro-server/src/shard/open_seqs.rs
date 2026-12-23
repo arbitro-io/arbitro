@@ -24,6 +24,10 @@ impl OpenSeqs {
         self.seqs.front().copied()
     }
 
+    pub(super) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.seqs.iter().copied().filter(|s| s & DONE == 0)
+    }
+
     #[inline]
     pub(super) fn insert(&mut self, seq: u64) {
         if self.seqs.back().is_none_or(|last| last & !DONE < seq) {

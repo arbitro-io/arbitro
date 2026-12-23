@@ -1,5 +1,6 @@
 use super::*;
 use crate::shard::place::filters;
+use arbitro_common::Done;
 
 const FANOUT: Addressee = Addressee::Consumer(ConsumerId(1));
 const GROUP: Addressee = Addressee::Queue(QueueId(1));
@@ -25,15 +26,19 @@ fn start(l: &Ledger, id: PlaceId) -> u64 {
     l.defs().iter().find(|d| d.id == id).expect("a live place").start
 }
 
-/// Up to where what this reader asked for is finished.
-fn floor(l: &Ledger, binding: u32) -> u64 {
+/// How much of what this reader asked for is finished.
+fn done(l: &Ledger, binding: u32) -> Done {
     let id = l.place_of(BindingId(binding)).expect("a reader");
     let def = l.defs().into_iter().find(|d| d.id == id).expect("a live place");
     let slice = Slice {
         filters: def.filters,
         origin: def.origin,
     };
-    l.progress(def.addressee)[&slice]
+    l.progress(def.addressee)[&slice].clone()
+}
+
+fn all_but(top: u64, open: &[u64]) -> Done {
+    Done { top, open: open.to_vec() }
 }
 
 #[test]
@@ -42,28 +47,63 @@ fn a_reconnect_goes_on_at_the_place_it_left() {
     let first = l.join(BindingId(1), reader(FANOUT, "", 1));
     assert!(l.given(first, 1..=5));
     l.finish(first, 1);
-    assert_eq!(floor(&l, 1), 1);
+    assert_eq!(done(&l, 1), Done::up_to(1), "the rest is in flight");
     l.leave(BindingId(1));
     let again = l.join(BindingId(2), reader(FANOUT, "", 6));
     assert_eq!(again, first);
     for seq in 2..=5 {
         l.finish(again, seq);
     }
-    assert_eq!(floor(&l, 2), 5, "nothing given is unfinished");
+    assert_eq!(done(&l, 2), Done::up_to(5), "nothing given is unfinished");
 }
 
 #[test]
-fn an_unfinished_message_holds_the_floor_and_nothing_else_does() {
+fn an_unfinished_message_is_all_that_is_kept_for_later() {
     let mut l = Ledger::default();
     let p = l.join(BindingId(1), reader(FANOUT, "a", 1));
-    l.given(p, [10, 20, 30].into_iter());
+    l.given(p, [10, 20, 30, 40].into_iter());
     l.finish(p, 10);
     l.finish(p, 30);
-    assert_eq!(floor(&l, 1), 19);
+    assert_eq!(done(&l, 1), all_but(30, &[20]));
     l.finish(p, 20);
-    assert_eq!(floor(&l, 1), 30);
+    assert_eq!(done(&l, 1), Done::up_to(30));
     l.finish(p, 20);
-    assert_eq!(floor(&l, 1), 30, "a second ack changes nothing");
+    assert_eq!(done(&l, 1), Done::up_to(30), "a second ack changes nothing");
+}
+
+/// One that nobody acks does not bring back what was acked after it.
+#[test]
+fn after_a_restart_only_the_unfinished_ones_are_owed() {
+    let mut before = Ledger::default();
+    let p = before.join(BindingId(1), reader(FANOUT, "", 1));
+    before.given(p, 1..=100);
+    (1..=90).filter(|seq| seq % 40 != 0).for_each(|seq| before.finish(p, seq));
+
+    let mut l = Ledger::default();
+    l.recall(FANOUT, before.progress(FANOUT));
+    assert_eq!(l.cursor(FANOUT), 39);
+    let p = l.join(BindingId(1), reader(FANOUT, "", 101));
+    let def = l.defs().remove(0);
+    assert_eq!((def.start, &def.owed[..]), (91, &[40, 80][..]));
+    assert_eq!(l.progress(FANOUT), before.progress(FANOUT), "nothing happened yet");
+
+    for (seq, cursor) in [(40, 79), (80, 90)] {
+        l.given(p, std::iter::once(seq));
+        l.finish(p, seq);
+        assert_eq!(l.cursor(FANOUT), cursor, "91 to 100 come again");
+    }
+    assert_eq!(done(&l, 1), Done::up_to(90));
+}
+
+#[test]
+fn past_the_cap_what_follows_comes_again() {
+    let mut l = Ledger::default();
+    let p = l.join(BindingId(1), reader(FANOUT, "", 1));
+    let last = 3 * OPEN_CAP as u64;
+    l.given(p, 1..=last);
+    (1..=last).filter(|seq| seq % 2 == 0).for_each(|seq| l.finish(p, seq));
+    let done = done(&l, 1);
+    assert_eq!((done.top, done.open.len()), (2 * OPEN_CAP as u64, OPEN_CAP));
 }
 
 #[test]
@@ -104,23 +144,21 @@ fn a_place_begins_after_what_a_wider_one_finished() {
     assert_eq!(start(&l, wide), 1, "the narrow one was never given the rest");
 }
 
-/// A place steps over what a sibling has. Were that not counted, a restart
-/// would take it for finished.
+/// A place steps over what a sibling has, also after a restart. So whatever is
+/// behind it has to be owed by the sibling, or still ahead of both.
 #[test]
-fn what_a_sibling_has_open_holds_the_floor_of_an_overlapping_filter() {
+fn what_a_place_stepped_over_is_open_at_its_sibling() {
     let mut l = Ledger::default();
     let left = l.join(BindingId(1), reader(GROUP, "a.*", 1));
     let wide = l.join(BindingId(2), reader(GROUP, "", 1));
-    let apart = l.join(BindingId(3), reader(GROUP, "b", 1));
-    l.given(left, std::iter::once(4));
-    for (place, seq) in [(wide, 5), (apart, 6)] {
-        l.given(place, std::iter::once(seq));
-        l.finish(place, seq);
-    }
-    assert_eq!(floor(&l, 2), 3);
-    assert_eq!(floor(&l, 3), 6, "no subject is both");
-    l.finish(left, 4);
-    assert_eq!(floor(&l, 2), 5);
+    l.given(left, [4, 8].into_iter());
+    l.given(wide, [5, 7, 9].into_iter());
+    l.finish(wide, 7);
+    assert_eq!(done(&l, 1), all_but(7, &[4]));
+    assert_eq!(done(&l, 2), all_but(7, &[5]), "8 is ahead of both");
+    l.finish(wide, 9);
+    assert_eq!(done(&l, 1), all_but(8, &[4, 8]));
+    assert_eq!(done(&l, 2), all_but(9, &[5]));
 }
 
 /// The client drops what it remembers of its acks up to the cursor.
@@ -143,7 +181,7 @@ fn after_a_restart_the_cursor_waits_for_the_filter_that_got_least_far() {
     let mut l = Ledger::default();
     let known = [("a", 50), ("b", 30)].map(|(filter, done)| {
         let filters = asked(filter);
-        (Slice { filters, origin: 1 }, done)
+        (Slice { filters, origin: 1 }, Done::up_to(done))
     });
     l.recall(FANOUT, known.into_iter().collect());
     assert_eq!(l.cursor(FANOUT), 30);
@@ -161,9 +199,8 @@ fn only_who_got_further_is_said_to_have_moved() {
     let mut l = Ledger::default();
     let p = l.join(BindingId(1), reader(FANOUT, "", 1));
     l.given(p, 1..=3);
+    assert!(!l.has_moved(), "nothing is finished");
     l.finish(p, 2);
-    assert!(!l.has_moved(), "1 is still open");
-    l.finish(p, 1);
     assert_eq!(l.take_moved(), [FANOUT]);
     assert!(!l.has_moved());
 }
@@ -176,7 +213,7 @@ fn after_a_restart_each_filter_goes_on_where_it_was() {
         filters: asked(filter),
         origin: 1,
     };
-    let known = [("a", 50), ("b", 80)].map(|(f, done)| (slice(f), done));
+    let known = [("a", 50), ("b", 80)].map(|(f, done)| (slice(f), Done::up_to(done)));
     l.recall(GROUP, known.into_iter().collect());
     assert!(l.knows(GROUP));
     let b = l.join(BindingId(1), reader(GROUP, "b", 100));
@@ -212,7 +249,7 @@ fn a_recycled_slot_ignores_news_of_the_place_before() {
     let new = l.join(BindingId(2), reader(FANOUT, "", 1));
     assert_eq!(new.slot, old.slot);
     assert!(!l.given(old, 1..=3));
-    assert_eq!(floor(&l, 2), 0);
+    assert_eq!(done(&l, 2), Done::default());
 }
 
 #[test]

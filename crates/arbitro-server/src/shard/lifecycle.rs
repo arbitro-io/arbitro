@@ -40,7 +40,7 @@ impl CommandWorker {
             let stream = self.names.consumer_stream(*consumer);
             stream.is_some_and(|s| self.stream_retention.contains_key(&s))
         });
-        let ends = acked.flat_map(|(_, _, slices)| slices.values().map(|done| done + 1));
+        let ends = acked.flat_map(|(_, _, slices)| slices.values().map(|done| done.top + 1));
         let next = births.chain(ends).max().unwrap_or(0);
         self.store.lock().skip_to(next);
     }

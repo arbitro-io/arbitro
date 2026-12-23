@@ -73,7 +73,7 @@ use parking_lot::Mutex;
 use arbitro_engine_v2::types::{ConsumerId, QueueId, StreamId, SubscriptionId};
 
 use crate::id_pool::{IdPool, PoolSnapshot};
-use crate::progress::{advance, Progress, Slice};
+use crate::progress::{advance, Done, Progress, Slice};
 
 /// Shared wire-id → engine-id registry.
 #[derive(Debug)]
@@ -1147,13 +1147,15 @@ impl NameRegistry {
         }
         let before = g.consumer_progress.entry(consumer).or_default();
         for (slice, done) in &mut now {
-            *done = before.get(slice).map_or(*done, |&known| known.max(*done));
+            if let Some(known) = before.remove(slice).filter(|known| known.is_past(done)) {
+                *done = known;
+            }
         }
         *before = now;
     }
 
     /// What one record of the command log says about it.
-    pub fn restore_consumer_progress(&self, consumer: ConsumerId, slice: Slice, done: u64) {
+    pub fn restore_consumer_progress(&self, consumer: ConsumerId, slice: Slice, done: Done) {
         let mut g = self.inner.lock();
         if g.has_consumer(consumer) {
             advance(g.consumer_progress.entry(consumer).or_default(), slice, done);
@@ -1393,12 +1395,13 @@ mod tests {
         assert!(r.get_or_create_queue(stream, b"job-0").is_some());
     }
 
-    fn progress(of: &[(&str, u64)]) -> Progress {
+    fn progress(of: &[(&str, u64, &[u64])]) -> Progress {
         let slice = |filter: &str| Slice {
             filters: vec![filter.as_bytes().to_vec()].into(),
             origin: 1,
         };
-        of.iter().map(|&(filter, done)| (slice(filter), done)).collect()
+        let done = |top, open: &[u64]| Done { top, open: open.to_vec() };
+        of.iter().map(|&(filter, top, open)| (slice(filter), done(top, open))).collect()
     }
 
     #[test]
@@ -1406,15 +1409,18 @@ mod tests {
         let r = NameRegistry::new();
         let (stream, _) = r.get_or_create_stream(7);
         let (id, _) = r.get_or_create_consumer(stream, b"c");
-        r.set_consumer_progress(id, progress(&[("a", 5)]));
+        r.set_consumer_progress(id, progress(&[("a", 5, &[])]));
         assert!(r.consumer_progress(id).is_empty(), "not a consumer yet");
 
         r.set_consumer_stream(id, stream);
-        for (slice, done) in progress(&[("a", 9), ("b", 7), ("gone", 1)]) {
+        let known: [(&str, u64, &[u64]); 4] =
+            [("a", 9, &[2]), ("b", 7, &[]), ("c", 7, &[3, 4]), ("gone", 1, &[])];
+        for (slice, done) in progress(&known) {
             r.restore_consumer_progress(id, slice, done);
         }
-        r.set_consumer_progress(id, progress(&[("a", 5), ("b", 8)]));
-        assert_eq!(r.consumer_progress(id), progress(&[("a", 9), ("b", 8)]));
+        r.set_consumer_progress(id, progress(&[("a", 5, &[]), ("b", 8, &[6]), ("c", 7, &[4])]));
+        let further: [(&str, u64, &[u64]); 3] = [("a", 9, &[2]), ("b", 8, &[6]), ("c", 7, &[4])];
+        assert_eq!(r.consumer_progress(id), progress(&further));
 
         r.remove_consumer(stream, b"c");
         let (again, _) = r.get_or_create_consumer(stream, b"other");

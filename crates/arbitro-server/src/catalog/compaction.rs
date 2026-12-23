@@ -53,8 +53,9 @@ pub(super) fn commands(
     let freed = stream_ids.free_slots.iter();
     out.extend(freed.map(|id| records::delete_stream(&names_of_fillers[id])));
     for (consumer, _, progress) in names.progress_snapshot() {
-        let done = progress.iter().filter(|(_, done)| **done > 0);
-        out.extend(done.map(|(slice, done)| records::progress(consumer, slice, *done)));
+        for (slice, done) in progress.iter().filter(|(_, done)| done.top > 0) {
+            records::progress(consumer, slice, done, &mut out);
+        }
     }
     Ok(out)
 }
