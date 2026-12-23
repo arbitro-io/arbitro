@@ -227,29 +227,9 @@ impl ArbitroStateMachine {
     }
 
     async fn do_delete_stream(router: &ShardRouter, name: &str) {
-        let name_bytes = name.as_bytes();
-        let wire_stream = wire_hash_32(name_bytes);
-        let seq_stream = match router.names().stream_seq(wire_stream) {
-            Some(s) => s,
-            None => {
-                tracing::trace!(name, "state_machine: delete_stream — not found");
-                return;
-            }
-        };
-        let shard = router.shard_for(seq_stream);
-
-        // Snapshot cascaded consumers before engine removes them.
-        let cascaded_consumers = router.names().consumers_for_stream(seq_stream);
-
-        match shard.delete_stream(seq_stream, true).await {
-            Ok(_) => {
-                for cid in cascaded_consumers {
-                    router.names().remove_consumer_by_id(cid);
-                }
-                router.names().remove_stream(wire_stream);
-                router.invalidate_list_cache();
-                tracing::debug!(name, "state_machine: stream deleted");
-            }
+        match router.delete_stream(wire_hash_32(name.as_bytes())).await {
+            Ok(false) => tracing::trace!(name, "state_machine: delete_stream — not found"),
+            Ok(true) => tracing::debug!(name, "state_machine: stream deleted"),
             Err(e) => {
                 tracing::warn!(name, error = ?e, "state_machine: delete_stream failed");
             }

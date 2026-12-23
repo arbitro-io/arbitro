@@ -1,78 +1,109 @@
-//! Session — per-connection transport handle.
+//! Session — what the rest of the broker holds of a connection.
 //!
-//! Each connection owns a dedicated async writer task that drains an
-//! MPSC channel of pre-encoded `Bytes` frames and calls `write_all`
-//! on `OwnedWriteHalf`. All send paths (dispatch, drain, keepalive) are
-//! non-blocking `try_send` — backpressure drops the frame if the per-conn
-//! queue is full, preventing deadlocks in the shared tokio runtime.
+//! The socket belongs to the connection's own tasks (`transport/connection.rs`
+//! and `transport/writer.rs`). Everyone else queues frames here, without ever
+//! waiting, or asks for the connection to be closed.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
-/// Outbound frame queue capacity per connection.
-pub const CONN_WRITE_CAP: usize = 4096;
+use crate::auth::Identity;
 
-/// Per-connection transport handle. NOT lifecycle — engine owns that.
+/// SEC-6: what a connection may create only so many of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaKind {
+    Stream,
+    Consumer,
+    Cron,
+}
+
 pub struct Session {
-    /// Sender half of the per-connection frame queue. Non-blocking
-    /// `try_send` pushes frames; the writer task drains them.
-    pub write_tx: mpsc::Sender<Bytes>,
-    /// Last activity timestamp (epoch-millis since UNIX_EPOCH) — for
-    /// idle timeout / keepalive. **F8**: AtomicU64 instead of `Instant`
-    /// so `touch()` doesn't need to take the registry mutex; readers
-    /// (idle sweep + keepalive sweep) load with Relaxed.
-    pub last_activity: AtomicU64,
-    /// **M8**: writer feedback — set to `true` by the writer task when
-    /// `write_all` hits an I/O error. The drain path reads this with
-    /// `Relaxed` to detect dead connections before wasting frames into
-    /// the channel. Shared via `Arc` so the writer task can outlive the
-    /// session map entry during shutdown races.
-    pub write_failed: Arc<AtomicBool>,
-    /// **M8**: total frames successfully written to the socket. The
-    /// writer task increments after each `write_all` success. Used for
-    /// observability and back-pressure detection (compare with frames
-    /// enqueued via `try_send`).
-    pub frames_written: Arc<AtomicU64>,
-    /// Who this connection authenticated as. Written once, by the handshake,
-    /// immediately after credentials are accepted; never mutated afterwards
-    /// (there is no re-auth — credential rotation means reconnecting).
-    ///
-    /// This is the authorization seam. A per-action permission check is
-    /// `registry.identity(conn_id)` inside the `match action` in
-    /// `transport::dispatch_v2` — which already holds `conn_id` and the
-    /// registry, so no signature anywhere needs to change. `Arc` so readers
-    /// clone a pointer, not a `Vec<Permission>`, while holding the map lock.
-    pub identity: Arc<crate::auth::Identity>,
-    /// Fired when the registry drops the session (eviction, idle, slow
-    /// consumer, Disconnect): the read loop stops reading frames on it.
-    pub closed: Arc<SessionClosed>,
+    pub id: u64,
+    queue: mpsc::Sender<Bytes>,
+    closed: CancellationToken,
+    /// Who the peer proved to be, for a check per action in `dispatch_v2`.
+    /// Set once, by the handshake: another identity is another connection.
+    identity: OnceLock<Identity>,
+    /// By `QuotaKind`.
+    created: [AtomicU32; 3],
+    /// H10: of the whole broker.
+    dropped_frames: Arc<AtomicU64>,
 }
 
-/// One-shot close signal from the registry to a connection's read loop.
-#[derive(Default)]
-pub struct SessionClosed {
-    flag: AtomicBool,
-    notify: tokio::sync::Notify,
-}
+impl Session {
+    pub(crate) fn new(id: u64, queue: mpsc::Sender<Bytes>, dropped_frames: Arc<AtomicU64>) -> Self {
+        Self {
+            id,
+            queue,
+            closed: CancellationToken::new(),
+            identity: OnceLock::new(),
+            created: Default::default(),
+            dropped_frames,
+        }
+    }
 
-impl SessionClosed {
+    /// Queue a frame for the peer. `false`: it is lost, and so is the
+    /// connection.
+    pub fn send(&self, frame: Bytes) -> bool {
+        let refused = match self.queue.try_send(frame) {
+            Ok(()) => return true,
+            Err(refused) => refused,
+        };
+        // ROB-22: the peer would never know that it missed one.
+        if matches!(refused, TrySendError::Full(_)) && !self.is_closed() {
+            tracing::warn!(conn_id = self.id, "outbound queue full, closing slow connection");
+            self.close();
+        }
+        self.dropped_frames.fetch_add(1, Relaxed);
+        false
+    }
+
+    /// The queue itself, for the drain: it asks for room before it builds a
+    /// frame.
+    pub fn queue(&self) -> mpsc::Sender<Bytes> {
+        self.queue.clone()
+    }
+
+    /// Nothing more is taken from the peer. It still gets what is queued.
     pub fn close(&self) {
-        self.flag.store(true, std::sync::atomic::Ordering::Release);
-        // One waiter (the read loop): notify_one keeps the permit if it is not parked yet.
-        self.notify.notify_one();
+        self.closed.cancel();
     }
 
     pub fn is_closed(&self) -> bool {
-        self.flag.load(std::sync::atomic::Ordering::Acquire)
+        self.closed.is_cancelled()
     }
 
-    pub async fn wait(&self) {
-        while !self.is_closed() {
-            self.notify.notified().await;
-        }
+    pub async fn closed(&self) {
+        self.closed.cancelled().await;
+    }
+
+    /// For a task without which there is no connection.
+    pub(crate) fn close_on_drop(&self) -> DropGuard {
+        self.closed.clone().drop_guard()
+    }
+
+    pub fn set_identity(&self, identity: Identity) {
+        let _already = self.identity.set(identity);
+    }
+
+    pub fn identity(&self) -> Option<&Identity> {
+        self.identity.get()
+    }
+
+    /// `false`: it has `limit` of them already (0 = no limit).
+    pub(crate) fn count_created(&self, kind: QuotaKind, limit: u32) -> bool {
+        let more = |count| (limit == 0 || count < limit).then_some(count + 1);
+        self.created[kind as usize].fetch_update(Relaxed, Relaxed, more).is_ok()
+    }
+
+    pub(crate) fn count_undone(&self, kind: QuotaKind) {
+        let fewer = |count: u32| count.checked_sub(1);
+        let _none = self.created[kind as usize].fetch_update(Relaxed, Relaxed, fewer);
     }
 }
 

@@ -76,14 +76,6 @@ impl CommandWorker {
         let _ = cmd.reply.send(ListStreamsReply { streams });
     }
 
-    pub(super) fn handle_store_info(&mut self, cmd: StoreInfoCmd) {
-        let info = self.store.lock().info();
-        let _ = cmd.reply.send(StoreInfoReply {
-            messages: info.messages,
-            bytes: info.bytes,
-        });
-    }
-
     // ── Consumers ───────────────────────────────────────────────────────
 
     pub(super) fn handle_create_consumer(&mut self, cmd: CreateConsumerCmd) {

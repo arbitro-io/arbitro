@@ -3,9 +3,8 @@
 //! Every publish is stored whole or refused whole, and its msg_ids count as
 //! seen only if it was stored: a client must be able to retry a refusal.
 
-use arbitro_common::name_registry::{PublishRules, StreamQuota};
+use arbitro_common::name_registry::PublishRules;
 use arbitro_engine_v2::types::StreamId;
-use arbitro_proto::config::DiscardPolicy;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::header::entry_flag;
 use arbitro_proto::v2::ingress::batch_pub_frame::{
@@ -15,17 +14,18 @@ use arbitro_proto::v2::ingress::pub_delayed_frame::PubDelayedFrame;
 use arbitro_proto::v2::ingress::pub_frame::PubFrame;
 use arbitro_proto::v2::ingress::pub_with_reply::PubWithReplyFrame;
 use arbitro_proto::wire::msg_headers::{
-    encode_extended_payload, encode_extended_payload_vec, ExtendedPayload, HeadersBlock, HDR_MSG_ID,
+    encode_extended_payload, encode_extended_payload_vec, ExtendedPayload, HeadersBlock,
+    HDR_MSG_ID,
 };
 use arbitro_store::flags::{HAS_HEADERS, HAS_REPLY_TO};
-use arbitro_store::{EntryRef, Keep, Store, StoreError, StreamUsage};
+use arbitro_store::{EntryRef, StoreError};
 use bytes::Bytes;
 use smallvec::SmallVec;
 use zerocopy::FromBytes;
 
 use crate::common::reply_v2::{send_error_v2, send_rep_ok_v2};
-use crate::delayed::{stamp_now_ms, DelayedAppendError, SharedDelayedJournal};
-use crate::shard::idempotency::idempotency_for_stream;
+use crate::delayed::{stamp_now_ms, DelayedAppendError};
+use crate::shard::idempotency::{idempotency_for_stream, stored_msg_id};
 use crate::shard::router::ShardRouter;
 use crate::transport::ConnectionRegistry;
 
@@ -119,17 +119,14 @@ pub(super) fn publish_batch(frame: &Bytes, server: &ShardRouter) -> Outcome {
     admit(server, &rules, &ids, || append(server, &rules, &entries))
 }
 
-/// The quota is checked now, against what the stream holds now: a message
-/// accepted here is appended when it matures even if the stream filled up
-/// meanwhile. Its msg_id is remembered from now, in memory only.
-pub(super) fn publish_delayed(
-    frame: &Bytes,
-    server: &ShardRouter,
-    journal: &Option<SharedDelayedJournal>,
-) -> Outcome {
+/// Everything is checked now, against what the stream holds now: a message
+/// accepted here is stored when it is due, however full the stream is by then.
+/// Its msg_id is taken from now.
+pub(super) fn publish_delayed(frame: &Bytes, server: &ShardRouter) -> Outcome {
     let f = PubDelayedFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;
     f.validate()?;
-    let rules = rules_for(server, f.body.stream_id.get())?;
+    let wire_stream = f.body.stream_id.get();
+    let rules = rules_for(server, wire_stream)?;
 
     let mut buf = Wrapped::new();
     let (payload, flags) = with_msg_id(&mut buf, f.payload(), f.msg_id());
@@ -140,20 +137,20 @@ pub(super) fn publish_delayed(
         return admit(server, &rules, ids, || append(server, &rules, &[entry]));
     }
 
-    // Parking needs a data_dir: without one there is no journal.
-    let journal = journal.as_ref().ok_or(ErrorCode::InternalError)?;
-    // Direct read, not the server's cached clock: the cache is refreshed on a
-    // timer, so a deadline stamped from it would mature early.
     let now_ms = stamp_now_ms();
-    // A wire u64: wrapping would yield a deadline in the past.
-    let deliver_at_ms = now_ms.checked_add(f.delay_ms()).ok_or(ErrorCode::InvalidLength)?;
+    let entry = EntryRef {
+        // A wire u64: wrapping would yield a time in the past.
+        deliver_at_ms: now_ms.checked_add(f.delay_ms()).ok_or(ErrorCode::InvalidLength)?,
+        ..entry
+    };
     admit(server, &rules, ids, || {
-        let usage = server.store_for(rules.stream).lock().stream_usage(rules.stream.raw());
-        check_quota(&rules.quota, usage, &[entry])?;
-        journal
-            .lock()
-            .append(now_ms, deliver_at_ms, rules.stream.raw(), f.subject(), payload, flags)
-            .map_err(delayed_refusal)?;
+        server.check_append(rules.stream, &rules.quota, &entry).map_err(store_refusal)?;
+        let mut journal = server.delayed().lock();
+        // Whoever deletes a stream forgets what waits for it under this lock.
+        if server.names().stream_seq(wire_stream) != Some(rules.stream) {
+            return Err(ErrorCode::StreamNotFound);
+        }
+        journal.append(now_ms, &entry).map_err(delayed_refusal)?;
         Ok(0)
     })
 }
@@ -186,55 +183,9 @@ fn admit(
     outcome
 }
 
-/// Append within the stream's quota, and wake the drain. One lock for the
-/// check and the append: two publishers cannot both take the last place.
 #[inline]
 fn append(server: &ShardRouter, rules: &PublishRules, entries: &[EntryRef<'_>]) -> Outcome {
-    let stream = rules.stream.raw();
-    // F7: one relaxed load instead of a `SystemTime::now()` syscall.
-    let now_ms = server.now_ms();
-    let mut store = server.store_for(rules.stream).lock();
-    if rules.quota.is_limited() {
-        check_quota(&rules.quota, store.stream_usage(stream), entries)?;
-    }
-    let first_seq = store.append_batch(entries, now_ms).map_err(store_refusal)?;
-    if rules.quota.is_limited() {
-        make_room(&mut **store, stream, &rules.quota, entries.len() as u64);
-    }
-    drop(store);
-    server.gate_for(rules.stream).release();
-    Ok(first_seq)
-}
-
-/// `DiscardPolicy::New` refuses what does not fit. `Old` makes room for it,
-/// but no room is enough for a message above `max_bytes` on its own.
-fn check_quota(
-    quota: &StreamQuota,
-    usage: StreamUsage,
-    entries: &[EntryRef<'_>],
-) -> Result<(), ErrorCode> {
-    let size = |e: &EntryRef<'_>| (e.subject.len() + e.payload.len()) as u64;
-    let fits = if quota.discard == DiscardPolicy::New as u8 {
-        let messages = usage.messages + entries.len() as u64;
-        let bytes = usage.bytes + entries.iter().map(size).sum::<u64>();
-        (quota.max_msgs == 0 || messages <= quota.max_msgs)
-            && (quota.max_bytes == 0 || bytes <= quota.max_bytes)
-    } else {
-        quota.max_bytes == 0 || entries.iter().all(|e| size(e) <= quota.max_bytes)
-    };
-    fits.then_some(()).ok_or(ErrorCode::StreamFull)
-}
-
-/// Drop the oldest messages of a stream over its quota. A little more than
-/// was added, so that an excess shrinks; retention takes a large one.
-fn make_room(store: &mut dyn Store, stream: u32, quota: &StreamQuota, added: u64) {
-    const EXTRA: u64 = 16;
-    let keep = Keep {
-        max_msgs: quota.max_msgs,
-        max_bytes: quota.max_bytes,
-        ..Keep::default()
-    };
-    store.trim_stream(stream, &keep, added + EXTRA);
+    server.append(rules.stream, &rules.quota, entries).map_err(store_refusal)
 }
 
 fn store_refusal(e: StoreError) -> ErrorCode {
@@ -281,11 +232,7 @@ fn msg_id_of<'a>(field: &'a [u8], payload: &'a [u8], packed: bool) -> &'a [u8] {
     if !field.is_empty() || !packed {
         return field;
     }
-    ExtendedPayload::ref_from_bytes(payload)
-        .ok()
-        .and_then(|ext| ext.headers_block())
-        .and_then(|headers| headers.get(HDR_MSG_ID))
-        .unwrap_or(&[])
+    stored_msg_id(HAS_HEADERS, payload).unwrap_or(&[])
 }
 
 /// The payload to store and its flag. A msg_id travels in the headers, where

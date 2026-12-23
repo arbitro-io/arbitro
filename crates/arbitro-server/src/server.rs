@@ -1,37 +1,34 @@
-//! ArbitroServer — TCP accept loop, per-connection I/O, keepalive, shutdown.
+//! ArbitroServer — puts the broker together, starts it and stops it.
 //!
-//! The server speaks **v2 only**. Every connection MUST start with a
-//! `HelloFrame` (`ARBITRO_MAGIC_V2` + 4 trailing bytes); anything else is
-//! closed immediately. After HELLO, the connection is a stream of
-//! `Header`-prefixed v2 frames dispatched by `dispatch_v2`.
+//! What is stored comes back first, then the background tasks start, and only
+//! then does anyone get to connect. It stops the other way round.
 
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
-use bytes::BytesMut;
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
-use zerocopy::IntoBytes;
-
-use arbitro_proto::action::Action;
-use arbitro_proto::error::ErrorCode;
-use arbitro_proto::v2::egress::rep_frame::RepErrFrame;
-use arbitro_proto::v2::header::{Header, HEADER_SIZE as HEADER_SIZE_V2};
-use arbitro_proto::v2::ingress::hello::{HelloFrame, HELLO_FRAME_SIZE};
-use arbitro_proto::v2::magic::ARBITRO_MAGIC_V2;
+use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{timeout_at, Instant};
 
 use arbitro_proto::lifecycle::LifeCycle;
 
 use crate::config::Config;
+use crate::cron::{cron_loop, CronRegistry};
+use crate::delayed::maturation;
+use crate::observe::{health, metrics, summary};
 use crate::persistence::command_log::SharedCommandLog;
+use crate::persistence::cursor_persist::CursorPersister;
+use crate::persistence::recovery::{rebuild_idempotency, ReplayApplier};
+use crate::persistence::shard_marker;
 use crate::shard::router::ShardRouter;
-use crate::transport::dispatch_v2;
-use crate::transport::registry::{ConnReader, ConnWriter};
-use crate::transport::ConnectionRegistry;
+use crate::transport::connection::{Limits, Service};
+use crate::transport::socket::Opener;
+use crate::transport::{listener, ConnectionRegistry};
 
-// Authentication lives in `crate::auth` — one enum, one call site (the
-// handshake below). Re-exported here because these names were public from
-// this module before the extraction.
+// Authentication lives in `crate::auth`. Re-exported here because these names
+// were public from this module first.
 pub use crate::auth::{AuthUser, Authenticator, Credentials, Identity, Permission};
 
 /// The running server — owns the shard router, connection registry, and lifecycle services.
@@ -41,43 +38,30 @@ pub struct ArbitroServer {
     registry: ConnectionRegistry,
     services: Vec<Box<dyn LifeCycle>>,
     command_log: Option<SharedCommandLog>,
-    /// Optional pre-bound accept socket. When set, `run_with_shutdown`
-    /// uses it instead of binding `config.listen_addr`. This lets a
-    /// caller (e.g. the e2e harness) bind `:0`, read the real port, and
-    /// hand the live listener over — closing the drop-and-rebind TOCTOU
-    /// window where another process could grab the port in between.
     listener: Option<TcpListener>,
+}
+
+/// What has to be over before the shards may stop, and what comes after.
+struct Running {
+    stop: watch::Sender<bool>,
+    /// Ends when no connection may ask a shard for anything any more.
+    busy: mpsc::Receiver<()>,
+    background: JoinSet<()>,
+    persisting: Option<JoinHandle<CursorPersister>>,
+    /// Ends when every connection is over.
+    accepting: JoinHandle<()>,
 }
 
 impl ArbitroServer {
     pub fn new(config: Config) -> Self {
-        // M1: persist shard_count on first boot, refuse to start if it
-        // diverges from the marker on subsequent boots. Mismatched
-        // shard_count would silently misroute every stream (hashing is
-        // `stream_id % shard_count`) so we fail hard instead.
-        if let Some(dir) = config.data_dir.as_deref() {
-            check_or_persist_shard_count(dir, config.shard_count);
-        }
-        let registry = ConnectionRegistry::new(config.write_buffer_cap);
+        let registry = ConnectionRegistry::new(&config);
         let server = ShardRouter::spawn(&config, &registry);
-        // F8: hook the registry up to the shared millisecond clock so
-        // `touch()` / sweeps don't need per-call `SystemTime::now()`.
-        registry.set_clock(server.clock());
-        // The configured quotas; the registry otherwise keeps its built-in 1000s.
-        registry.set_quota_limits(crate::transport::registry::QuotaLimits {
-            max_streams_per_conn: config.max_streams_per_conn,
-            max_consumers_per_conn: config.max_consumers_per_conn,
-            max_crons_per_conn: config.max_crons_per_conn,
-        });
         server.names().set_max_subscriptions_per_conn(config.max_subscriptions_per_conn);
-
-        let services: Vec<Box<dyn LifeCycle>> = vec![Box::new(registry.clone())];
-
         Self {
             config,
             server,
+            services: vec![Box::new(registry.clone())],
             registry,
-            services,
             command_log: None,
             listener: None,
         }
@@ -88,10 +72,9 @@ impl ArbitroServer {
         self.services.push(service);
     }
 
-    /// Hand over a pre-bound accept socket. `run_with_shutdown` will use
-    /// it instead of binding `config.listen_addr`, so the port picked by
-    /// the caller (typically via a `:0` bind) is never released between
-    /// selection and serving.
+    /// Hand over a pre-bound accept socket, used instead of binding
+    /// `config.listen_addr`: a port picked by the caller (typically via a `:0`
+    /// bind) is never free for another process before the server has it.
     pub fn set_listener(&mut self, listener: TcpListener) {
         self.listener = Some(listener);
     }
@@ -122,1933 +105,193 @@ impl ArbitroServer {
     }
 
     /// Run the server — blocks until shutdown.
-    pub async fn run(self) -> std::io::Result<()> {
+    pub async fn run(self) -> io::Result<()> {
         let (_tx, rx) = watch::channel(false);
         self.run_with_shutdown(rx).await
     }
 
     /// Run the server with an external shutdown signal.
-    pub async fn run_with_shutdown(
-        mut self,
-        mut _stop_rx: watch::Receiver<bool>,
-    ) -> std::io::Result<()> {
-        // Asked for TLS on a build that cannot do it: refuse, never serve cleartext.
-        #[cfg(not(feature = "tls"))]
-        if self.config.tls_cert.is_some() || self.config.tls_key.is_some() {
-            tracing::error!("ARBITRO_TLS_CERT/KEY set, but this broker was built without the 'tls' feature");
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "TLS is configured but this build has no 'tls' feature",
-            ));
+    pub async fn run_with_shutdown(mut self, asked: watch::Receiver<bool>) -> io::Result<()> {
+        // Before anything is touched: it may be set up wrong.
+        let opener = Opener::new(&self.config)?;
+        self.recover().await?;
+        let listener = match self.listener.take() {
+            Some(listener) => listener,
+            None => TcpListener::bind(&self.config.listen_addr).await?,
+        };
+        tracing::info!(addr = %listener.local_addr()?, "listening");
+        summary::log_start(&self.server).await;
+
+        let running = self.start(listener, opener).await?;
+        let why = asked_to_stop(asked).await?;
+        tracing::info!(why, "shutting down");
+        self.stop(running).await;
+        tracing::info!("shutdown complete");
+        Ok(())
+    }
+
+    /// Bring back everything that was stored, before anyone can publish.
+    async fn recover(&mut self) -> io::Result<()> {
+        if let Some(dir) = self.config.data_dir.as_deref() {
+            shard_marker::check(Path::new(dir), self.config.shard_count)?;
         }
-
         self.server.open_stores()?;
-
-        // ── LifeCycle: on_init ──────────────────────────────────────────
         for service in &mut self.services {
             service.on_init();
         }
-
-        // ── Replay command log → re-create streams/consumers ───────────
-        // The replay applier still understands v1 metadata records. v2
-        // dispatch doesn't record new ones, so on a fresh data dir this
-        // is a no-op; on an existing data dir it replays the v1 history.
-        if let Some(ref log) = self.command_log {
-            let server = self.server.clone();
-            let mut applier = crate::persistence::recovery::ReplayApplier::new(server);
+        if let Some(log) = &self.command_log {
+            let mut applier = ReplayApplier::new(self.server.clone());
             // Without its streams a broker would hand their ids, and what is
             // stored under them, to new ones.
             let count = log.replay(&mut applier).inspect_err(|e| {
                 tracing::error!(error = %e, "cannot read the metadata log");
             })?;
-            if count > 0 {
-                tracing::info!(count, "metadata replay complete");
-            }
             applier.flush().await;
+            tracing::debug!(count, "metadata replay complete");
         }
-
-        // ── Load stream lifecycle sidecar (created_at_seq) ────────────
-        // Must run after replay so stream_retention entries exist to patch,
-        // and be over before anyone can publish.
+        // After the replay: there have to be streams to patch.
         for i in 0..self.server.shard_count() {
             let loaded = self.server.shard(i).load_stream_lifecycle().await;
-            loaded.map_err(std::io::Error::other)??;
+            loaded.map_err(io::Error::other)??;
         }
+        rebuild_idempotency(&self.server).await;
+        maturation::restore(&self.server, &self.config)
+    }
 
-        // ── Rebuild idempotency tracker from journal ──────────────────
-        // Scan each store for records with HAS_HEADERS flag and extract
-        // "msg-id" headers to repopulate the IdempotencyTracker. This
-        // makes idempotency survive restarts.
-        crate::persistence::recovery::rebuild_idempotency(&self.server).await;
-
-        let listener = match self.listener.take() {
-            // Pre-bound socket handed over by the caller (no re-bind gap).
-            Some(l) => l,
-            None => TcpListener::bind(&self.config.listen_addr).await?,
-        };
-        match listener.local_addr() {
-            Ok(addr) => tracing::info!(addr = %addr, "listening"),
-            Err(_) => tracing::info!(addr = %self.config.listen_addr, "listening"),
+    async fn start(&mut self, listener: TcpListener, opener: Opener) -> io::Result<Running> {
+        let (stop, stopping) = watch::channel(false);
+        let authenticator = Arc::new(Authenticator::from_config(self.config.auth_token.clone()));
+        if authenticator.requires_credentials() {
+            tracing::info!(users = authenticator.user_count(), "authentication enabled");
         }
-
-        // ── Startup state snapshot ─────────────────────────────────────
-        // Always log post-replay state so operators see clean restarts
-        // ("0 streams loaded") and not-so-clean ones ("12 streams loaded,
-        // 4128 messages restored") with the same shape.
-        log_startup_state(&self.server).await;
-
-        // ── TLS acceptor (optional) ────────────────────────────────────
-        #[cfg(feature = "tls")]
-        let tls_acceptor = match self.config.tls_cert.as_ref() {
-            Some(cert) => {
-                let key = match self.config.tls_key.as_ref() {
-                    Some(k) => k,
-                    None => {
-                        tracing::error!("ARBITRO_TLS_KEY required when ARBITRO_TLS_CERT is set");
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "ARBITRO_TLS_KEY required when ARBITRO_TLS_CERT is set",
-                        ));
-                    }
-                };
-                match crate::transport::tls::build_acceptor(cert, key) {
-                    Ok(a) => {
-                        tracing::info!("TLS enabled");
-                        Some(a)
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "TLS setup failed");
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            e.to_string(),
-                        ));
-                    }
-                }
-            }
-            None => None,
-        };
-
-        // Internal shutdown signal
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        // ROB-19: background tasks (cron, delayed maturation, health,
-        // metrics endpoint, per-connection read loops) are tracked here so
-        // shutdown can abort every one of them and wait, with a timeout,
-        // instead of trusting each loop to notice the shutdown watch and
-        // exit promptly.
-        let background_tasks: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>> =
-            Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new()));
-
-        // Keepalive + idle timeout task
-        let keepalive_registry = self.registry.clone();
-        let idle_timeout = self.config.idle_timeout;
-        let keepalive_interval = self.config.keepalive_interval;
-        let keepalive_handle = tokio::spawn(async move {
-            keepalive_loop(keepalive_registry, idle_timeout, keepalive_interval).await;
+        let mut background = JoinSet::new();
+        let crons = Arc::new(CronRegistry::new());
+        background.spawn(cron_loop(Arc::clone(&crons), self.registry.clone(), stopping.clone()));
+        background.spawn(maturation::run(self.server.clone(), stopping.clone()));
+        self.observe(&mut background, &authenticator, &stopping)?;
+        let persisting = self.command_log.as_ref().map(|log| {
+            let names = Arc::clone(self.server.names());
+            tokio::spawn(CursorPersister::new().run(names, log.clone(), stopping.clone()))
         });
-
-        // Periodic metrics task — env-configurable (ARBITRO_METRICS_INTERVAL).
-        // Set the interval to 0 to disable entirely.
-        let metrics_interval = self.config.metrics_interval;
-        let metrics_handle = if metrics_interval.is_zero() {
-            None
-        } else {
-            let metrics_server = self.server.clone();
-            let metrics_registry = self.registry.clone();
-            let metrics_shutdown = shutdown_rx.clone();
-            Some(tokio::spawn(async move {
-                metrics_loop(
-                    metrics_server,
-                    metrics_registry,
-                    metrics_interval,
-                    metrics_shutdown,
-                )
-                .await;
-            }))
-        };
-
-        // A7: every 500 ms, record how far each consumer got if it moved.
-        // Apart from the shards, which must not wait for the log. The last
-        // time is after they stopped (see below).
-        let cursor_persister = if let Some(ref log) = self.command_log {
-            let persister = std::sync::Arc::new(parking_lot::Mutex::new(
-                crate::persistence::cursor_persist::CursorPersister::new(),
-            ));
-            let sweep_persister = std::sync::Arc::clone(&persister);
-            let sweep_log = log.clone();
-            let sweep_names = std::sync::Arc::clone(self.server.names());
-            let mut sweep_shutdown = shutdown_rx.clone();
-            background_tasks.lock().await.spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tokio::select! {
-                        _ = sweep_shutdown.changed() => return,
-                        _ = tick.tick() => {
-                            sweep_persister
-                                .lock()
-                                .persist_changed(&sweep_names, &sweep_log);
-                        }
-                    }
-                }
-            });
-            Some(persister)
-        } else {
-            None
-        };
-
-        // Cron scheduler task — evaluates cron expressions every second
-        // and fires jobs to registered worker connections.
-        let cron_registry = std::sync::Arc::new(crate::cron::CronRegistry::new());
-        let cron_reg_clone = std::sync::Arc::clone(&cron_registry);
-        let cron_connections = self.registry.clone();
-        let cron_shutdown = shutdown_rx.clone();
-        background_tasks.lock().await.spawn(async move {
-            crate::cron::cron_loop(cron_reg_clone, cron_connections, cron_shutdown).await;
-        });
-
-        // Delayed publish journal — append-only file + min-heap maturation.
-        let delayed_journal: Option<crate::delayed::SharedDelayedJournal> = if let Some(dir) =
-            self.config.data_dir.as_deref()
-        {
-            let data_path = std::path::Path::new(dir);
-            let mut journal = crate::delayed::DelayedJournal::new(data_path);
-            // Recovery: scan existing journal, rebuild heap, catch-up matured.
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            match journal.recover(now_ms) {
-                Ok(catch_up) => {
-                    if !catch_up.is_empty() {
-                        tracing::info!(
-                            count = catch_up.len(),
-                            "delayed journal: catching up matured entries from previous run"
-                        );
-                        for entry in catch_up {
-                            let seq_stream = arbitro_engine_v2::types::StreamId(entry.stream_id);
-                            let store_entry = arbitro_store::EntryRef {
-                                stream_id: entry.stream_id,
-                                subject: &entry.subject,
-                                payload: &entry.payload,
-                                flags: entry.flags,
-                                deliver_at_ms: 0,
-                            };
-                            let shared_store = self.server.store_for(seq_stream);
-                            match shared_store.lock().append(store_entry, now_ms) {
-                                Ok(_) => {
-                                    self.server.gate_for(seq_stream).release();
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        stream_id = entry.stream_id,
-                                        error = ?e,
-                                        "delayed catch-up: failed to append to main store"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if !journal.is_empty() {
-                        tracing::info!(
-                            pending = journal.len(),
-                            "delayed journal: pending entries recovered"
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "delayed journal recovery failed");
-                }
-            }
-            let shared = std::sync::Arc::new(parking_lot::Mutex::new(journal));
-            // Spawn maturation task.
-            let mat_journal = std::sync::Arc::clone(&shared);
-            let mat_server = self.server.clone();
-            let mat_shutdown = shutdown_rx.clone();
-            background_tasks.lock().await.spawn(async move {
-                crate::delayed::delayed_maturation_loop(mat_journal, mat_server, mat_shutdown)
-                    .await;
-            });
-            Some(shared)
-        } else {
-            None
-        };
-
-        // ── Cluster: Raft boot (when feature = "cluster") ─────────────
         #[cfg(feature = "cluster")]
-        let mut cluster_state: std::sync::Arc<crate::cluster::ClusterState> =
-            std::sync::Arc::new(crate::cluster::ClusterState::Standalone);
-        #[cfg(feature = "cluster")]
-        {
-            if !self.config.cluster_peers.is_empty() {
-                use crate::cluster::{
-                    apply_loop,
-                    state_machine::ArbitroStateMachine,
-                    storage::{FileRaftStorage, SharedRaftStorage},
-                    transport::TcpRaftTransport,
-                };
-                use arbitro_raft::*;
+        let cluster = crate::cluster::boot::start(
+            &self.config,
+            &self.server,
+            &mut background,
+            &stopping,
+        );
+        let service = Service {
+            router: self.server.clone(),
+            registry: self.registry.clone(),
+            crons,
+            authenticator,
+            #[cfg(feature = "cluster")]
+            cluster: Arc::new(cluster.await?),
+            limits: Limits::new(&self.config),
+        };
+        let max = self.config.max_connections as usize;
+        let (working, busy) = mpsc::channel(1);
+        let accepting = listener::run(listener, opener, service, max, stopping, working);
+        Ok(Running {
+            stop,
+            busy,
+            background,
+            persisting,
+            accepting: tokio::spawn(accepting),
+        })
+    }
 
-                tracing::info!(
-                    node_id = self.config.cluster_node_id,
-                    peers = ?self.config.cluster_peers,
-                    listen = %self.config.cluster_listen,
-                    "cluster mode: initializing Raft node"
-                );
-
-                let data_dir = self
-                    .config
-                    .data_dir
-                    .clone()
-                    .unwrap_or_else(|| "/tmp/arbitro-raft".into());
-                let raft_dir = std::path::PathBuf::from(&data_dir).join("raft");
-                std::fs::create_dir_all(&raft_dir).expect("failed to create raft data dir");
-
-                let node_id = PeerId(self.config.cluster_node_id);
-                let peers: Vec<PeerId> = self
-                    .config
-                    .cluster_peers
-                    .iter()
-                    .map(|(id, _)| PeerId(*id))
-                    .collect();
-                let mut bootstrap_peers: Vec<BootstrapPeer> =
-                    Vec::with_capacity(self.config.cluster_peers.len());
-                for (id, addr) in &self.config.cluster_peers {
-                    let parsed = match addr.parse() {
-                        Ok(a) => a,
-                        Err(e) => {
-                            tracing::error!(
-                                error = %e,
-                                peer_id = id,
-                                addr = %addr,
-                                "ARBITRO_CLUSTER_PEERS: invalid peer address"
-                            );
-                            std::process::exit(2);
-                        }
-                    };
-                    bootstrap_peers.push(BootstrapPeer {
-                        id: PeerId(*id),
-                        addr: parsed,
-                    });
-                }
-
-                let node_config = NodeConfig {
-                    cluster_id: ClusterId(1),
-                    node_id,
-                    peers,
-                    // A13: the server boots as a full voter; learner-mode boot
-                    // is not wired into the env-config yet.
-                    learners: Vec::new(),
-                    bootstrap_peers,
-                    timing: TimingConfig {
-                        heartbeat_ms: 50,
-                        election_min_ms: 150,
-                        election_max_ms: 1000,
-                    },
-                    limits: LimitsConfig::default(),
-                };
-
-                if let Err(e) = validate_node_config(&node_config) {
-                    tracing::error!(error = %e, "invalid raft config");
-                    panic!("invalid raft config: {e}");
-                }
-
-                // Shared storage: the Arc<FileRaftStorage> is shared between
-                // the RaftNode (via SharedRaftStorage wrapper) and the apply
-                // loop that reads committed entries.
-                let storage_inner = match FileRaftStorage::new(&raft_dir) {
-                    Ok(s) => std::sync::Arc::new(s),
-                    Err(e) => {
-                        tracing::error!(error = %e, dir = %raft_dir.display(), "failed to open raft storage");
-                        panic!("failed to open raft storage: {e}");
-                    }
-                };
-                let storage_for_raft = SharedRaftStorage(storage_inner.clone());
-
-                let mut peer_addrs: std::collections::HashMap<PeerId, std::net::SocketAddr> =
-                    std::collections::HashMap::with_capacity(self.config.cluster_peers.len());
-                for (id, addr) in &self.config.cluster_peers {
-                    let parsed = match addr.parse() {
-                        Ok(a) => a,
-                        Err(e) => {
-                            tracing::error!(
-                                error = %e,
-                                peer_id = id,
-                                addr = %addr,
-                                "ARBITRO_CLUSTER_PEERS: invalid peer address"
-                            );
-                            std::process::exit(2);
-                        }
-                    };
-                    peer_addrs.insert(PeerId(*id), parsed);
-                }
-                let bind_addr: std::net::SocketAddr = match self.config.cluster_listen.parse() {
-                    Ok(a) => a,
-                    Err(e) => {
-                        tracing::error!(
-                            error = %e,
-                            addr = %self.config.cluster_listen,
-                            "ARBITRO_CLUSTER_LISTEN: invalid address"
-                        );
-                        std::process::exit(2);
-                    }
-                };
-                // Security posture from env (D1 mTLS + D2 identity binding).
-                // No security env vars set => plaintext, identical to the
-                // historical behavior. TLS env vars set on a build without
-                // `cluster-tls` is a hard error (never silently downgrade).
-                let cluster_security =
-                    match crate::cluster::security::ClusterSecurityConfig::from_env() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::error!(error = %e, "invalid cluster security configuration");
-                            std::process::exit(2);
-                        }
-                    };
-                let transport = match TcpRaftTransport::new_with_limits(
-                    bind_addr,
-                    peer_addrs.clone(),
-                    cluster_security,
-                    // D3 inbound resource limits (frame-size cap, connection
-                    // cap, optional rate quota, accept jail) from
-                    // ARBITRO_CLUSTER_* env, with safe generous defaults.
-                    crate::cluster::transport::ClusterTransportLimits::from_env(),
-                )
-                .await
-                {
-                    Ok(t) => t,
-                    Err(e) => {
-                        tracing::error!(error = %e, "failed to create raft transport");
-                        std::process::exit(2);
-                    }
-                };
-
-                // Extract the replication receiver BEFORE moving the
-                // transport into the Raft node. This channel receives
-                // data-plane replication frames (kind >= 20) that are
-                // split off from Raft consensus frames in
-                // `read_raft_frames`.
-                let repl_rx = transport
-                    .take_replication_rx()
-                    .expect("replication rx already taken");
-
-                let raft_node = RaftNode::new(node_config, storage_for_raft, transport)
-                    .expect("failed to create raft node");
-                // The server applies committed entries through its own
-                // apply loop (below) via the commit-index observer, so the
-                // engine-side state machine is a no-op here. Replacing it
-                // with the real `ArbitroStateMachine` is the L4/A6 work
-                // (kill the leader double-apply).
-                let mut raft = ArbitroRaft::new(raft_node, NoopStateMachine);
-                let client_handle = raft.client_handle();
-                // Take the commit-index observer BEFORE raft is moved
-                // into its background task; the apply loop needs to poll
-                // the committed boundary to preserve Raft's
-                // Committed-before-Applied safety property.
-                let commit_index_observer = raft.commit_index_observer();
-
-                let raft_shutdown = shutdown_rx.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        result = raft.run() => {
-                            if let Err(e) = result {
-                                tracing::error!(error = %e, "raft node stopped");
-                            }
-                            return;
-                        }
-                        _ = async {
-                            let mut rx = raft_shutdown;
-                            let _ = rx.changed().await;
-                        } => {}
-                    }
-                    // L10: graceful drain — freeze intake, hand leadership
-                    // off to the most caught-up voter, resolve commit
-                    // waiters, then stop. Bounded so a stuck handoff can
-                    // never hang shutdown; on timeout or error the node is
-                    // still cleanly stopped when `raft` drops below
-                    // (Drop calls stop()).
-                    const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-                    tracing::info!("raft node shutting down: draining (leadership handoff)");
-                    match tokio::time::timeout(DRAIN_TIMEOUT, raft.drain()).await {
-                        Ok(Ok(())) => tracing::info!("raft drain complete"),
-                        Ok(Err(e)) => {
-                            tracing::error!(error = %e, "raft drain failed; stopping anyway");
-                        }
-                        Err(_) => tracing::warn!(
-                            timeout_secs = DRAIN_TIMEOUT.as_secs(),
-                            "raft drain timed out; stopping anyway"
-                        ),
-                    }
-                });
-
-                // State machine with ShardRouter wired in. `set_router`
-                // returns the background worker that drains the command
-                // channel and executes shard operations off the apply
-                // path — that keeps `apply()` non-blocking and avoids
-                // `block_in_place` on the current-thread runtime.
-                let mut sm = ArbitroStateMachine::new();
-                let sm_worker = sm.set_router(std::sync::Arc::new(self.server.clone()));
-                tokio::spawn(sm_worker);
-                let sm = std::sync::Arc::new(parking_lot::Mutex::new(sm));
-
-                // Apply loop: polls the Raft commit index and applies
-                // committed entries to the local state machine.
-                let apply_shutdown = shutdown_rx.clone();
-                tokio::spawn(async move {
-                    apply_loop::apply_loop(
-                        storage_inner,
-                        sm,
-                        commit_index_observer,
-                        apply_shutdown,
-                    )
-                    .await;
-                });
-
-                // ── Data-plane replication ────────────────────────────
-                // Leader side: shard workers → mpsc → replication_loop → TCP → followers.
-                // Follower side: TCP → repl_rx → follower_replication_loop → local store.
-                {
-                    use crate::cluster::replication::{
-                        follower_replication_loop, replication_loop, IsrTracker,
-                    };
-
-                    // Leader replication channel: shard workers push batches here.
-                    let (repl_tx, repl_loop_rx) = tokio::sync::mpsc::channel::<
-                        crate::cluster::replication::ReplicationBatch,
-                    >(4096);
-                    self.server.set_replication_tx(repl_tx);
-
-                    // Spawn leader-side replication loop.
-                    let repl_peer_addrs = peer_addrs.clone();
-                    let repl_shutdown = shutdown_rx.clone();
-                    tokio::spawn(async move {
-                        replication_loop(repl_loop_rx, node_id.0, repl_peer_addrs, repl_shutdown)
-                            .await;
-                    });
-
-                    // Spawn follower-side replication loop.
-                    let follower_server = self.server.clone();
-                    let follower_peer_addrs = peer_addrs;
-                    let follower_shutdown = shutdown_rx.clone();
-                    tokio::spawn(async move {
-                        follower_replication_loop(
-                            repl_rx,
-                            follower_server,
-                            node_id.0,
-                            follower_peer_addrs,
-                            follower_shutdown,
-                        )
-                        .await;
-                    });
-
-                    // Spawn ISR tick loop — ejects stale followers every second.
-                    // The tracker is wrapped in Arc<Mutex<>> so it can later be
-                    // shared with the replication_loop (for record_ack on ack
-                    // receipt). For now it runs standalone with a fresh tracker.
-                    let isr_tracker = std::sync::Arc::new(parking_lot::Mutex::new(
-                        IsrTracker::new(std::time::Duration::from_secs(10)),
-                    ));
-                    let isr_shutdown = shutdown_rx.clone();
-                    let isr_node_id = node_id.0;
-                    tokio::spawn(async move {
-                        crate::cluster::replication::isr_tick_loop(
-                            isr_tracker,
-                            isr_node_id,
-                            isr_shutdown,
-                        )
-                        .await;
-                    });
-
-                    tracing::info!(node_id = node_id.0, "data-plane replication tasks started");
-                    // Honesty: replication is best-effort today. See
-                    // ROBUSTNESS_AUDIT.md §2.5 / action #8.
-                    tracing::warn!(
-                        node_id = node_id.0,
-                        "cluster replication is BEST-EFFORT: publishers are \
-                         acknowledged (RepOk) before replication, dropped \
-                         batches are not caught up, and ISR/high-watermark \
-                         are not enforced — a leader failover may lose \
-                         acknowledged data even with replicas > 1, until \
-                         catch-up + ISR enforcement land"
-                    );
-                }
-
-                tracing::info!(node_id = node_id.0, "raft node started");
-                cluster_state = std::sync::Arc::new(crate::cluster::ClusterState::Clustered {
-                    client: std::sync::Arc::new(client_handle),
-                    peer_id: node_id,
-                });
-            }
+    /// What the operator asked to be told.
+    fn observe(
+        &self,
+        tasks: &mut JoinSet<()>,
+        authenticator: &Arc<Authenticator>,
+        stopping: &watch::Receiver<bool>,
+    ) -> io::Result<()> {
+        let config = &self.config;
+        let parts = || (self.server.clone(), self.registry.clone(), stopping.clone());
+        if !config.metrics_interval.is_zero() {
+            let (router, registry, stop) = parts();
+            tasks.spawn(summary::log_every(config.metrics_interval, router, registry, stop));
         }
-
-        // H14: minimal HTTP /health endpoint. Enabled when
-        // ARBITRO_HEALTH_LISTEN is set (e.g. "0.0.0.0:9090"); off by
-        // default. Replies "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
-        // if the shard router reports at least one live shard.
-        // How this broker authenticates: shared `ARBITRO_AUTH_TOKEN`, per-user
-        // `ARBITRO_AUTH_USERS`, or neither (Disabled). Resolved once here and
-        // shared by every connection task and the /metrics endpoint.
-        let authenticator_shared: Arc<Authenticator> =
-            Arc::new(Authenticator::from_config(self.config.auth_token.clone()));
-        if authenticator_shared.requires_credentials() {
-            tracing::info!(
-                users = authenticator_shared.user_count(),
-                "authentication enabled"
-            );
+        if let Some(addr) = config.health_listen.clone() {
+            let (router, _, stop) = parts();
+            tasks.spawn(health::listen(addr, router, stop));
         }
-
-        if let Some(addr) = self.config.health_listen.clone() {
-            let health_server = self.server.clone();
-            let health_shutdown = shutdown_rx.clone();
-            background_tasks.lock().await.spawn(async move {
-                run_healthcheck(addr, health_server, health_shutdown).await;
-            });
+        if let Some(addr) = config.metrics_listen.clone() {
+            let (router, registry, stop) = parts();
+            tasks.spawn(metrics::listen(addr, router, registry, Arc::clone(authenticator), stop));
         }
-
-        // H15: minimal Prometheus /metrics endpoint. Enabled when
-        // ARBITRO_METRICS_LISTEN is set (e.g. "0.0.0.0:9091"); off by
-        // default. Hand-rolled text-format, no hyper / no prometheus
-        // crate dep.
-        if let Some(addr) = self.config.metrics_listen.clone() {
-            let m_server = self.server.clone();
-            let m_registry = self.registry.clone();
-            let m_auth = Arc::clone(&authenticator_shared);
-            let m_shutdown = shutdown_rx.clone();
-            background_tasks.lock().await.spawn(async move {
-                run_metrics_endpoint(addr, m_server, m_registry, m_auth, m_shutdown).await;
-            });
-        }
-
-        // Per-connection ingress: each read_loop dispatches frames directly.
-        // No central mpsc — TCP guarantees order per connection, and each
-        // connection already runs in its own task, so we get free parallelism
-        // on the dispatch path. Server state (shard router, registry) is
-        // cloneable Arc-backed and shared across read tasks.
-
-        // Accept task
-        let accept_registry = self.registry.clone();
-        let max_connections = self.config.max_connections;
-        let mut shutdown_accept = shutdown_rx.clone();
-        let accept_server = self.server.clone();
-        let accept_shutdown = shutdown_rx.clone();
-
-        #[cfg(feature = "tls")]
-        let tls_acceptor_shared = tls_acceptor.map(std::sync::Arc::new);
-
-        let max_frame_size = self.config.max_frame_size;
-        let max_ops_per_sec = self.config.max_ops_per_sec;
-        let accept_background_tasks = Arc::clone(&background_tasks);
-
-        let accept_handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    result = listener.accept() => {
-                        match result {
-                            Ok((stream, addr)) => {
-                                if accept_registry.active_count() >= max_connections as usize {
-                                    tracing::warn!(%addr, "max connections reached, rejecting");
-                                    let _ = reject_connection(stream).await;
-                                    continue;
-                                }
-
-                                let _ = stream.set_nodelay(true);
-
-                                // SEC-2: the TLS handshake used to run inline in the
-                                // accept loop, so one slow/malicious client doing the
-                                // handshake could stall acceptance of every other
-                                // connection. Move it into the spawned per-connection
-                                // task, bounded by a 10s timeout.
-                                let reg = accept_registry.clone();
-                                let srv = accept_server.clone();
-                                let sd = accept_shutdown.clone();
-                                let authenticator = Arc::clone(&authenticator_shared);
-                                let cron = cron_registry.clone();
-                                let delayed = delayed_journal.clone();
-                                #[cfg(feature = "cluster")]
-                                let cluster = cluster_state.clone();
-                                #[cfg(feature = "tls")]
-                                let tls_acceptor_for_conn = tls_acceptor_shared.clone();
-
-                                let conn_task = async move {
-                                    let (reader, writer): (ConnReader, ConnWriter);
-
-                                    #[cfg(feature = "tls")]
-                                    {
-                                        if let Some(acceptor) = tls_acceptor_for_conn {
-                                            let handshake = tokio::time::timeout(
-                                                std::time::Duration::from_secs(10),
-                                                acceptor.accept(stream),
-                                            )
-                                            .await;
-                                            match handshake {
-                                                Ok(Ok(tls_stream)) => {
-                                                    let (r, w) = tokio::io::split(tls_stream);
-                                                    reader = ConnReader::Tls(r);
-                                                    writer = ConnWriter::Tls(w);
-                                                }
-                                                Ok(Err(e)) => {
-                                                    tracing::debug!(%addr, error = %e, "TLS handshake failed");
-                                                    return;
-                                                }
-                                                Err(_) => {
-                                                    tracing::warn!(%addr, "TLS handshake timed out, dropping connection");
-                                                    return;
-                                                }
-                                            }
-                                        } else {
-                                            let (r, w) = stream.into_split();
-                                            reader = ConnReader::Plain(r);
-                                            writer = ConnWriter::Plain(w);
-                                        }
-                                    }
-
-                                    #[cfg(not(feature = "tls"))]
-                                    {
-                                        let (r, w) = stream.into_split();
-                                        reader = ConnReader::Plain(r);
-                                        writer = ConnWriter::Plain(w);
-                                    }
-
-                                    let conn_id = reg.register(writer);
-                                    tracing::debug!(conn_id, %addr, "accepted");
-
-                                    read_loop(
-                                        conn_id, reader, srv, reg, sd, authenticator,
-                                        max_frame_size, max_ops_per_sec, cron,
-                                        delayed,
-                                        #[cfg(feature = "cluster")]
-                                        cluster,
-                                    ).await;
-                                };
-                                accept_background_tasks.lock().await.spawn(conn_task);
-                            }
-                            Err(e) => {
-                                tracing::error!(error = %e, "accept failed");
-                                // ROB-2: avoid a tight error loop (e.g. EMFILE) from
-                                // burning a CPU core while the fd table is exhausted.
-                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            }
-                        }
-                    }
-                    _ = shutdown_accept.changed() => {
-                        tracing::info!("accept loop stopping");
-                        break;
-                    }
-                }
-            }
-        });
-
-        // Bridge external shutdown → internal shutdown
-        let bridge_tx = shutdown_tx.clone();
-        tokio::spawn(async move {
-            let _ = _stop_rx.changed().await;
-            let _ = bridge_tx.send(true);
-        });
-
-        // Wait for shutdown signal — all real work happens in per-connection
-        // read tasks now.
-        let mut shutdown_process = shutdown_rx.clone();
-
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
-            let mut sigterm =
-                signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
-
-            // L15/SEC-9: SIGUSR1 dumps a diagnostic JSON snapshot to
-            // {data_dir}/arbitro-dump-{pid}-{ts_ms}.json (0600, refuses to
-            // overwrite). Listens forever (until process exit) so the
-            // operator can request multiple dumps per process. Wrapped in
-            // #[cfg(unix)]; non-unix is a no-op.
-            let dump_dir = self.config.data_dir.clone();
-            if let (Ok(mut sigusr1), Some(dump_dir)) =
-                (signal(SignalKind::user_defined1()), dump_dir)
-            {
-                let server_dump = self.server.clone();
-                let registry_dump = self.registry.clone();
-                tokio::spawn(async move {
-                    use std::fs::OpenOptions;
-                    use std::io::Write;
-                    #[cfg(unix)]
-                    use std::os::unix::fs::OpenOptionsExt;
-
-                    while sigusr1.recv().await.is_some() {
-                        let pid = std::process::id();
-                        let ts_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis())
-                            .unwrap_or(0);
-                        let path = std::path::Path::new(&dump_dir)
-                            .join(format!("arbitro-dump-{pid}-{ts_ms}.json"));
-                        let dump = build_diagnostic_dump(&server_dump, &registry_dump).await;
-
-                        let mut opts = OpenOptions::new();
-                        opts.write(true).create_new(true);
-                        #[cfg(unix)]
-                        opts.mode(0o600);
-
-                        match opts
-                            .open(&path)
-                            .and_then(|mut f| f.write_all(dump.as_bytes()))
-                        {
-                            Ok(()) => {
-                                tracing::info!(path = %path.display(), "SIGUSR1 diagnostic dump written")
-                            }
-                            Err(e) => {
-                                tracing::warn!(path = %path.display(), error = ?e, "SIGUSR1 dump write failed")
-                            }
-                        }
-                    }
-                });
-            }
-
-            tokio::select! {
-                _ = shutdown_process.changed() => {
-                    tracing::info!("shutdown signal received");
-                }
-                _ = tokio::signal::ctrl_c() => {
-                    tracing::info!("SIGINT received, initiating shutdown");
-                    let _ = shutdown_tx.send(true);
-                }
-                _ = sigterm.recv() => {
-                    tracing::info!("SIGTERM received, initiating shutdown");
-                    let _ = shutdown_tx.send(true);
-                }
-            }
+            let dir = config.data_dir.as_ref().map(Into::into);
+            let (router, registry, stop) = parts();
+            let asked = signal(SignalKind::user_defined1())?;
+            tasks.spawn(crate::observe::dump::on_signal(asked, dir, router, registry, stop));
         }
+        Ok(())
+    }
 
-        #[cfg(not(unix))]
-        tokio::select! {
-            _ = shutdown_process.changed() => {
-                tracing::info!("shutdown signal received");
-            }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("ctrl+c received, initiating shutdown");
-                let _ = shutdown_tx.send(true);
-            }
+    async fn stop(mut self, running: Running) {
+        let Running {
+            stop,
+            mut busy,
+            mut background,
+            persisting,
+            mut accepting,
+        } = running;
+        stop.send_replace(true);
+        let deadline = Instant::now() + self.config.shutdown_timeout;
+        let quiet = async {
+            while busy.recv().await.is_some() {}
+            while background.join_next().await.is_some() {}
+        };
+        if timeout_at(deadline, quiet).await.is_err() {
+            tracing::warn!("not everything was over in time, going on without it");
+            accepting.abort();
+            background.abort_all();
         }
-
-        // Graceful shutdown
-        tracing::info!("shutting down...");
-
-        let _ = shutdown_tx.send(true);
-        accept_handle.abort();
-        keepalive_handle.abort();
-        if let Some(h) = metrics_handle {
-            h.abort();
-        }
-
-        // ROB-19: abort every tracked background task (cron, delayed
-        // maturation, health/metrics endpoints, per-connection read loops)
-        // and wait for them to actually finish unwinding, bounded so a
-        // stuck task can't hang shutdown forever.
-        {
-            let mut tasks = background_tasks.lock().await;
-            tasks.abort_all();
-            let drain = async { while tasks.join_next().await.is_some() {} };
-            if tokio::time::timeout(std::time::Duration::from_secs(5), drain)
-                .await
-                .is_err()
-            {
-                tracing::warn!("background task drain timed out after abort");
-            }
-        }
-
-        // Send ServerShuttingDown to all connections
-        let all_conns = self.registry.all_conn_ids();
-        for conn_id in &all_conns {
-            send_shutdown_frame(&self.registry, *conn_id);
-        }
-
-        // Shutdown shard workers
         self.server.shutdown().await;
-
-        // A7: the shards put down where everybody was before they stopped. A
-        // restart goes on exactly there.
-        if let (Some(persister), Some(log)) = (&cursor_persister, &self.command_log) {
-            let written = persister.lock().persist_changed(self.server.names(), log);
-            if written > 0 {
-                tracing::debug!(records = written, "final consumer-cursor flush");
-            }
+        self.persist_progress(persisting).await;
+        // Somebody slow may still be reading what was left for it.
+        if timeout_at(deadline, &mut accepting).await.is_err() {
+            accepting.abort();
         }
-
-        // Wait briefly for write loops to drain
-        tokio::time::sleep(self.config.shutdown_timeout).await;
-
-        // Force close remaining
-        for conn_id in &all_conns {
-            self.registry.remove(*conn_id);
-        }
-
-        // ── LifeCycle: on_shutdown ──────────────────────────────────────
         for service in &mut self.services {
             service.on_shutdown();
         }
-
-        tracing::info!("shutdown complete");
-        Ok(())
-    }
-}
-
-/// Read loop — reads frames from TCP and dispatches them in-line.
-///
-/// One task per connection. TCP guarantees frame order within a connection,
-/// and dispatch is safe to call concurrently across connections (shard
-/// router + registry are Arc-backed). No central mpsc bottleneck.
-///
-/// ## Protocol state machine
-///
-/// 1. Wait until at least 4 bytes have arrived; read the magic.
-/// 2. If magic ≠ `ARBITRO_MAGIC_V2`, log and close — v1 clients are no
-///    longer supported.
-/// 3. Wait until the full 8-byte `HelloFrame` is buffered, validate, consume.
-/// 4. Drain `Header`-prefixed v2 frames from the accumulator forever.
-async fn read_loop(
-    conn_id: u64,
-    mut reader: ConnReader,
-    server: ShardRouter,
-    registry: ConnectionRegistry,
-    mut shutdown: watch::Receiver<bool>,
-    authenticator: Arc<Authenticator>,
-    max_frame_size: usize,
-    max_ops_per_sec: u32,
-    cron_registry: std::sync::Arc<crate::cron::CronRegistry>,
-    delayed_journal: Option<crate::delayed::SharedDelayedJournal>,
-    #[cfg(feature = "cluster")] cluster_state: std::sync::Arc<crate::cluster::ClusterState>,
-) {
-    use tokio::io::AsyncReadExt;
-
-    const INITIAL_CAP: usize = 64 * 1024;
-    let mut acc = BytesMut::with_capacity(INITIAL_CAP);
-
-    // Per-connection rate limiter — simple token bucket.
-    // tokens_remaining is refilled every second. When 0, the loop sleeps
-    // until the next refill window. 0 = unlimited (no limiter).
-    let mut tokens_remaining: u32 = max_ops_per_sec;
-    let mut window_start = tokio::time::Instant::now();
-
-    // Per-connection HELLO state. Connection is closed if the first 4
-    // bytes are not the v2 magic.
-    let mut hello_done: bool = false;
-    let mut auth_done: bool = !authenticator.requires_credentials();
-
-    // ROB-1: handshake deadline. A connection that doesn't complete HELLO +
-    // auth within this window is closed — otherwise a client that opens
-    // the socket and never sends anything ties up a task and a registry
-    // slot indefinitely.
-    let handshake_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-
-    // A session the registry drops (eviction, idle, slow consumer, Disconnect)
-    // must stop dispatching: it is no longer counted by max_connections.
-    let closed = registry.close_signal(conn_id).unwrap_or_else(|| {
-        let gone = Arc::new(crate::common::session::SessionClosed::default());
-        gone.close();
-        gone
-    });
-
-    'outer: loop {
-        // ROB-3: refill the token bucket based on elapsed wall time at the
-        // top of every outer iteration, instead of sleeping mid-drain. A
-        // window can elapse while the connection is blocked in the socket
-        // read below, so tokens are always caught up before we try to
-        // drain more frames.
-        if max_ops_per_sec > 0 {
-            let elapsed = window_start.elapsed();
-            if elapsed >= std::time::Duration::from_secs(1) {
-                let windows_passed = elapsed.as_secs();
-                window_start += std::time::Duration::from_secs(windows_passed);
-                tokens_remaining = max_ops_per_sec;
-            }
-        }
-
-        // ---- Mandatory v2 handshake ---------------------------------------
-        if !hello_done && acc.len() >= 4 {
-            let m = u32::from_le_bytes([acc[0], acc[1], acc[2], acc[3]]);
-            if m != ARBITRO_MAGIC_V2 {
-                tracing::warn!(
-                    conn_id,
-                    magic = format!("{m:#010x}"),
-                    "non-v2 client, closing"
-                );
-                break 'outer;
-            }
-            if acc.len() >= HELLO_FRAME_SIZE {
-                match HelloFrame::parse(&acc[..HELLO_FRAME_SIZE]) {
-                    Some(_) => {
-                        let _ = acc.split_to(HELLO_FRAME_SIZE);
-                        hello_done = true;
-                        tracing::debug!(conn_id, "v2 HELLO accepted");
-                    }
-                    None => {
-                        tracing::warn!(conn_id, "malformed HELLO frame, closing");
-                        send_error_frame(&registry, conn_id, ErrorCode::InvalidLength);
-                        break 'outer;
-                    }
-                }
-            }
-        }
-
-        // ---- Auth check (first frame after Hello must be Auth) ------------
-        if hello_done && !auth_done && acc.len() >= HEADER_SIZE_V2 {
-            let msg_len = u32::from_le_bytes([acc[4], acc[5], acc[6], acc[7]]) as usize;
-            // Action first, size second. A client that skipped Auth and opened
-            // with a large publish is owed AuthRequired ("send a token", which
-            // its reconnect logic treats as terminal), not InvalidLength — a
-            // generic code it would redial against forever.
-            if u16::from_le_bytes([acc[0], acc[1]]) != Action::Auth.as_u16() {
-                tracing::warn!(
-                    conn_id,
-                    "auth required but first frame is not Auth, closing"
-                );
-                send_error_frame(&registry, conn_id, ErrorCode::AuthRequired);
-                break 'outer;
-            }
-            // SEC-1: auth frames carry a token, never a bulk payload — cap
-            // at 4096 bytes (and never above max_frame_size) before we
-            // buffer up to `total` bytes. Without this a client can send a
-            // huge msg_len and force the accumulator to grow unbounded
-            // waiting for a body that never fully arrives.
-            const MAX_AUTH_FRAME_BODY: usize = 4096;
-            if msg_len > MAX_AUTH_FRAME_BODY.min(max_frame_size) {
-                tracing::warn!(
-                    conn_id,
-                    msg_len,
-                    max = MAX_AUTH_FRAME_BODY.min(max_frame_size),
-                    "auth frame exceeds max size, closing"
-                );
-                send_error_frame(&registry, conn_id, ErrorCode::InvalidLength);
-                break 'outer;
-            }
-            let total = HEADER_SIZE_V2 + msg_len;
-            if acc.len() >= total {
-                // Token is the body (after the 16-byte header). The whole
-                // security decision — constant-time compare, shared vs
-                // per-user, which error code is owed — lives in
-                // `Authenticator::authenticate`. A future layer (mTLS CN,
-                // JWT) is a new variant there and changes nothing here.
-                let creds = Credentials {
-                    token: Some(&acc[HEADER_SIZE_V2..total]),
-                };
-                match authenticator.authenticate(&creds) {
-                    crate::auth::AuthOutcome::Deny(code) => {
-                        // H2: a wrong token is AuthFailed, not a server
-                        // shutdown signal. Mis-coding this confuses
-                        // bootstrap loops and credential-rotation logic.
-                        tracing::warn!(conn_id, ?code, "auth denied");
-                        send_error_frame(&registry, conn_id, code);
-                        break 'outer;
-                    }
-                    crate::auth::AuthOutcome::Allow(id) => {
-                        match id.username.as_deref() {
-                            Some(u) => {
-                                tracing::debug!(conn_id, username = %u, "auth accepted (per-user)")
-                            }
-                            None => tracing::debug!(conn_id, "auth accepted"),
-                        }
-                        // Bind it to the connection. Authorization later reads
-                        // it back by `conn_id` — nothing needs re-plumbing.
-                        registry.set_identity(conn_id, id);
-                    }
-                }
-                let _ = acc.split_to(total);
-                auth_done = true;
-            }
-        }
-
-        // ---- Drain whole v2 frames already in the accumulator -------------
-        if hello_done && auth_done {
-            loop {
-                // ROB-3: out of tokens for this window — stop draining and
-                // fall through to the socket-read select below. The top of
-                // the outer loop refills once the 1s window has elapsed.
-                if max_ops_per_sec > 0 && tokens_remaining == 0 {
-                    break;
-                }
-
-                if acc.len() < HEADER_SIZE_V2 {
-                    break;
-                }
-                // v2 Header: msg_len at bytes 4..8 LE u32.
-                let msg_len = u32::from_le_bytes([acc[4], acc[5], acc[6], acc[7]]) as usize;
-
-                if msg_len > max_frame_size {
-                    tracing::warn!(
-                        conn_id,
-                        msg_len,
-                        max_frame_size,
-                        "frame exceeds max_frame_size, dropping connection"
-                    );
-                    break 'outer;
-                }
-
-                let total = HEADER_SIZE_V2 + msg_len;
-                if acc.len() < total {
-                    break;
-                }
-                let frame = acc.split_to(total).freeze();
-                registry.touch(conn_id);
-                if dispatch_v2::dispatch_frame_v2(
-                    conn_id,
-                    frame,
-                    &server,
-                    &registry,
-                    &cron_registry,
-                    &delayed_journal,
-                    #[cfg(feature = "cluster")]
-                    &cluster_state,
-                )
-                .await
-                .is_err()
-                {
-                    tracing::warn!(conn_id, "malformed frame, dropping connection");
-                    break 'outer;
-                }
-                if closed.is_closed() {
-                    break 'outer;
-                }
-
-                if max_ops_per_sec > 0 {
-                    tokens_remaining -= 1;
-                }
-            }
-        }
-
-        // ---- Slow path: read more bytes from the socket -------------------
-        if acc.capacity() - acc.len() < HEADER_SIZE_V2 {
-            acc.reserve(INITIAL_CAP);
-        }
-
-        if !auth_done {
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => {
-                    tracing::debug!(conn_id, "read loop stopping (shutdown)");
-                    break 'outer;
-                }
-                _ = closed.wait() => break 'outer,
-                _ = tokio::time::sleep_until(handshake_deadline) => {
-                    tracing::warn!(conn_id, "handshake deadline exceeded, closing");
-                    send_error_frame(&registry, conn_id, ErrorCode::AuthRequired);
-                    break 'outer;
-                }
-                r = reader.read_buf(&mut acc) => {
-                    match r {
-                        Ok(0) => {
-                            tracing::debug!(conn_id, "client disconnected (EOF)");
-                            break 'outer;
-                        }
-                        Ok(_n) => { /* loop and try to drain */ }
-                        Err(e) => {
-                            tracing::debug!(conn_id, error = %e, "read error");
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        } else if max_ops_per_sec > 0 && tokens_remaining == 0 {
-            // ROB-3: rate-limited with frames still buffered in `acc` — wake
-            // at the window refill deadline even if the client sends no
-            // further bytes, so already-buffered frames get drained on
-            // schedule instead of waiting on an unrelated read.
-            let refill_at = window_start + std::time::Duration::from_secs(1);
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => {
-                    tracing::debug!(conn_id, "read loop stopping (shutdown)");
-                    break 'outer;
-                }
-                _ = closed.wait() => break 'outer,
-                _ = tokio::time::sleep_until(refill_at) => { /* loop, top refills tokens */ }
-                r = reader.read_buf(&mut acc) => {
-                    match r {
-                        Ok(0) => {
-                            tracing::debug!(conn_id, "client disconnected (EOF)");
-                            break 'outer;
-                        }
-                        Ok(_n) => { /* loop and try to drain */ }
-                        Err(e) => {
-                            tracing::debug!(conn_id, error = %e, "read error");
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        } else {
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => {
-                    tracing::debug!(conn_id, "read loop stopping (shutdown)");
-                    break 'outer;
-                }
-                _ = closed.wait() => break 'outer,
-                r = reader.read_buf(&mut acc) => {
-                    match r {
-                        Ok(0) => {
-                            tracing::debug!(conn_id, "client disconnected (EOF)");
-                            break 'outer;
-                        }
-                        Ok(_n) => { /* loop and try to drain */ }
-                        Err(e) => {
-                            tracing::debug!(conn_id, error = %e, "read error");
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-        }
     }
 
-    // Every way out — Disconnect, EOF, eviction, idle, error — releases the
-    // same things; a socket closed without Disconnect used to keep its cron
-    // worker slots and subscription translations forever.
-    dispatch_v2::teardown_connection(conn_id, &server, &registry, &cron_registry).await;
-}
-
-fn send_shutdown_frame(registry: &ConnectionRegistry, conn_id: u64) {
-    let frame = RepErrFrame::new(0, 0, ErrorCode::ServerShuttingDown.as_u16());
-    registry.send_inline(conn_id, frame.as_bytes());
-}
-
-/// Send a single RepError frame with the given error code. Used by the
-/// auth path to surface the real reason a connection is being closed
-/// (AuthRequired / AuthFailed) instead of misrepresenting it as a
-/// server-side shutdown. H2.
-fn send_error_frame(registry: &ConnectionRegistry, conn_id: u64, code: ErrorCode) {
-    let frame = RepErrFrame::new(0, 0, code.as_u16());
-    registry.send_inline(conn_id, frame.as_bytes());
-}
-
-/// M1: per-data-dir marker recording the `shard_count` the broker
-/// originally booted with. If the file is absent, write it; if it
-/// disagrees with the current config, log an error and abort the
-/// process. Routing depends on `stream_id % shard_count` so a silent
-/// change here would deliver every existing stream to the wrong shard.
-fn check_or_persist_shard_count(data_dir: &str, shard_count: usize) {
-    let marker_path = std::path::Path::new(data_dir).join("shards.toml");
-    if let Err(e) = std::fs::create_dir_all(data_dir) {
-        tracing::error!(error = %e, dir = %data_dir, "M1: failed to create data dir");
-        std::process::exit(2);
-    }
-    match std::fs::read_to_string(&marker_path) {
-        Ok(contents) => {
-            // Format: `shard_count = N`. Tolerant of extra whitespace and
-            // unrelated keys so a future v2 can add fields without
-            // breaking older binaries.
-            let parsed = contents
-                .lines()
-                .filter_map(|l| {
-                    let (k, v) = l.split_once('=')?;
-                    if k.trim() == "shard_count" {
-                        v.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .next();
-            match parsed {
-                Some(stored) if stored == shard_count => {
-                    tracing::info!(stored, "M1: shard_count marker matches");
-                }
-                Some(stored) => {
-                    tracing::error!(
-                        stored,
-                        configured = shard_count,
-                        path = %marker_path.display(),
-                        "M1: shard_count mismatch between data dir and config — refusing to start",
-                    );
-                    std::process::exit(2);
-                }
-                None => {
-                    tracing::warn!(
-                        path = %marker_path.display(),
-                        "M1: shard_count marker present but unparseable, rewriting",
-                    );
-                    let _ = std::fs::write(&marker_path, format!("shard_count = {shard_count}\n"));
-                }
-            }
-        }
-        Err(_) => {
-            // First boot for this data dir — write the marker.
-            if let Err(e) = std::fs::write(&marker_path, format!("shard_count = {shard_count}\n")) {
-                tracing::error!(error = %e, path = %marker_path.display(), "M1: failed to write shard_count marker");
-                std::process::exit(2);
-            }
-            tracing::info!(shard_count, "M1: shard_count marker created");
-        }
-    }
-}
-
-async fn reject_connection(mut stream: tokio::net::TcpStream) -> std::io::Result<()> {
-    let frame = RepErrFrame::new(0, 0, ErrorCode::InternalError.as_u16());
-    stream.write_all(frame.as_bytes()).await?;
-    stream.shutdown().await?;
-    Ok(())
-}
-
-async fn keepalive_loop(
-    registry: ConnectionRegistry,
-    idle_timeout: std::time::Duration,
-    keepalive_interval: std::time::Duration,
-) {
-    let mut interval = tokio::time::interval(keepalive_interval);
-
-    loop {
-        interval.tick().await;
-
-        let idle = registry.idle_connections(idle_timeout);
-        for conn_id in idle {
-            tracing::info!(conn_id, "idle timeout, closing");
-            registry.remove(conn_id);
-        }
-
-        let need_ping = registry.connections_needing_ping(keepalive_interval);
-        for conn_id in need_ping {
-            send_ping(&registry, conn_id);
-        }
-    }
-}
-
-/// Send a v2 Ping (16-byte header, empty body). Clients that never reply
-/// are eventually evicted by the idle-timeout sweep.
-fn send_ping(registry: &ConnectionRegistry, conn_id: u64) {
-    let header = Header::new(Action::Ping.as_u16(), 0, 0);
-    registry.send_inline(conn_id, header.as_bytes());
-}
-
-/// Walk every shard, enumerate streams and consumers, and log a single
-/// summary line so operators see broker state at startup — whether the
-/// server came up empty or recovered an existing dataset.
-async fn log_startup_state(server: &ShardRouter) {
-    let mut total_streams = 0usize;
-    let mut total_consumers = 0usize;
-    let mut total_messages = 0u64;
-    let mut total_bytes = 0u64;
-
-    for i in 0..server.shard_count() {
-        let shard = server.shard(i);
-        if let Ok(reply) = shard.list_streams().await {
-            for (stream_id, name) in &reply.streams {
-                total_streams += 1;
-                if let Ok(info) = shard
-                    .store_info(arbitro_engine_v2::types::StreamId(*stream_id))
-                    .await
-                {
-                    total_messages += info.messages;
-                    total_bytes += info.bytes;
-                    tracing::info!(
-                        stream = %String::from_utf8_lossy(name),
-                        stream_id = stream_id,
-                        messages = info.messages,
-                        bytes = info.bytes,
-                        "stream ready",
-                    );
-                }
-            }
-        }
-        if let Ok(reply) = shard.list_consumers().await {
-            total_consumers += reply.consumers.len();
-        }
-    }
-
-    tracing::info!(
-        streams = total_streams,
-        consumers = total_consumers,
-        messages = total_messages,
-        bytes = total_bytes,
-        "broker state ready",
-    );
-}
-
-/// H14: tiny HTTP healthcheck server.
-///
-/// Accepts one connection at a time, reads up to the end of the request
-/// line + headers (`\r\n\r\n`), and replies 200 OK if the shard router
-/// has at least one live shard. No HTTP parser dependency — we never
-/// inspect method/path beyond confirming the request terminates.
-async fn run_healthcheck(addr: String, server: ShardRouter, mut shutdown: watch::Receiver<bool>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = match TcpListener::bind(&addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(target = "healthcheck", addr = %addr, error = %e, "bind failed");
+    /// A7: a restart goes on exactly where the shards put everybody down.
+    async fn persist_progress(&mut self, persisting: Option<JoinHandle<CursorPersister>>) {
+        let (Some(persisting), Some(log)) = (persisting, &self.command_log) else {
             return;
+        };
+        match persisting.await {
+            Ok(mut persister) => {
+                let records = persister.persist_changed(self.server.names(), log);
+                tracing::debug!(records, "final consumer-cursor flush");
+            }
+            Err(e) => tracing::error!(error = %e, "consumer progress is as old as its last sweep"),
         }
+    }
+}
+
+/// Returns who asked: the system, or whoever runs this one as a library.
+async fn asked_to_stop(mut asked: watch::Receiver<bool>) -> io::Result<&'static str> {
+    #[cfg(unix)]
+    let mut signals = {
+        use tokio::signal::unix::{signal, SignalKind};
+        signal(SignalKind::terminate())?
     };
-    tracing::info!(target = "healthcheck", addr = %addr, "healthcheck listening on /health and /ready");
-    let in_flight = Arc::new(tokio::sync::Semaphore::new(HTTP_MAX_IN_FLIGHT));
-
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            res = listener.accept() => {
-                let (mut sock, _peer) = match res {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
-                    continue;
-                };
-                let srv = server.clone();
-                tokio::spawn(tokio::time::timeout(HTTP_REQUEST_DEADLINE, async move {
-                    let _permit = permit;
-                    // Read until \r\n\r\n or 1 KiB, whichever first.
-                    let mut buf = [0u8; 1024];
-                    let mut total = 0usize;
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        async {
-                            while total < buf.len() {
-                                let n = match sock.read(&mut buf[total..]).await {
-                                    Ok(0) | Err(_) => return,
-                                    Ok(n) => n,
-                                };
-                                total += n;
-                                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                                    return;
-                                }
-                            }
-                        },
-                    ).await;
-
-                    let path = parse_request_path(&buf[..total]);
-                    // FEAT-12: /health is a cheap liveness check (process up,
-                    // shard router initialized). /ready is a readiness check
-                    // that actually probes each shard with a 5s timeout —
-                    // any shard that doesn't answer in time fails readiness.
-                    let (healthy, status_body): (bool, &[u8]) = match path {
-                        "/ready" => {
-                            let ready = shard_router_ready(&srv).await;
-                            (ready, if ready { b"READY" } else { b"NOT READY" })
-                        }
-                        "/health" | "" => {
-                            let alive = srv.shard_count() > 0;
-                            (alive, if alive { b"OK" } else { b"NO" })
-                        }
-                        _ => {
-                            let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
-                            let _ = sock.write_all(resp).await;
-                            let _ = sock.shutdown().await;
-                            return;
-                        }
-                    };
-
-                    let status = if healthy { "200 OK" } else { "503 Service Unavailable" };
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        status_body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(status_body).await;
-                    let _ = sock.shutdown().await;
-                }));
-            }
-        }
-    }
-}
-
-/// FEAT-12: readiness probe — sends a lightweight round-trip command
-/// (`list_streams`, the cheapest existing shard query) to every shard with
-/// a 5s timeout. Any shard that errors or doesn't respond in time makes the
-/// broker report not-ready, since it means that shard's worker loop is
-/// stuck or dead.
-async fn shard_router_ready(server: &ShardRouter) -> bool {
-    if server.shard_count() == 0 {
-        return false;
-    }
-    let mut probes: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
-    for i in 0..server.shard_count() {
-        let shard = server.shard(i).clone();
-        probes.spawn(async move {
-            tokio::time::timeout(std::time::Duration::from_secs(5), shard.list_streams())
-                .await
-                .map(|r| r.is_ok())
-                .unwrap_or(false)
-        });
-    }
-    let mut all_ok = true;
-    while let Some(res) = probes.join_next().await {
-        if !res.unwrap_or(false) {
-            all_ok = false;
-        }
-    }
-    all_ok
-}
-
-/// Periodic metrics task. Sums `MetricsSnapshot` across all shards every
-/// `interval` and emits one `tracing::info!` event with deltas vs. the
-/// previous tick (so logs show consumption *rate*, not running totals).
-async fn metrics_loop(
-    server: ShardRouter,
-    registry: ConnectionRegistry,
-    interval: std::time::Duration,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    use arbitro_engine_v2::MetricsSnapshot;
-    let mut ticker = tokio::time::interval(interval);
-    // Skip the first immediate tick — first emission is one interval in.
-    ticker.tick().await;
-    let mut prev = MetricsSnapshot::default();
-    let mut prev_dropped = registry.dropped_frames();
-
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            _ = shutdown.changed() => break,
-        }
-
-        // Aggregate across all shards.
-        let mut acc = MetricsSnapshot::default();
-        for i in 0..server.shard_count() {
-            let snap = server.shard(i).metrics();
-            acc.publish_entries_accepted += snap.publish_entries_accepted;
-            acc.publish_duplicates_skipped += snap.publish_duplicates_skipped;
-            acc.publish_no_match += snap.publish_no_match;
-            acc.publish_queues_pushed += snap.publish_queues_pushed;
-            acc.publish_fanout_notified += snap.publish_fanout_notified;
-            // L11: catch up the previously-unaggregated fields so
-            // dashboards see the full set of engine counters.
-            acc.claim_batches += snap.claim_batches;
-            acc.claim_entries_delivered += snap.claim_entries_delivered;
-            acc.claim_skipped_consumer_paused += snap.claim_skipped_consumer_paused;
-            acc.claim_skipped_max_inflight += snap.claim_skipped_max_inflight;
-            acc.claim_skipped_subject_limit += snap.claim_skipped_subject_limit;
-            acc.claim_skipped_credit_conn += snap.claim_skipped_credit_conn;
-            acc.claim_skipped_credit_subject += snap.claim_skipped_credit_subject;
-            acc.claim_empty_pop += snap.claim_empty_pop;
-            acc.ack_accepted += snap.ack_accepted;
-            acc.ack_not_found += snap.ack_not_found;
-            acc.nack_accepted += snap.nack_accepted;
-            acc.nack_not_found += snap.nack_not_found;
-            acc.seed_entries += snap.seed_entries;
-            acc.seed_queues_pushed += snap.seed_queues_pushed;
-            acc.seed_no_match += snap.seed_no_match;
-            acc.drain_pending_removed += snap.drain_pending_removed;
-            acc.drain_connections += snap.drain_connections;
-            acc.drain_consumers += snap.drain_consumers;
-        }
-
-        // Counts of active entities and current saturation gauges.
-        // `ack_pending` is the broker's headline saturation indicator —
-        // sum of in-flight (delivered, unacked) messages across every
-        // consumer. Operators watch this for backpressure formation.
-        let mut streams = 0usize;
-        let mut consumers = 0usize;
-        let mut consumers_paused = 0usize;
-        let mut ack_pending = 0u64;
-        let mut max_consumer_ack_pending = 0u32;
-        let mut stream_messages = 0u64;
-        let mut stream_bytes = 0u64;
-
-        // PERF-2: there is no single "give me every stream's stats"
-        // shard command yet, so this still costs one mpsc round trip per
-        // stream. Until that command exists, at least stop paying for
-        // those round trips serially — fan every `store_info` call (across
-        // every shard) out concurrently via JoinSet so total wall time is
-        // ~one round trip instead of N.
-        let mut info_set: tokio::task::JoinSet<(u64, u64)> = tokio::task::JoinSet::new();
-        for i in 0..server.shard_count() {
-            let shard = server.shard(i);
-            if let Ok(r) = shard.list_streams().await {
-                streams += r.streams.len();
-                for (sid, _) in &r.streams {
-                    let shard = server.shard(i).clone();
-                    let sid = *sid;
-                    info_set.spawn(async move {
-                        match shard
-                            .store_info(arbitro_engine_v2::types::StreamId(sid))
-                            .await
-                        {
-                            Ok(info) => (info.messages, info.bytes),
-                            Err(_) => (0, 0),
-                        }
-                    });
-                }
-            }
-            if let Ok(states) = shard.consumer_states().await {
-                consumers += states.len();
-                for s in &states {
-                    if s.paused {
-                        consumers_paused += 1;
-                    }
-                    ack_pending += s.ack_pending as u64;
-                    if s.ack_pending > max_consumer_ack_pending {
-                        max_consumer_ack_pending = s.ack_pending;
-                    }
-                }
-            }
-        }
-        while let Some(res) = info_set.join_next().await {
-            if let Ok((messages, bytes)) = res {
-                stream_messages += messages;
-                stream_bytes += bytes;
-            }
-        }
-        let connections = registry.active_count();
-
-        let dropped = registry.dropped_frames();
-        let drop_conn_write = dropped - std::mem::replace(&mut prev_dropped, dropped);
-
-        tracing::info!(
-            interval_s = interval.as_secs(),
-            // ── Gauges (current state) ─────────────────────────────────
-            connections = connections,
-            streams = streams,
-            consumers = consumers,
-            consumers_paused = consumers_paused,
-            ack_pending = ack_pending, // total in-flight unacked
-            max_ack_pending = max_consumer_ack_pending, // worst-loaded consumer
-            stream_messages = stream_messages,
-            stream_bytes = stream_bytes,
-            // ── Deltas this tick (per-interval rate) ───────────────────
-            // L7: saturating_sub so a counter that fell below the previous
-            // snapshot (shard restart, recovery rebuild) emits 0 instead of
-            // wrapping into a 2^63 spike in the dashboard.
-            published = acc
-                .publish_entries_accepted
-                .saturating_sub(prev.publish_entries_accepted),
-            delivered = acc
-                .claim_entries_delivered
-                .saturating_sub(prev.claim_entries_delivered),
-            acked = acc.ack_accepted.saturating_sub(prev.ack_accepted),
-            nacked = acc.nack_accepted.saturating_sub(prev.nack_accepted),
-            pub_no_match = acc.publish_no_match.saturating_sub(prev.publish_no_match),
-            held_inflight = acc
-                .claim_skipped_max_inflight
-                .saturating_sub(prev.claim_skipped_max_inflight),
-            held_subject = acc
-                .claim_skipped_subject_limit
-                .saturating_sub(prev.claim_skipped_subject_limit),
-            // H10: frames a slow connection had no room for.
-            drop_conn_write = drop_conn_write,
-            "metrics",
-        );
-
-        prev = acc;
-    }
-}
-
-/// H15: Prometheus `/metrics` HTTP endpoint.
-///
-/// Hand-rolled text-format exporter — no hyper, no `prometheus` crate.
-/// Aggregates per-shard counters and emits one line per metric. Any
-/// path other than `/metrics` returns 404.
-async fn run_metrics_endpoint(
-    addr: String,
-    server: ShardRouter,
-    registry: ConnectionRegistry,
-    authenticator: Arc<Authenticator>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = match TcpListener::bind(&addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(target = "metrics", addr = %addr, error = %e, "bind failed");
-            return;
-        }
-    };
-    tracing::info!(target = "metrics", addr = %addr, "Prometheus exporter listening on /metrics");
-    let in_flight = Arc::new(tokio::sync::Semaphore::new(HTTP_MAX_IN_FLIGHT));
-
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            res = listener.accept() => {
-                let (mut sock, _peer) = match res {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                // Past the cap the socket is dropped unanswered.
-                let Ok(permit) = Arc::clone(&in_flight).try_acquire_owned() else {
-                    continue;
-                };
-                let srv = server.clone();
-                let reg = registry.clone();
-                let auth = Arc::clone(&authenticator);
-                tokio::spawn(tokio::time::timeout(HTTP_REQUEST_DEADLINE, async move {
-                    let _permit = permit;
-                    // Read request headers (up to 2 KiB).
-                    let mut buf = [0u8; 2048];
-                    let mut total = 0usize;
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        async {
-                            while total < buf.len() {
-                                let n = match sock.read(&mut buf[total..]).await {
-                                    Ok(0) | Err(_) => return,
-                                    Ok(n) => n,
-                                };
-                                total += n;
-                                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                                    return;
-                                }
-                            }
-                        },
-                    ).await;
-
-                    // Cheap path parse — first line is "GET /path HTTP/1.1".
-                    let path = parse_request_path(&buf[..total]);
-                    if path != "/metrics" {
-                        let body = b"not found";
-                        let resp = format!(
-                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = sock.write_all(resp.as_bytes()).await;
-                        let _ = sock.write_all(body).await;
-                        let _ = sock.shutdown().await;
-                        return;
-                    }
-                    if !metrics_authorized(&auth, &buf[..total]) {
-                        let resp = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        let _ = sock.write_all(resp).await;
-                        let _ = sock.shutdown().await;
-                        return;
-                    }
-
-                    let body = build_prometheus_text(&srv, &reg).await;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.write_all(body.as_bytes()).await;
-                    let _ = sock.shutdown().await;
-                }));
-            }
-        }
-    }
-}
-
-/// Concurrent requests one HTTP endpoint serves; the rest are dropped.
-const HTTP_MAX_IN_FLIGHT: usize = 64;
-
-/// Whole-request budget, write included: a client that stops reading
-/// cannot hold a permit.
-const HTTP_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// `/metrics` needs what a client connection needs: on a broker with auth,
-/// a bearer token of an identity holding `Admin` (a shared token has no
-/// per-user policy and passes). With auth disabled it stays open.
-fn metrics_authorized(auth: &Authenticator, request: &[u8]) -> bool {
-    if !auth.requires_credentials() {
-        return true;
-    }
-    let Some(token) = bearer_token(request) else {
-        return false;
-    };
-    let creds = crate::auth::Credentials { token: Some(token) };
-    match auth.authenticate(&creds) {
-        crate::auth::AuthOutcome::Allow(id) => id.has_permission(crate::auth::Permission::Admin),
-        crate::auth::AuthOutcome::Deny(_) => false,
-    }
-}
-
-/// The token of an `Authorization: Bearer <token>` header line.
-fn bearer_token(request: &[u8]) -> Option<&[u8]> {
-    const PREFIX: &[u8] = b"authorization: bearer ";
-    request.split(|&b| b == b'\n').find_map(|line| {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let head = line.get(..PREFIX.len())?;
-        head.eq_ignore_ascii_case(PREFIX).then(|| &line[PREFIX.len()..])
+    #[cfg(unix)]
+    let terminated = signals.recv();
+    #[cfg(not(unix))]
+    let terminated = std::future::pending::<()>();
+    Ok(tokio::select! {
+        _ = asked.changed() => "asked to",
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        _ = terminated => "SIGTERM",
     })
-}
-
-/// Extract the path from a raw HTTP request. Returns "" on malformed input.
-fn parse_request_path(buf: &[u8]) -> &str {
-    // Find first '\n' or end.
-    let line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
-    let line = &buf[..line_end];
-    // line == "GET /path HTTP/1.1\r"
-    let mut parts = line.split(|&b| b == b' ');
-    let _method = parts.next();
-    let path = match parts.next() {
-        Some(p) => p,
-        None => return "",
-    };
-    std::str::from_utf8(path).unwrap_or("")
-}
-
-/// Render Prometheus text-format from current broker state.
-async fn build_prometheus_text(server: &ShardRouter, registry: &ConnectionRegistry) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(2048);
-
-    // ── Per-shard counters ──────────────────────────────────────────
-    let _ = writeln!(
-        out,
-        "# HELP arbitro_publish_total Total publish entries accepted."
-    );
-    let _ = writeln!(out, "# TYPE arbitro_publish_total counter");
-    let _ = writeln!(
-        out,
-        "# HELP arbitro_deliver_total Total deliveries to consumers."
-    );
-    let _ = writeln!(out, "# TYPE arbitro_deliver_total counter");
-    let _ = writeln!(out, "# HELP arbitro_ack_total Total acks accepted.");
-    let _ = writeln!(out, "# TYPE arbitro_ack_total counter");
-    let _ = writeln!(out, "# HELP arbitro_nack_total Total nacks accepted.");
-    let _ = writeln!(out, "# TYPE arbitro_nack_total counter");
-
-    let mut total_streams = 0usize;
-    let mut total_consumers = 0usize;
-    let mut total_ack_pending = 0u64;
-    for i in 0..server.shard_count() {
-        let shard = server.shard(i);
-        {
-            let snap = shard.metrics();
-            let _ = writeln!(
-                out,
-                "arbitro_publish_total{{shard=\"{i}\"}} {}",
-                snap.publish_entries_accepted
-            );
-            let _ = writeln!(
-                out,
-                "arbitro_deliver_total{{shard=\"{i}\"}} {}",
-                snap.claim_entries_delivered
-            );
-            let _ = writeln!(
-                out,
-                "arbitro_ack_total{{shard=\"{i}\"}} {}",
-                snap.ack_accepted
-            );
-            let _ = writeln!(
-                out,
-                "arbitro_ack_not_found_total{{shard=\"{i}\"}} {}",
-                snap.ack_not_found
-            );
-            let _ = writeln!(
-                out,
-                "arbitro_nack_total{{shard=\"{i}\"}} {}",
-                snap.nack_accepted
-            );
-            let _ = writeln!(
-                out,
-                "arbitro_nack_not_found_total{{shard=\"{i}\"}} {}",
-                snap.nack_not_found
-            );
-        }
-        if let Ok(r) = shard.list_streams().await {
-            total_streams += r.streams.len();
-        }
-        if let Ok(states) = shard.consumer_states().await {
-            total_consumers += states.len();
-            for s in &states {
-                total_ack_pending += s.ack_pending as u64;
-            }
-        }
-    }
-
-    // ── Gauges ──────────────────────────────────────────────────────
-    let _ = writeln!(out, "# HELP arbitro_streams Number of streams.");
-    let _ = writeln!(out, "# TYPE arbitro_streams gauge");
-    let _ = writeln!(out, "arbitro_streams {total_streams}");
-
-    let _ = writeln!(out, "# HELP arbitro_consumers Number of consumers.");
-    let _ = writeln!(out, "# TYPE arbitro_consumers gauge");
-    let _ = writeln!(out, "arbitro_consumers {total_consumers}");
-
-    let _ = writeln!(out, "# HELP arbitro_connections Active TCP connections.");
-    let _ = writeln!(out, "# TYPE arbitro_connections gauge");
-    let _ = writeln!(out, "arbitro_connections {}", registry.active_count());
-
-    let _ = writeln!(
-        out,
-        "# HELP arbitro_ack_pending Total in-flight unacked deliveries."
-    );
-    let _ = writeln!(out, "# TYPE arbitro_ack_pending gauge");
-    let _ = writeln!(out, "arbitro_ack_pending {total_ack_pending}");
-
-    // ── Silent drops ────────────────────────────────────────────────
-    let dropped = registry.dropped_frames();
-    let _ = writeln!(
-        out,
-        "# HELP arbitro_silent_drops_conn_write Frames dropped at conn writer queue."
-    );
-    let _ = writeln!(out, "# TYPE arbitro_silent_drops_conn_write counter");
-    let _ = writeln!(out, "arbitro_silent_drops_conn_write {dropped}");
-
-    out
-}
-
-/// L15: build a JSON diagnostic snapshot — used by the SIGUSR1 handler.
-///
-/// Writes a flat object with the broker's headline gauges, the silent-drop
-/// counters, and an array of per-stream `messages`/`bytes`. Kept tiny and
-/// dependency-free (hand-built JSON) so the dump itself is observable on
-/// the most-loaded broker, and so dumping doesn't pull serde_json into the
-/// server crate's dep graph.
-#[cfg(unix)]
-async fn build_diagnostic_dump(server: &ShardRouter, registry: &ConnectionRegistry) -> String {
-    use arbitro_engine_v2::MetricsSnapshot;
-    let mut acc = MetricsSnapshot::default();
-    for i in 0..server.shard_count() {
-        let snap = server.shard(i).metrics();
-        acc.publish_entries_accepted += snap.publish_entries_accepted;
-        acc.claim_entries_delivered += snap.claim_entries_delivered;
-        acc.ack_accepted += snap.ack_accepted;
-        acc.ack_not_found += snap.ack_not_found;
-        acc.nack_accepted += snap.nack_accepted;
-        acc.nack_not_found += snap.nack_not_found;
-    }
-    let mut streams = 0usize;
-    let mut consumers = 0usize;
-    let mut total_msgs = 0u64;
-    let mut total_bytes = 0u64;
-    let mut per_stream = String::new();
-    for i in 0..server.shard_count() {
-        let shard = server.shard(i);
-        if let Ok(r) = shard.list_streams().await {
-            streams += r.streams.len();
-            for (sid, _) in &r.streams {
-                if let Ok(info) = shard
-                    .store_info(arbitro_engine_v2::types::StreamId(*sid))
-                    .await
-                {
-                    total_msgs += info.messages;
-                    total_bytes += info.bytes;
-                    if !per_stream.is_empty() {
-                        per_stream.push(',');
-                    }
-                    per_stream.push_str(&format!(
-                        "{{\"stream_id\":{},\"messages\":{},\"bytes\":{}}}",
-                        sid, info.messages, info.bytes
-                    ));
-                }
-            }
-        }
-        if let Ok(states) = shard.consumer_states().await {
-            consumers += states.len();
-        }
-    }
-    let conns = registry.active_count();
-    format!(
-        "{{\"pid\":{pid},\"ts_ms\":{ts},\"connections\":{conns},\
-         \"streams\":{streams},\"consumers\":{consumers},\
-         \"stream_messages\":{tm},\"stream_bytes\":{tb},\
-         \"publish_entries_accepted\":{pub_in},\
-         \"claim_entries_delivered\":{dl},\
-         \"ack_accepted\":{ak},\"ack_not_found\":{anf},\
-         \"nack_accepted\":{nk},\"nack_not_found\":{nnf},\
-         \"silent_drops\":{{\"conn_write\":{cw}}},\
-         \"per_stream\":[{ps}]}}",
-        pid = std::process::id(),
-        ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0),
-        conns = conns,
-        streams = streams,
-        consumers = consumers,
-        tm = total_msgs,
-        tb = total_bytes,
-        pub_in = acc.publish_entries_accepted,
-        dl = acc.claim_entries_delivered,
-        ak = acc.ack_accepted,
-        anf = acc.ack_not_found,
-        nk = acc.nack_accepted,
-        nnf = acc.nack_not_found,
-        cw = registry.dropped_frames(),
-        ps = per_stream,
-    )
 }

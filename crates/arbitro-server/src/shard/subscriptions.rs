@@ -1,8 +1,5 @@
 //! Connections and what they are subscribed to.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-
 use arbitro_common::{progress, Progress};
 use arbitro_engine_v2::error::ErrorCode;
 use arbitro_engine_v2::types::*;
@@ -39,19 +36,12 @@ impl CommandWorker {
 
     /// `false`: the connection or the consumer is gone.
     fn bind(&mut self, asked: Asked) -> bool {
-        let conn = asked.connection_id.0;
-        let failed = self.registry.get_write_failed(conn);
         // First of all: a binding without a connection would never be retired.
-        let writer = self.registry.get_write_tx(conn).zip(failed);
-        writer.is_some_and(|(tx, failed)| self.attach(asked, tx, failed))
+        let session = self.registry.session(asked.connection_id.0);
+        session.is_some_and(|session| self.attach(asked, session.queue()))
     }
 
-    pub(super) fn attach(
-        &mut self,
-        asked: Asked,
-        write_tx: mpsc::Sender<Bytes>,
-        write_failed: Arc<AtomicBool>,
-    ) -> bool {
+    pub(super) fn attach(&mut self, asked: Asked, write_tx: mpsc::Sender<Bytes>) -> bool {
         let conn = asked.connection_id;
         let (bound, events) = self.engine.subscribe(conn, asked.subscription_id);
         // What this one replaces leaves its place before the new one asks.
@@ -92,7 +82,6 @@ impl CommandWorker {
             max_inflight,
             fire_and_forget,
             write_tx,
-            write_failed,
         });
         self.outbox.snapshot_due();
         true

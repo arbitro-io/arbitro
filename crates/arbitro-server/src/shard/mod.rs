@@ -9,6 +9,7 @@
 //! store themselves and release the shard's `Gate`.
 //!
 //! * `router`, `handle`, `command`: how the rest of the broker reaches a shard.
+//!   `append` is how a message gets into it, `traffic` how many did.
 //! * `worker`: the command worker, split over `acks`, `subscriptions`,
 //!   `handlers`, `deliveries`, `snapshot`, `timers`, `retention`, `lifecycle`.
 //! * `place`: where a subscriber stands in the store. `ledger` is the command
@@ -18,6 +19,7 @@
 
 pub mod accumulator;
 mod acks;
+mod append;
 pub mod command;
 pub mod consumer_subjects;
 mod deliveries;
@@ -28,6 +30,7 @@ mod handlers;
 pub mod idempotency;
 mod ledger;
 mod lifecycle;
+mod list_cache;
 mod open_seqs;
 mod outbox;
 mod place;
@@ -37,7 +40,9 @@ pub mod shared;
 mod snapshot;
 mod subscriptions;
 mod timers;
+mod traffic;
 mod worker;
 
 pub use handle::ShardHandle;
 pub use router::ShardRouter;
+pub use traffic::Traffic;

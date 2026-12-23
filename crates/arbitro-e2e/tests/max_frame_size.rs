@@ -1,7 +1,7 @@
 //! max_frame_size boundary tests.
 //!
 //! The server checks `msg_len > max_frame_size` on the raw v2 wire frame
-//! (see `arbitro-server/src/server.rs`), where `msg_len` is the PUB frame
+//! (see `arbitro-server/src/transport/connection.rs`), where `msg_len` is the PUB frame
 //! body: `PUB_BODY_FIXED(8) + subject_len + msg_id_len + payload_len`.
 //! A publish whose wire `msg_len` is exactly `max_frame_size` must be
 //! accepted; one byte over must drop the connection.

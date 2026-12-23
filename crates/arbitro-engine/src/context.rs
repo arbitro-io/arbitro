@@ -37,11 +37,8 @@ pub struct EngineContext {
     /// InFlight counters: subject, consumer, queue.
     pub inflight: InFlightCounters,
 
-    /// Atomic broker counters — the **only** permitted form of hot-path
-    /// observability (`performance.md` §15).
-    ///
-    /// Wrapped in `Arc` so the protocol layer can snapshot without routing
-    /// through the shard command channel (F9).
+    /// What went through. In an `Arc` so it is read without asking the shard
+    /// (F9).
     pub metrics: Arc<EngineMetrics>,
 }
 
@@ -51,7 +48,7 @@ impl EngineContext {
         Self {
             catalog: Catalog::new(),
             inflight: InFlightCounters::new(),
-            metrics: Arc::new(EngineMetrics::new()),
+            metrics: Arc::default(),
         }
     }
 }

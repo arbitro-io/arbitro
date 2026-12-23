@@ -10,7 +10,7 @@
 //! # Adding a layer
 //!
 //! [`Authenticator`] is an enum, not a trait, and that is deliberate: there is
-//! exactly one call site (the handshake in `server.rs`) and every mechanism is
+//! exactly one call site (the handshake of a connection) and every mechanism is
 //! known at compile time. A new layer — mTLS common-name, JWT, an external
 //! auth service — is a new variant plus a new match arm in
 //! [`Authenticator::authenticate`]. Nothing else moves. A trait would buy

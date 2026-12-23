@@ -1,6 +1,5 @@
 //! Room at the connections' writers, and which of them never make any.
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use arbitro_engine_v2::types::ConnectionId;
@@ -84,7 +83,7 @@ impl Writers {
         if !self.lost.is_empty() && self.lost.contains(&b.connection_id) {
             return true;
         }
-        let gone = b.write_failed.load(Ordering::Relaxed) || b.write_tx.is_closed();
+        let gone = b.write_tx.is_closed();
         if gone {
             self.lose(b.connection_id);
         }

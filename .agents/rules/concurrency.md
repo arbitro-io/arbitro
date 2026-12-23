@@ -60,10 +60,18 @@ An `AtomicBool` plus `tokio::sync::Notify`. No threads, no worker registration.
 
 ## Shutdown
 
-1. `ShardCommand::Shutdown` to each shard; `running` goes false and the Gate is
-   released so a waiting drain observes it.
-2. Tasks exit on their own and are awaited. Never abort one.
-3. Idempotent. Every inner loop checks `running`.
+In this order (`server.rs::stop`), within `shutdown_timeout`:
+
+1. The connections hear `ServerShuttingDown` and ask for nothing more, and the
+   background tasks end.
+2. `ShardCommand::Shutdown` to each shard; `running` goes false and the Gate is
+   released so a waiting drain observes it. A shard is never aborted: it writes
+   down what it knows and closes its store.
+3. The last sweep of the consumers' progress, when nobody can move it any more.
+4. Whoever is still reading what was left for it, until the time is up.
+
+A task belongs to somebody: `tokio::spawn` whose handle nobody keeps is a task
+that nobody can stop. Put it in the `JoinSet` of its owner.
 
 ## Across roles
 

@@ -1721,10 +1721,6 @@ async fn dead_reading_consumer_does_not_starve_healthy_sibling() {
             .unwrap();
     }
 
-    // The invariant: B receives ALL N messages within the budget. While A
-    // pins the cursor this is impossible (B stalls ~max_feed past the pin);
-    // it only passes once A's stalled binding is evicted and the cursor
-    // advances — the starvation bound under test.
     let (seen, mut handle_b) = collector.await.unwrap();
     assert_eq!(
         seen.len(),

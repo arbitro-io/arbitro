@@ -34,7 +34,7 @@ it. Messages are told apart by `created_at_seq`, the stream's birth seq.
    - *Invariant*: What was acked does not come back, whoever else reads the stream and whether the broker restarted or not.
 7. **Retention**: `max_age_secs`, `max_msgs`, `max_bytes`, `work_queue`. `0` is no limit.
    - *Invariant*: Delivery checks the age itself; the sweep in `shard/retention.rs` frees the space later.
-   - *Invariant*: Quota check, append and eviction happen under one store lock (`transport/publish.rs`).
+   - *Invariant*: Quota check, append and eviction happen under one store lock (`shard/append.rs`).
    - *Invariant*: A `msg_id` counts as seen only if its message was stored.
    - *Gap*: `interest` is accepted and behaves like `limits`.
 8. **AckPolicy::None (Fire-and-forget)**: Saves ~8MB heap and ~20 ns/msg.

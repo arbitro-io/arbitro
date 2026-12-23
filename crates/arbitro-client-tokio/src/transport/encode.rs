@@ -140,22 +140,15 @@ pub(crate) fn encode_pub_delayed_v2(
     seq: u64,
     stream_id: u32,
     subject: &[u8],
+    msg_id: &[u8],
     payload: &[u8],
     delay_ms: u64,
 ) -> Bytes {
     use arbitro_proto::v2::ingress::pub_delayed_frame::PubDelayedFrame;
-    let size = PubDelayedFrame::wire_size(subject.len(), 0, payload.len());
+    let size = PubDelayedFrame::wire_size(subject.len(), msg_id.len(), payload.len());
     let mut buf = vec![0u8; size];
     PubDelayedFrame::encode_into(
-        &mut buf,
-        seq,
-        stream_id,
-        0,
-        0,
-        subject,
-        &[],
-        payload,
-        delay_ms,
+        &mut buf, seq, stream_id, 0, 0, subject, msg_id, payload, delay_ms,
     );
     Bytes::from(buf)
 }

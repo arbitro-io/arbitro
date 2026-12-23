@@ -106,6 +106,8 @@ use arbitro_raft::{
 };
 use parking_lot::Mutex;
 
+use crate::persistence::durable_file::replace_file;
+
 /// Fixed size of a WAL record header (index + term + payload_len + crc).
 const REC_HEADER: usize = 24;
 
@@ -496,58 +498,6 @@ fn storage_write_err(what: &str, e: std::io::Error) -> RaftError {
     }
 }
 
-/// Crash-safe file write: write to a sibling temp file, fsync it, atomically
-/// rename over `path`, then fsync the parent directory so the rename itself
-/// is durable.
-///
-/// This is required by the `RaftStorage` durability contract (C-D1): the
-/// value must be on stable storage BEFORE the save returns `Ok`. A plain
-/// `fs::write` only reaches the OS page cache — on power loss the node would
-/// "forget" its vote and could double-vote in the same term.
-fn write_file_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path has no parent directory",
-        )
-    })?;
-
-    // Sibling temp file in the same directory so the rename is atomic
-    // (rename across filesystems is not).
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        // Durability point 1: file contents reach the disk.
-        f.sync_all()?;
-    }
-
-    // Atomic replace: readers see either the old or the new full content,
-    // never a partial write.
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-
-    // Durability point 2: the directory entry (the rename) reaches the disk.
-    // Without this, a crash can revert to the old file even though the data
-    // blocks of the new one were synced. Directory fsync is a POSIX-ism;
-    // on non-Unix platforms opening a directory fails, so it is Unix-only.
-    #[cfg(unix)]
-    {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir; // rename on NTFS is atomic; no portable dir-fsync exists
-    }
-
-    Ok(())
-}
-
 /// Arc-wrapped storage that can be shared between the RaftNode (which takes
 /// ownership of its `S: RaftStorage`) and the apply loop (which needs to
 /// read committed entries).  Delegates every method to the inner
@@ -613,9 +563,9 @@ impl RaftStorage for FileRaftStorage {
         let dto = HardStateDto::from(state);
         let data = serde_json::to_vec(&dto)
             .map_err(|e| RaftError::Storage(format!("serialize hard_state: {e}")))?;
-        // Durability contract (C-D1): the state must be on stable storage
-        // before we return Ok — temp file + fsync + atomic rename + dir fsync.
-        write_file_durable(&self.hard_state_path, &data)
+        // C-D1: on the disk before Ok. A node that forgot its vote in a power
+        // cut could vote twice in the same term.
+        replace_file(&self.hard_state_path, |f| f.write_all(&data))
             .map_err(|e| storage_write_err("write hard_state", e))?;
         Ok(())
     }
@@ -727,9 +677,8 @@ impl RaftStorage for FileRaftStorage {
         Self::truncate_suffix_locked(&mut inner, from)
     }
 
-    /// Compaction: durably drop every entry with `index < up_to` by rewriting
-    /// the surviving suffix into a fresh file and atomically renaming it over
-    /// the WAL (same crash-safe pattern as `write_file_durable`).
+    /// Compaction: durably drop every entry with `index < up_to` by replacing
+    /// the WAL with its surviving suffix.
     fn truncate_before(&self, up_to: LogIndex) -> Result<(), RaftError> {
         let mut inner = self.log.lock();
         let pos = inner.entries.partition_point(|e| e.index < up_to);
@@ -745,33 +694,10 @@ impl RaftStorage for FileRaftStorage {
             Self::encode_record(&mut buf, e.index.0, e.term.0, &e.payload);
         }
 
-        let mut tmp = self.log_path.as_os_str().to_owned();
-        tmp.push(".compact.tmp");
-        let tmp = PathBuf::from(tmp);
-        {
-            let mut f = std::fs::File::create(&tmp)
-                .map_err(|e| storage_write_err("create compact tmp", e))?;
-            f.write_all(&buf)
-                .map_err(|e| storage_write_err("write compact tmp", e))?;
-            f.sync_all()
-                .map_err(|e| storage_write_err("fsync compact tmp", e))?;
-        }
-
-        // Atomic replace. On Unix this succeeds even while the old WAL
-        // handle is still open (the old inode lingers until we swap the
-        // handle below). On Windows, renaming over an open file fails —
-        // compaction is then skipped with an error, which is safe (the log
-        // merely stays uncompacted); production runs on Linux/WSL.
-        if let Err(e) = std::fs::rename(&tmp, &self.log_path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(storage_write_err("rename compacted log", e));
-        }
-        #[cfg(unix)]
-        if let Some(dir) = self.log_path.parent() {
-            std::fs::File::open(dir)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| storage_write_err("fsync data dir", e))?;
-        }
+        // Fails on Windows, where the old handle is still open: the log then
+        // merely stays uncompacted.
+        replace_file(&self.log_path, |f| f.write_all(&buf))
+            .map_err(|e| storage_write_err("replace compacted log", e))?;
 
         // Swap the handle to the new file and fix up the RAM index.
         inner.file = std::fs::OpenOptions::new()
@@ -801,7 +727,7 @@ impl RaftStorage for FileRaftStorage {
         let crc = snapshot_crc(&data[..SNAP_CRC_OFFSET], snapshot);
         data.extend_from_slice(&crc.to_le_bytes());
         data.extend_from_slice(snapshot);
-        write_file_durable(&self.snapshot_path, &data)
+        replace_file(&self.snapshot_path, |f| f.write_all(&data))
             .map_err(|e| storage_write_err("write snapshot", e))?;
         *self.snapshot.lock() = Some((meta.clone(), snapshot.to_vec()));
         Ok(())

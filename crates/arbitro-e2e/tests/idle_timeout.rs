@@ -1,10 +1,8 @@
 //! idle_timeout tests.
 //!
-//! The server's keepalive sweep (`keepalive_loop` in
-//! `arbitro-server/src/server.rs`) runs every `keepalive_interval` and
-//! evicts any connection whose last activity is older than `idle_timeout`.
-//! Eviction drops the connection's write sender, which closes the socket
-//! on the client side.
+//! Every `keepalive_interval` a connection looks how long ago it heard from
+//! its peer (`Peer::look_for` in `arbitro-server/src/transport/connection.rs`),
+//! and hangs up when that is longer than `idle_timeout`.
 
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};

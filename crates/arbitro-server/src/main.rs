@@ -132,5 +132,5 @@ async fn main() -> std::io::Result<()> {
         server.set_command_log(SharedCommandLog::new(log));
     }
 
-    server.run().await
+    server.run().await.inspect_err(|e| tracing::error!(error = %e, "the broker cannot run"))
 }

@@ -249,16 +249,19 @@ pub(crate) fn publish_delayed(
     inner: &Arc<Inner>,
     stream_id: u32,
     subject: &[u8],
+    msg_id: &[u8],
     payload: Bytes,
     delay_ms: u64,
 ) -> impl Future<Output = RequestResult> + Send {
     let seq = inner.seq_alloc.next();
-    let frame = fits_u16("subject", subject).and_then(|()| {
-        let body = encode_pub_delayed_v2(seq, stream_id, subject, &payload, delay_ms);
+    let encode = || {
+        fits_u16("subject", subject)?;
+        fits_u16("msg_id", msg_id)?;
+        let body = encode_pub_delayed_v2(seq, stream_id, subject, msg_id, &payload, delay_ms);
         let frame = WriteFrame::Mono(body);
         fits_frame(&frame).map(|()| frame)
-    });
-    send_and_wait(inner, seq, frame)
+    };
+    send_and_wait(inner, seq, encode())
 }
 
 /// Publish with a reply-to subject (request/reply pattern).

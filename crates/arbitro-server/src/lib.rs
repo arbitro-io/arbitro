@@ -17,8 +17,10 @@
 //! * `common/`      — `Gate`, reply builders, per-connection session.
 //! * `transport/`   — `ConnectionRegistry` and wire-frame dispatch.
 //! * `persistence/` — metadata `CommandLog` and replay.
-//! * `shard/`       — `ShardRouter`, `ShardHandle`, `ShardWorker` and the
-//!   per-role handler files under `shard/roles/`.
+//! * `shard/`       — `ShardRouter`, `ShardHandle` and the two workers of a
+//!   shard.
+//! * `delayed/`     — messages published for later.
+//! * `observe/`     — log summary, `/metrics`, `/health`, diagnostic dump.
 //! * `config`, `server` — top-level configuration and the `ArbitroServer`
 //!   accept loop.
 
@@ -31,6 +33,7 @@ pub mod config;
 pub mod cron;
 pub mod delayed;
 pub mod lifecycle_trace;
+mod observe;
 pub mod persistence;
 pub mod server;
 pub mod shard;

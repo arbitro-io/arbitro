@@ -16,9 +16,11 @@ pub struct Config {
     pub write_buffer_cap: usize,
     /// Idle timeout — close connections with no activity (default: 300s).
     pub idle_timeout: Duration,
-    /// Keepalive interval — send Ping if no activity (default: 30s).
+    /// Keepalive interval — send Ping if no activity (default: 30s, 0 = never;
+    /// `idle_timeout` is checked at this interval, so it is off as well).
     pub keepalive_interval: Duration,
-    /// Shutdown timeout — max wait for graceful drain (default: 10s).
+    /// How long a stop may take (default: 10s), and how long a connection that
+    /// is closed has to take what is left for it.
     pub shutdown_timeout: Duration,
     /// Periodic metrics log interval (default: 5s). Set to 0 to disable.
     ///

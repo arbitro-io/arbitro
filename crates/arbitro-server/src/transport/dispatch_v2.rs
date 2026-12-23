@@ -1,6 +1,6 @@
 //! v2 frame dispatch — sole dispatcher in the server.
 //!
-//! HELLO is mandatory at the start of every connection (`server.rs::read_loop`
+//! HELLO is mandatory at the start of every connection (`transport/connection.rs`
 //! enforces it). All subsequent traffic is `Header`-prefixed v2 frames.
 //!
 //! Scope:
@@ -68,7 +68,6 @@ pub async fn dispatch_frame_v2(
     server: &ShardRouter,
     registry: &ConnectionRegistry,
     cron_registry: &std::sync::Arc<crate::cron::CronRegistry>,
-    delayed_journal: &Option<crate::delayed::SharedDelayedJournal>,
     #[cfg(feature = "cluster")] cluster_state: &std::sync::Arc<crate::cluster::ClusterState>,
 ) -> Result<(), ()> {
     if frame.len() < HEADER_SIZE {
@@ -209,7 +208,7 @@ pub async fn dispatch_frame_v2(
 
         // ── Delayed publish ─────────────────────────────────────────
         Action::PublishDelayed => {
-            let outcome = publish::publish_delayed(&frame, server, delayed_journal);
+            let outcome = publish::publish_delayed(&frame, server);
             publish::reply(registry, conn_id, req_seq, outcome)
         }
 
@@ -221,9 +220,8 @@ pub async fn dispatch_frame_v2(
         Action::CronFire => { /* server→client only; ignore if received */ }
 
         // ── System ──────────────────────────────────────────────────
-        // Closing the session stops the read loop, whose exit runs the one
-        // teardown every way of leaving shares (`teardown_connection`).
-        Action::Disconnect => registry.remove(conn_id),
+        // Its own task ends it, as it does whichever way a connection ends.
+        Action::Disconnect => registry.close(conn_id),
         Action::Ping => v2_ping(conn_id, registry),
         // Auth is consumed by the handshake, before dispatch ever runs. One
         // still reaching here means the broker has auth disabled and the
@@ -235,13 +233,8 @@ pub async fn dispatch_frame_v2(
         // there is deliberately no re-auth, so a late Auth frame is a no-op
         // rather than a credential change.
         Action::Auth => {}
-        // M17: count Pongs so the keepalive path is observable. The
-        // counter lives on the connection registry — it's stable across
-        // the lifetime of the conn and the read loop already touches
-        // the registry on every frame.
-        Action::Pong => {
-            registry.touch(conn_id);
-        }
+        // It was heard, which is all a Ping asks for.
+        Action::Pong => {}
 
         // L1 / L2: AckSync / BatchAckSync, FanoutBatch — have wire
         // codes but no dispatcher. Reply
@@ -978,35 +971,9 @@ async fn v2_delete_stream(
         }
     };
     let name = body.name.as_slice();
-    let wire_stream = arbitro_engine_v2::common::wire_hash_32(name);
-    let seq_stream = match server.names().stream_seq(wire_stream) {
-        Some(s) => s,
-        None => {
-            send_error_v2(registry, conn_id, req_seq, ErrorCode::StreamNotFound);
-            return;
-        }
-    };
-    let shard = server.shard_for(seq_stream);
-
-    // Snapshot the consumers attached to this stream BEFORE the engine
-    // cascade removes them — we need their ids to mirror the cleanup
-    // into NameRegistry. The engine's `delete_stream` cascade removes
-    // the consumer ENTITIES but NameRegistry holds a separate wire-name
-    // → ConsumerId mapping that must also be cleared, else a same-named
-    // recreate on a fresh stream would silently alias to a defunct id.
-    let cascaded_consumers = server.names().consumers_for_stream(seq_stream);
-
-    match shard.delete_stream(seq_stream, true).await {
-        Ok(_) => {
-            // Cascade NameRegistry cleanup for every consumer the
-            // engine removed, then drop the stream mapping itself.
-            for cid in cascaded_consumers {
-                server.names().remove_consumer_by_id(cid);
-            }
-            server.names().remove_stream(wire_stream);
-            // F37: invalidate list caches — stream + cascaded consumers
-            // are gone, both list RPCs must rebuild on next call.
-            server.invalidate_list_cache();
+    match server.delete_stream(arbitro_engine_v2::common::wire_hash_32(name)).await {
+        Ok(false) => send_error_v2(registry, conn_id, req_seq, ErrorCode::StreamNotFound),
+        Ok(true) => {
             if let Some(log) = server.command_log() {
                 // Metadata log keeps the legacy zerocopy body so the
                 // recovery applier (DeleteStreamView) is unchanged.
@@ -1830,63 +1797,6 @@ async fn v2_list_consumers(
 }
 
 // ── System ─────────────────────────────────────────────────────────────────
-
-/// Release everything a connection held: bindings on every shard, cron
-/// worker slots, subscription-id translations, and its session. Run once,
-/// by the read loop on exit — Disconnect, EOF, eviction, idle timeout and
-/// errors all end there.
-///
-/// H9: previously this iterated `0..shard_count()` serially and awaited
-/// each `drain_connection` round-trip in turn. With N shards and a
-/// p99 shard reply of a few hundred µs, a slow shard would gate the
-/// entire disconnect path and create a window where a recycled
-/// connection_id could see ack injections on a still-bound shard.
-/// We now build per-shard futures up front and poll them concurrently
-/// via `tokio::join!` semantics (collect + await each). Total wall
-/// time becomes `max(per-shard)` instead of `sum(per-shard)`.
-pub(crate) async fn teardown_connection(
-    conn_id: u64,
-    server: &ShardRouter,
-    registry: &ConnectionRegistry,
-    cron_registry: &std::sync::Arc<crate::cron::CronRegistry>,
-) {
-    let shards = server.shard_count();
-    let cid = ConnectionId(conn_id);
-    tracing::debug!(
-        target = "dispatch",
-        conn = conn_id,
-        shards,
-        "teardown: draining all shards"
-    );
-
-    // Spawn each drain_connection onto the same runtime so they execute
-    // concurrently. We must await all before removing the connection
-    // from the registry (writer task still alive).
-    let mut handles = Vec::with_capacity(shards);
-    for i in 0..shards {
-        let handle = server.shard(i).clone();
-        handles.push(tokio::spawn(async move {
-            let _ = handle.drain_connection(cid).await;
-        }));
-    }
-    for h in handles {
-        let _ = h.await;
-    }
-
-    // Remove this connection from all cron worker pools.
-    cron_registry.remove_connection(conn_id);
-
-    // Forget its subscription-id translations — the bindings are gone with
-    // the drains above, and the entries would pin ids for a dead connection.
-    server.names().drop_connection_subscriptions(conn_id);
-
-    tracing::debug!(
-        target = "dispatch",
-        conn = conn_id,
-        "teardown: drains complete"
-    );
-    registry.remove(conn_id);
-}
 
 fn v2_ping(conn_id: u64, registry: &ConnectionRegistry) {
     // Reply with a Pong header (no body). Header = 12B, fits inline.

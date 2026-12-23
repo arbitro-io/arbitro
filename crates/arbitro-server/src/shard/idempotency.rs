@@ -40,6 +40,9 @@ use arbitro_common::TimingWheel;
 use arbitro_engine_v2::types::StreamId;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::validate::MAX_MSG_ID_LEN;
+use arbitro_proto::wire::msg_headers::{ExtendedPayload, HDR_MSG_ID};
+use arbitro_store::flags::HAS_HEADERS;
+use zerocopy::FromBytes;
 
 /// Hash a client's `msg_id` for the tracker. Equal hashes are told apart by
 /// comparing the ids.
@@ -54,6 +57,15 @@ pub(crate) fn idempotency_hash(msg_id: &[u8]) -> u64 {
     let mut h = SEED.get_or_init(Default::default).build_hasher();
     h.write(msg_id);
     h.finish()
+}
+
+/// The msg_id a stored message came with: it travels in its headers.
+pub(crate) fn stored_msg_id(flags: u8, payload: &[u8]) -> Option<&[u8]> {
+    if flags & HAS_HEADERS == 0 {
+        return None;
+    }
+    let headers = ExtendedPayload::ref_from_bytes(payload).ok()?.headers_block()?;
+    headers.get(HDR_MSG_ID).filter(|id| !id.is_empty())
 }
 
 /// Shared handle to a shard's idempotency state.

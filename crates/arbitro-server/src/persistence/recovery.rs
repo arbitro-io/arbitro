@@ -138,30 +138,9 @@ impl ReplayApplier {
         }
 
         if streams_recovered > 0 || consumers_recovered > 0 {
-            // Query each shard for store message counts
-            let mut total_messages = 0u64;
-            for i in 0..self.server.shard_count() {
-                let shard = self.server.shard(i);
-                if let Ok(reply) = shard.list_streams().await {
-                    for (stream_id, name) in &reply.streams {
-                        if let Ok(info) = shard.store_info(StreamId(*stream_id)).await {
-                            tracing::info!(
-                                stream = %String::from_utf8_lossy(name),
-                                stream_id = stream_id,
-                                messages = info.messages,
-                                bytes = info.bytes,
-                                "recovered stream"
-                            );
-                            total_messages += info.messages;
-                        }
-                    }
-                }
-            }
-
             tracing::info!(
                 streams = streams_recovered,
                 consumers = consumers_recovered,
-                total_messages = total_messages,
                 "recovery complete"
             );
         }
@@ -446,10 +425,6 @@ impl MetadataApplier for ReplayApplier {
 /// its retention: a message that is gone, or was a deleted stream's, does
 /// not hold its id.
 pub async fn rebuild_idempotency(server: &ShardRouter) {
-    use arbitro_engine_v2::types::StreamId;
-    use arbitro_proto::wire::msg_headers::{ExtendedPayload, HDR_MSG_ID};
-    use zerocopy::FromBytes;
-
     let now_ms = server.now_ms();
     let mut total_recovered = 0u64;
 
@@ -486,26 +461,15 @@ pub async fn rebuild_idempotency(server: &ShardRouter) {
             let mut stream_recovered = 0u64;
             store
                 .for_each(info.first_seq, info.last_seq + 1, &mut |entry| {
-                    use arbitro_store::flags::{HAS_HEADERS, TOMBSTONE};
-                    let holds_an_id = entry.stream_id == stream_id.raw()
+                    let counts = entry.stream_id == stream_id.raw()
                         && entry.timestamp >= cutoff_ms
-                        && entry.flags & (HAS_HEADERS | TOMBSTONE) == HAS_HEADERS;
-                    if !holds_an_id {
+                        && entry.flags & arbitro_store::flags::TOMBSTONE == 0;
+                    if !counts {
                         return;
                     }
-
-                    // Parse the extended payload to extract msg-id header.
-                    let ext = match ExtendedPayload::ref_from_bytes(entry.payload) {
-                        Ok(e) => e,
-                        Err(_) => return,
-                    };
-                    let hdr = match ext.headers_block() {
-                        Some(h) => h,
-                        None => return,
-                    };
-                    let msg_id = match hdr.get(HDR_MSG_ID) {
-                        Some(id) if !id.is_empty() => id,
-                        _ => return,
+                    let stored = crate::shard::idempotency::stored_msg_id;
+                    let Some(msg_id) = stored(entry.flags, entry.payload) else {
+                        return;
                     };
 
                     // Repopulate the tracker.

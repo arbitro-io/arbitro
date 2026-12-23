@@ -1,232 +1,113 @@
-//! ConnectionRegistry — shared handles to per-connection outbound queues.
-//!
-//! Each connection gets a dedicated async writer task that owns the
-//! writer half (plain TCP or TLS) and drains an `mpsc::channel<Bytes>`.
-//! All send paths use non-blocking `try_send` — no `block_in_place`, no
-//! mutex around the socket. If the queue is full the frame is dropped
-//! (connection too slow); the tokio reactor is never starved.
+//! ConnectionRegistry — the connections of the broker, by id.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::io::AsyncWriteExt;
+use foldhash::fast::FixedState;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-use arbitro_common::SharedClock;
 use arbitro_proto::lifecycle::LifeCycle;
 
-use crate::common::session::{ConnIdGen, Session, CONN_WRITE_CAP};
+pub use crate::common::session::QuotaKind;
+use crate::common::session::{ConnIdGen, Session};
+use crate::config::Config;
+use crate::transport::socket::ConnWriter;
+use crate::transport::writer;
 
-/// Minimum allowed per-connection outbound buffer capacity. A value of 0
-/// from `ARBITRO_WRITE_BUFFER_CAP` would deadlock every write
-/// (`try_send` always returns `Full`), so we clamp to a safe floor.
+/// With less room than this a connection is closed for being slow before it
+/// had a chance.
 const MIN_WRITE_BUFFER_CAP: usize = 16;
 
-/// **F8 helper** — current "now" in milliseconds. Reads the shared
-/// clock if one is set on the registry, otherwise falls back to a
-/// per-call `SystemTime::now()` (used in unit-tests / standalone).
-#[inline]
-fn now_ms(clock: &Option<SharedClock>) -> u64 {
-    match clock {
-        Some(c) => c.now_ms(),
-        None => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64,
-    }
-}
-
-/// **F36**: monomorphic writer enum — eliminates vtable indirection.
-/// Each variant holds the concrete type, so `write_all` inlines to a
-/// direct method call instead of an indirect function pointer.
-pub enum ConnWriter {
-    Plain(tokio::net::tcp::OwnedWriteHalf),
-    #[cfg(feature = "tls")]
-    Tls(tokio::io::WriteHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
-}
-
-impl tokio::io::AsyncWrite for ConnWriter {
-    fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            ConnWriter::Plain(w) => std::pin::Pin::new(w).poll_write(cx, buf),
-            #[cfg(feature = "tls")]
-            ConnWriter::Tls(w) => std::pin::Pin::new(w).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            ConnWriter::Plain(w) => std::pin::Pin::new(w).poll_flush(cx),
-            #[cfg(feature = "tls")]
-            ConnWriter::Tls(w) => std::pin::Pin::new(w).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            ConnWriter::Plain(w) => std::pin::Pin::new(w).poll_shutdown(cx),
-            #[cfg(feature = "tls")]
-            ConnWriter::Tls(w) => std::pin::Pin::new(w).poll_shutdown(cx),
-        }
-    }
-}
-
-/// **F36**: monomorphic reader enum — eliminates vtable indirection.
-pub enum ConnReader {
-    Plain(tokio::net::tcp::OwnedReadHalf),
-    #[cfg(feature = "tls")]
-    Tls(tokio::io::ReadHalf<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>),
-}
-
-impl tokio::io::AsyncRead for ConnReader {
-    fn poll_read(
-        self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            ConnReader::Plain(r) => std::pin::Pin::new(r).poll_read(cx, buf),
-            #[cfg(feature = "tls")]
-            ConnReader::Tls(r) => std::pin::Pin::new(r).poll_read(cx, buf),
-        }
-    }
-}
-
-/// SEC-6: per-connection creation counters, checked against
-/// `Inner::quota_limits` before a stream/consumer/cron is created.
-#[derive(Default)]
-struct ConnQuota {
-    streams: u32,
-    consumers: u32,
-    crons: u32,
-}
-
-/// SEC-6: which quota a `check_and_incr_quota` call is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuotaKind {
-    Stream,
-    Consumer,
-    Cron,
-}
-
-/// SEC-6: configured per-connection quota ceilings. `0` means unlimited,
-/// matching the `ARBITRO_MAX_*_PER_CONN` env var convention in config.rs.
-#[derive(Debug, Clone, Copy)]
-pub struct QuotaLimits {
-    pub max_streams_per_conn: u32,
-    pub max_consumers_per_conn: u32,
-    pub max_crons_per_conn: u32,
-}
-
-impl Default for QuotaLimits {
-    fn default() -> Self {
-        Self {
-            max_streams_per_conn: 1000,
-            max_consumers_per_conn: 1000,
-            max_crons_per_conn: 1000,
-        }
-    }
-}
-
-/// TCP transport. Clone-friendly — backed by Arc.
+/// Clone-friendly — backed by Arc.
 #[derive(Clone)]
 pub struct ConnectionRegistry {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    /// **F8**: `parking_lot::Mutex` (no poison handling, faster
-    /// uncontended path) wrapping the sessions map. `touch()` no
-    /// longer takes this mutex thanks to the AtomicU64 `last_activity`
-    /// inside `Session` — the only consumers of the lock are
-    /// register / remove / get_write_tx / enqueue / sweep, all of which
-    /// either run on the cold path or do a quick map lookup.
-    sessions: parking_lot::Mutex<HashMap<u64, Session, foldhash::fast::FixedState>>,
+    sessions: parking_lot::Mutex<HashMap<u64, Arc<Session>, FixedState>>,
     conn_id_gen: ConnIdGen,
-    /// Optional shared millisecond clock for last-activity reads.
-    /// Server wires it in `set_clock()`; tests can leave it None and
-    /// pay a per-call `SystemTime::now()` (rare paths).
-    clock: parking_lot::RwLock<Option<SharedClock>>,
-    /// H13: per-connection mpsc capacity. Was previously ignored — every
-    /// channel allocated `CONN_WRITE_CAP` (4096) regardless of
-    /// `ARBITRO_WRITE_BUFFER_CAP`. Now honoured at `register()` time.
-    write_buffer_cap: usize,
     /// H10: frames for connections that had no room or were just closed.
-    dropped_frames: AtomicU64,
-    /// SEC-6: per-connection_id creation counters for streams,
-    /// consumers, and crons. Entries are created lazily on first use
-    /// and removed in `remove()`.
-    quotas: parking_lot::Mutex<HashMap<u64, ConnQuota, foldhash::fast::FixedState>>,
-    /// SEC-6: configured ceilings, checked by `check_and_incr_quota`.
-    quota_limits: parking_lot::RwLock<QuotaLimits>,
+    dropped_frames: Arc<AtomicU64>,
+    write_buffer_cap: usize,
+    linger: Duration,
+    /// SEC-6: per connection, 0 = no limit.
+    max_streams: u32,
+    max_consumers: u32,
+    max_crons: u32,
 }
 
 impl ConnectionRegistry {
-    pub fn new(write_buffer_cap: usize) -> Self {
-        // 0 would mean "every try_send returns Full" — clamp to a safe
-        // floor. Callers who genuinely want the historical 4096 default
-        // still get it via `CONN_WRITE_CAP` (config.rs uses 8192).
-        let cap = write_buffer_cap.max(MIN_WRITE_BUFFER_CAP);
+    pub fn new(config: &Config) -> Self {
         Self {
             inner: Arc::new(Inner {
-                sessions: parking_lot::Mutex::new(HashMap::with_hasher(
-                    foldhash::fast::FixedState::default(),
-                )),
+                sessions: parking_lot::Mutex::default(),
                 conn_id_gen: ConnIdGen::new(),
-                clock: parking_lot::RwLock::new(None),
-                write_buffer_cap: cap,
-                dropped_frames: AtomicU64::new(0),
-                quotas: parking_lot::Mutex::new(HashMap::with_hasher(
-                    foldhash::fast::FixedState::default(),
-                )),
-                quota_limits: parking_lot::RwLock::new(QuotaLimits::default()),
+                dropped_frames: Arc::default(),
+                write_buffer_cap: config.write_buffer_cap.max(MIN_WRITE_BUFFER_CAP),
+                linger: config.shutdown_timeout,
+                max_streams: config.max_streams_per_conn,
+                max_consumers: config.max_consumers_per_conn,
+                max_crons: config.max_crons_per_conn,
             }),
         }
     }
 
-    /// SEC-6: override the default per-connection quota ceilings.
-    pub fn set_quota_limits(&self, limits: QuotaLimits) {
-        *self.inner.quota_limits.write() = limits;
+    /// A new connection, and the task that writes to it: it ends once the
+    /// connection was hung up on.
+    pub fn register(&self, socket: ConnWriter) -> (Arc<Session>, JoinHandle<()>) {
+        let inner = &self.inner;
+        let (queue, queued) = mpsc::channel(inner.write_buffer_cap);
+        let id = inner.conn_id_gen.next();
+        let session = Arc::new(Session::new(id, queue, Arc::clone(&inner.dropped_frames)));
+        let writing = writer::run(queued, socket, Arc::clone(&session), inner.linger);
+        inner.sessions.lock().insert(id, Arc::clone(&session));
+        (session, tokio::spawn(writing))
     }
 
-    /// SEC-6: check `conn_id`'s counter for `kind` against the configured
-    /// ceiling and, if under it, increment. Returns `true` when the
-    /// creation is allowed (and now counted), `false` when the quota is
-    /// exhausted (counter left unchanged).
+    /// `None`: it is gone.
+    pub fn session(&self, conn_id: u64) -> Option<Arc<Session>> {
+        self.inner.sessions.lock().get(&conn_id).cloned()
+    }
+
+    /// Hang up on a connection. Its own task does the rest.
+    pub fn close(&self, conn_id: u64) {
+        if let Some(session) = self.inner.sessions.lock().get(&conn_id) {
+            session.close();
+        }
+    }
+
+    /// Forget a connection that is over.
+    pub fn remove(&self, conn_id: u64) {
+        if let Some(session) = self.inner.sessions.lock().remove(&conn_id) {
+            session.close();
+        }
+    }
+
+    /// Number of connections.
+    pub fn active_count(&self) -> usize {
+        self.inner.sessions.lock().len()
+    }
+
+    /// H10: how many outbound frames were dropped since the broker started.
+    pub fn dropped_frames(&self) -> u64 {
+        self.inner.dropped_frames.load(Relaxed)
+    }
+
+    /// Count one more `kind` for `conn_id`. `false`: it has all it may have,
+    /// or it is gone.
     pub fn check_and_incr_quota(&self, conn_id: u64, kind: QuotaKind) -> bool {
-        let limits = *self.inner.quota_limits.read();
         let limit = match kind {
-            QuotaKind::Stream => limits.max_streams_per_conn,
-            QuotaKind::Consumer => limits.max_consumers_per_conn,
-            QuotaKind::Cron => limits.max_crons_per_conn,
+            QuotaKind::Stream => self.inner.max_streams,
+            QuotaKind::Consumer => self.inner.max_consumers,
+            QuotaKind::Cron => self.inner.max_crons,
         };
-        if limit == 0 {
-            return true; // unlimited
-        }
-        let mut quotas = self.inner.quotas.lock();
-        let q = quotas.entry(conn_id).or_default();
-        let counter = match kind {
-            QuotaKind::Stream => &mut q.streams,
-            QuotaKind::Consumer => &mut q.consumers,
-            QuotaKind::Cron => &mut q.crons,
-        };
-        if *counter >= limit {
-            return false;
-        }
-        *counter += 1;
-        true
+        let sessions = self.inner.sessions.lock();
+        sessions.get(&conn_id).is_some_and(|session| session.count_created(kind, limit))
     }
 
     /// Give back a unit reserved by [`Self::check_and_incr_quota`] when the
@@ -237,407 +118,76 @@ impl ConnectionRegistry {
     /// every worker restart — eventually gets spurious quota errors for
     /// creates that would otherwise be fine.
     pub fn release_quota(&self, conn_id: u64, kind: QuotaKind) {
-        let mut quotas = self.inner.quotas.lock();
-        let Some(q) = quotas.get_mut(&conn_id) else {
-            return;
-        };
-        let counter = match kind {
-            QuotaKind::Stream => &mut q.streams,
-            QuotaKind::Consumer => &mut q.consumers,
-            QuotaKind::Cron => &mut q.crons,
-        };
-        *counter = counter.saturating_sub(1);
-    }
-
-    /// H10: how many outbound frames were dropped since the broker started.
-    pub fn dropped_frames(&self) -> u64 {
-        self.inner.dropped_frames.load(Relaxed)
-    }
-
-    /// Wire a shared millisecond clock so `touch` / sweeps avoid a
-    /// per-call `SystemTime::now()` syscall.
-    pub fn set_clock(&self, clock: SharedClock) {
-        *self.inner.clock.write() = Some(clock);
-    }
-
-    /// Register a new connection. Spawns a writer task that owns `writer`
-    /// and drains the per-connection frame queue. Returns the `conn_id`.
-    ///
-    /// Accepts any `AsyncWrite` — plain TCP (`OwnedWriteHalf`) or TLS.
-    pub fn register(&self, writer: ConnWriter) -> u64 {
-        let conn_id = self.inner.conn_id_gen.next();
-        // H13: honour the configured per-connection capacity. Fallback
-        // is the historical default if the field is unset (zero).
-        let cap = if self.inner.write_buffer_cap == 0 {
-            CONN_WRITE_CAP
-        } else {
-            self.inner.write_buffer_cap
-        };
-        let (tx, rx) = mpsc::channel::<Bytes>(cap);
-        // M8: shared feedback atomics — writer task signals failures and
-        // counts successful writes so the drain path skips dead connections.
-        let write_failed = Arc::new(AtomicBool::new(false));
-        let frames_written = Arc::new(AtomicU64::new(0));
-        // H6: writer task removes the session from the registry on
-        // write error so a half-dead peer cannot pile up forever.
-        let inner = Arc::clone(&self.inner);
-        // M15: supervise the writer task — panics here would silently
-        // strand the connection's mpsc receiver. Watcher logs and exits
-        // when the child resolves (normal or panic).
-        let writer_handle = tokio::spawn(conn_writer_task(
-            rx,
-            writer,
-            conn_id,
-            inner,
-            Arc::clone(&write_failed),
-            Arc::clone(&frames_written),
-        ));
-        let cid_for_log = conn_id;
-        tokio::spawn(async move {
-            match writer_handle.await {
-                Ok(()) => {}
-                Err(e) if e.is_panic() => {
-                    tracing::error!(
-                        target = "supervisor",
-                        conn = cid_for_log,
-                        "conn writer task panicked: {e}"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        target = "supervisor",
-                        conn = cid_for_log,
-                        "conn writer join error: {e}"
-                    );
-                }
-            }
-        });
-        let clock = self.inner.clock.read().clone();
-        let session = Session {
-            write_tx: tx,
-            last_activity: std::sync::atomic::AtomicU64::new(now_ms(&clock)),
-            write_failed,
-            frames_written,
-            // Registration happens before the handshake runs, so the
-            // connection starts anonymous. `set_identity` overwrites it if
-            // credentials are accepted; a connection that never authenticates
-            // is closed before it can dispatch anything.
-            identity: Arc::new(crate::auth::Identity::default()),
-            closed: Arc::new(crate::common::session::SessionClosed::default()),
-        };
-        self.inner.sessions.lock().insert(conn_id, session);
-        conn_id
-    }
-
-    /// The signal fired when this connection's session is removed.
-    pub fn close_signal(&self, conn_id: u64) -> Option<Arc<crate::common::session::SessionClosed>> {
-        self.inner.sessions.lock().get(&conn_id).map(|s| Arc::clone(&s.closed))
-    }
-
-    /// Bind the authenticated identity to a connection. Called once, from the
-    /// handshake, before any frame is dispatched.
-    pub fn set_identity(&self, conn_id: u64, identity: crate::auth::Identity) {
-        let mut sessions = self.inner.sessions.lock();
-        if let Some(s) = sessions.get_mut(&conn_id) {
-            s.identity = Arc::new(identity);
+        if let Some(session) = self.inner.sessions.lock().get(&conn_id) {
+            session.count_undone(kind);
         }
     }
 
-    /// The identity bound to a connection, or `None` if the connection is gone.
-    ///
-    /// This is what a future per-action authorization check calls.
-    pub fn identity(&self, conn_id: u64) -> Option<Arc<crate::auth::Identity>> {
-        let sessions = self.inner.sessions.lock();
-        sessions.get(&conn_id).map(|s| Arc::clone(&s.identity))
-    }
-
-    /// Remove a session — drops the Sender, which closes the writer task, and
-    /// stops the connection's read loop.
-    pub fn remove(&self, conn_id: u64) {
-        if let Some(session) = self.inner.sessions.lock().remove(&conn_id) {
-            session.closed.close();
-        }
-        // SEC-6: drop the quota counters along with the session so they
-        // don't accumulate forever across connect/disconnect cycles.
-        self.inner.quotas.lock().remove(&conn_id);
-    }
-
-    /// Update last activity timestamp. **F8**: no longer takes the
-    /// outer sessions mutex — we briefly hold the lock to look up the
-    /// session, then store directly into the per-session AtomicU64.
-    /// `Instant::now()` on every frame is replaced by an Atomic load
-    /// from the shared clock.
-    pub fn touch(&self, conn_id: u64) {
-        let clock = self.inner.clock.read().clone();
-        let now = now_ms(&clock);
-        let sessions = self.inner.sessions.lock();
-        if let Some(s) = sessions.get(&conn_id) {
-            s.last_activity.store(now, Relaxed);
-        }
-    }
-
-    /// Clone the write sender for a connection. Used by the shard to cache
-    /// the sender in `ActiveBinding` at subscribe time.
-    pub fn get_write_tx(&self, conn_id: u64) -> Option<mpsc::Sender<Bytes>> {
-        let sessions = self.inner.sessions.lock();
-        sessions.get(&conn_id).map(|s| s.write_tx.clone())
-    }
-
-    /// **M8**: clone the writer-feedback flag for a connection so the drain
-    /// snapshot can check it inline without taking the registry lock.
-    pub fn get_write_failed(&self, conn_id: u64) -> Option<Arc<AtomicBool>> {
-        let sessions = self.inner.sessions.lock();
-        sessions.get(&conn_id).map(|s| Arc::clone(&s.write_failed))
-    }
-
-    /// Number of active sessions.
-    pub fn active_count(&self) -> usize {
-        self.inner.sessions.lock().len()
-    }
-
-    pub fn idle_connections(&self, timeout: std::time::Duration) -> Vec<u64> {
-        let clock = self.inner.clock.read().clone();
-        let now = now_ms(&clock);
-        let to_ms = timeout.as_millis() as u64;
-        let sessions = self.inner.sessions.lock();
-        sessions
-            .iter()
-            .filter(|(_, s)| now.saturating_sub(s.last_activity.load(Relaxed)) > to_ms)
-            .map(|(&id, _)| id)
-            .collect()
-    }
-
-    pub fn connections_needing_ping(&self, interval: std::time::Duration) -> Vec<u64> {
-        let clock = self.inner.clock.read().clone();
-        let now = now_ms(&clock);
-        let iv_ms = interval.as_millis() as u64;
-        let sessions = self.inner.sessions.lock();
-        sessions
-            .iter()
-            .filter(|(_, s)| now.saturating_sub(s.last_activity.load(Relaxed)) > iv_ms)
-            .map(|(&id, _)| id)
-            .collect()
-    }
-
-    pub fn all_conn_ids(&self) -> Vec<u64> {
-        let sessions = self.inner.sessions.lock();
-        sessions.keys().copied().collect()
-    }
-
-    /// **M8**: check whether the writer task for `conn_id` is still healthy.
-    /// Returns `false` if the writer has signalled an I/O error or if the
-    /// connection doesn't exist. Drain uses this to skip dead connections
-    /// before wasting frames into the channel.
-    #[inline]
-    pub fn is_conn_healthy(&self, conn_id: u64) -> bool {
-        let sessions = self.inner.sessions.lock();
-        match sessions.get(&conn_id) {
-            Some(s) => !s.write_failed.load(Relaxed),
-            None => false,
-        }
-    }
-
-    /// **M8**: number of frames successfully written to the socket for
-    /// `conn_id`. Returns 0 if the connection doesn't exist.
-    #[inline]
-    pub fn frames_written(&self, conn_id: u64) -> u64 {
-        let sessions = self.inner.sessions.lock();
-        match sessions.get(&conn_id) {
-            Some(s) => s.frames_written.load(Relaxed),
-            None => 0,
-        }
-    }
-
-    /// Enqueue frame parts as a single `Bytes`. Non-blocking — drops if full.
-    #[inline]
-    pub fn send_parts(&self, conn_id: u64, parts: &[&[u8]]) -> bool {
-        let total: usize = parts.iter().map(|p| p.len()).sum();
-        let mut buf = bytes::BytesMut::with_capacity(total);
-        for part in parts {
-            buf.extend_from_slice(part);
-        }
-        self.enqueue(conn_id, buf.freeze())
-    }
-
-    /// Enqueue a small fixed-size frame. One allocation: `Bytes` has no
-    /// inline representation.
+    /// Queue a small fixed-size frame. One allocation: `Bytes` has no inline
+    /// representation.
     #[inline]
     pub fn send_inline(&self, conn_id: u64, data: &[u8]) -> bool {
-        self.enqueue(conn_id, Bytes::copy_from_slice(data))
+        self.send_bytes(conn_id, Bytes::copy_from_slice(data))
     }
 
-    /// Enqueue an already-built `Bytes`. Non-blocking — drops if full.
+    /// Queue a frame, see [`Session::send`].
     #[inline]
-    pub fn send_bytes(&self, conn_id: u64, data: Bytes) -> bool {
-        self.enqueue(conn_id, data)
+    pub fn send_bytes(&self, conn_id: u64, frame: Bytes) -> bool {
+        let sessions = self.inner.sessions.lock();
+        sessions.get(&conn_id).is_some_and(|session| session.send(frame))
     }
-
-    #[inline]
-    fn enqueue(&self, conn_id: u64, frame: Bytes) -> bool {
-        let full = {
-            let sessions = self.inner.sessions.lock();
-            match sessions.get(&conn_id) {
-                Some(s) => match s.write_tx.try_send(frame) {
-                    Ok(_) => return true,
-                    Err(mpsc::error::TrySendError::Full(_)) => true,
-                    Err(mpsc::error::TrySendError::Closed(_)) => false,
-                },
-                None => return false,
-            }
-        };
-        self.inner.dropped_frames.fetch_add(1, Relaxed);
-        // ROB-22: a full outbound queue means the peer isn't draining —
-        // further frames would silently pile up and get dropped one by
-        // one, hiding how far behind the connection actually is. Close
-        // it outright: drop the session (which drops the Sender, which
-        // ends the writer task) so the read loop's next frame observes
-        // a dead connection instead of quietly losing data forever.
-        if full {
-            tracing::warn!(conn_id, "outbound queue full, closing slow connection");
-            self.remove(conn_id);
-        }
-        false
-    }
-}
-
-/// Per-connection writer task — owns the writer (plain TCP or TLS), drains the channel.
-///
-/// H6: on a write error we synchronously remove the session from the
-/// registry. Otherwise the `Sender` half kept by the registry would
-/// keep the channel open forever and stale entries would accumulate
-/// for every disconnect that hit a write error before the read loop
-/// noticed the EOF.
-async fn conn_writer_task(
-    mut rx: mpsc::Receiver<Bytes>,
-    mut w: ConnWriter,
-    conn_id: u64,
-    inner: Arc<Inner>,
-    write_failed: Arc<AtomicBool>,
-    frames_written: Arc<AtomicU64>,
-) {
-    let mut buf = Vec::new();
-    let mut err = false;
-    while let Some(first) = rx.recv().await {
-        let Ok(frames) = write_queued(first, &mut rx, &mut w, &mut buf).await else {
-            // M8: signal the drain path that this connection is dead.
-            tracing::debug!(conn_id, "socket write failed");
-            write_failed.store(true, Relaxed);
-            err = true;
-            break;
-        };
-        // M8: bump written count so observers can compare enqueued vs.
-        // written for back-pressure and delivery-confirmation.
-        frames_written.fetch_add(frames, Relaxed);
-    }
-    let _ = w.shutdown().await;
-    if err {
-        inner.sessions.lock().remove(&conn_id);
-    }
-}
-
-/// Small frames already queued leave together in one write of up to this size.
-const COALESCE_BYTES: usize = 64 * 1024;
-/// From this size on, copying a frame costs more than its own write.
-const WRITE_ALONE_BYTES: usize = 16 * 1024;
-
-/// Write `first` and everything queued behind it. Returns how many frames.
-async fn write_queued(
-    first: Bytes,
-    rx: &mut mpsc::Receiver<Bytes>,
-    w: &mut ConnWriter,
-    buf: &mut Vec<u8>,
-) -> std::io::Result<u64> {
-    let mut frames = 0;
-    let mut next = Some(first);
-    while let Some(frame) = next {
-        let alone = frame.len() >= WRITE_ALONE_BYTES;
-        if !buf.is_empty() && (alone || buf.len() + frame.len() > COALESCE_BYTES) {
-            w.write_all(buf).await?;
-            buf.clear();
-        }
-        next = rx.try_recv().ok();
-        // Nothing to join it with: no copy.
-        if alone || (buf.is_empty() && next.is_none()) {
-            w.write_all(&frame).await?;
-        } else {
-            buf.extend_from_slice(&frame);
-        }
-        frames += 1;
-    }
-    if !buf.is_empty() {
-        w.write_all(buf).await?;
-        buf.clear();
-    }
-    Ok(frames)
 }
 
 impl LifeCycle for ConnectionRegistry {
-    fn on_init(&mut self) {
-        tracing::info!("ConnectionRegistry: init (async per-conn writer tasks)");
-    }
+    fn on_init(&mut self) {}
 
+    /// Whoever is left did not go in time.
     fn on_shutdown(&mut self) {
-        let mut sessions = self.inner.sessions.lock();
-        let count = sessions.len();
-        sessions.clear(); // drops all Senders → writer tasks exit
-        tracing::info!("ConnectionRegistry: shutdown, closed {} sessions", count);
+        let left = std::mem::take(&mut *self.inner.sessions.lock());
+        for session in left.values() {
+            session.close();
+        }
+        if !left.is_empty() {
+            tracing::warn!(connections = left.len(), "connections cut off by the shutdown");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use crate::transport::socket::connected;
 
-    async fn connected() -> (tokio::net::TcpStream, ConnWriter) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let connecting = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
-        let (peer, accepted) = tokio::join!(connecting, listener.accept());
-        let (_, writer) = accepted.unwrap().0.into_split();
-        (peer.unwrap(), ConnWriter::Plain(writer))
+    fn registry(config: Config) -> ConnectionRegistry {
+        ConnectionRegistry::new(&config)
     }
 
     /// The shards have clones of the registry before the server is set up.
     #[tokio::test]
     async fn a_frame_without_room_is_counted_and_closes_the_connection() {
-        let registry = ConnectionRegistry::new(MIN_WRITE_BUFFER_CAP);
+        let registry = registry(Config::default().write_buffer_cap(0));
         let clone = registry.clone();
         let (_peer, writer) = connected().await;
-        let conn = registry.register(writer);
+        let (session, _writing) = registry.register(writer);
         // The writer task does not run in between: nothing is taken out.
-        let sent = (0..).take_while(|_| clone.send_bytes(conn, Bytes::from_static(b"x")));
+        let sent = (0..).take_while(|_| clone.send_bytes(session.id, Bytes::from_static(b"x")));
         assert_eq!(sent.count(), MIN_WRITE_BUFFER_CAP);
-        assert_eq!((registry.dropped_frames(), registry.active_count()), (1, 0));
+        assert_eq!((registry.dropped_frames(), session.is_closed()), (1, true));
     }
 
-    /// Joined, written alone or split across writes, the peer reads the bytes
-    /// in the order they were queued.
     #[tokio::test]
-    async fn joined_frames_keep_their_order_and_bytes() {
-        let (mut peer, mut w) = connected().await;
-
-        let sizes = [1, WRITE_ALONE_BYTES, 9, WRITE_ALONE_BYTES - 1, 5]
-            .into_iter()
-            .chain([WRITE_ALONE_BYTES - 1; 5])
-            .chain([COALESCE_BYTES + 1, 3]);
-        let (tx, mut rx) = mpsc::channel(32);
-        let mut expected = Vec::new();
-        for (i, size) in sizes.enumerate() {
-            let frame = Bytes::from(vec![i as u8 + 1; size]);
-            expected.extend_from_slice(&frame);
-            tx.try_send(frame).unwrap();
-        }
-        drop(tx);
-
-        // The socket goes with it: the peer reads until it is closed.
-        let writing = async move {
-            let first = rx.recv().await.unwrap();
-            write_queued(first, &mut rx, &mut w, &mut Vec::new()).await
-        };
-        let mut wire = Vec::new();
-        let (frames, read) = tokio::join!(writing, peer.read_to_end(&mut wire));
-        assert_eq!(frames.unwrap(), 12);
-        assert_eq!(read.unwrap(), expected.len());
-        assert!(wire == expected);
+    async fn a_connection_creates_up_to_its_quota() {
+        let mut config = Config::default();
+        (config.max_streams_per_conn, config.max_crons_per_conn) = (1, 0);
+        let registry = registry(config);
+        let (_peer, writer) = connected().await;
+        let (session, _writing) = registry.register(writer);
+        let take = |kind| registry.check_and_incr_quota(session.id, kind);
+        assert!(take(QuotaKind::Stream) && !take(QuotaKind::Stream));
+        registry.release_quota(session.id, QuotaKind::Stream);
+        assert!(take(QuotaKind::Stream));
+        assert!((0..2000).all(|_| take(QuotaKind::Cron)), "0 is no limit");
+        registry.remove(session.id);
+        assert!(!take(QuotaKind::Cron), "nobody is left to count for");
     }
 }

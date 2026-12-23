@@ -39,6 +39,9 @@ impl Watched {
 type OnEntry<'a> = &'a mut dyn FnMut(&Entry<'_>);
 
 impl Store for Watched {
+    fn check(&self, e: &EntryRef<'_>) -> Result<(), StoreError> {
+        self.0.check(e)
+    }
     fn append(&mut self, e: EntryRef<'_>, at: u64) -> Result<u64, StoreError> {
         self.0.append(e, at)
     }
@@ -160,7 +163,7 @@ impl Shard {
             origin: 1,
         };
         let (tx, rx) = channel(room);
-        assert!(self.w.attach(asked, tx, Arc::default()));
+        assert!(self.w.attach(asked, tx));
         rx
     }
 

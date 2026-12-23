@@ -39,18 +39,6 @@ pub struct AckEntry {
     pub sub_id: u32,
 }
 
-/// Reason a `Tombstone` command was emitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum DropReason {
-    /// `timestamp + max_age_ms <= now_ms` at drain time.
-    Expired = 0,
-    /// Explicit tombstone bit set on the stored entry.
-    Tombstoned = 1,
-    /// No live subscribers for this subject at drain time.
-    NoSubscribers = 2,
-}
-
 /// Kernel command — the single vocabulary `ArbitroEngine::execute` accepts.
 ///
 /// All variants borrow from scratch buffers owned by the caller (drainer
@@ -81,20 +69,5 @@ pub enum Command<'a> {
         conn_id: ConnectionId,
         consumer_id: ConsumerId,
         entries: &'a [AckEntry],
-    },
-
-    /// Store accepted a publish — seq assigned. Engine tracks metrics.
-    PublishAccepted {
-        stream_id: StreamId,
-        seq: u64,
-        connection_id: ConnectionId,
-        env_seq: u32,
-    },
-
-    /// Entry dropped — expired, tombstoned, or no subscribers.
-    Tombstone {
-        stream_id: StreamId,
-        seq: u64,
-        reason: DropReason,
     },
 }

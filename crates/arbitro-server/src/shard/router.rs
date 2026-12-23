@@ -4,25 +4,28 @@
 //! themselves. Everything else goes to its command worker.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arbitro_common::SharedClock;
 use arbitro_engine_v2::types::StreamId;
-use arbitro_engine_v2::ArbitroEngine;
+use arbitro_engine_v2::{ArbitroEngine, EngineMetrics};
 use arbitro_store::{MemoryStore, Store, TolerantStore};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::common::{Gate, NameRegistry};
 use crate::config::{Config, FsyncPolicy};
+use crate::delayed::SharedDelayedJournal;
 use crate::persistence::command_log::SharedCommandLog;
 use crate::shard::drain::{DrainConfig, DrainParts, DrainWorker};
 use crate::shard::drain_events::DrainEventRing;
-use crate::shard::handle::ShardHandle;
+use crate::shard::handle::{SendError, ShardHandle};
 use crate::shard::idempotency::{new_shared_idempotency, SharedIdempotency};
+use crate::shard::list_cache::ListCache;
 use crate::shard::shared::{DrainSnapshot, NotifyRing, SharedCounters, SnapshotSwap};
+use crate::shard::traffic::Traffic;
 use crate::shard::worker::{CommandParts, CommandWorker};
 use crate::transport::ConnectionRegistry;
 
@@ -32,13 +35,16 @@ use crate::transport::ConnectionRegistry;
 pub type SharedStore = Arc<parking_lot::Mutex<Box<dyn Store>>>;
 
 /// What publishers and commands reach of a shard.
-struct Shard {
+pub(super) struct Shard {
     handle: ShardHandle,
-    store: SharedStore,
-    gate: Arc<Gate>,
+    pub(super) store: SharedStore,
+    pub(super) gate: Arc<Gate>,
     idempotency: SharedIdempotency,
     /// The drain ends when it is false.
     running: Arc<AtomicBool>,
+    pub(super) published: AtomicU64,
+    /// The rest of the traffic: what the engine saw.
+    metrics: Arc<EngineMetrics>,
 }
 
 /// Routes commands to the correct shard worker by stream_id.
@@ -55,12 +61,10 @@ pub struct ShardRouter {
     /// Shared monotonic millisecond clock (F7). Replaces per-publish
     /// `SystemTime::now()` syscalls with a single relaxed atomic load.
     clock: SharedClock,
-    /// F37: 1-second TTL cache for `list_streams` / `list_consumers`
-    /// fan-out replies. Cold-path RPCs that fan out to every shard;
-    /// caching avoids paying the 16-shard round-trip on every call from
-    /// dashboards / health checks. Lock contention is irrelevant —
-    /// these RPCs are not on any hot path.
-    list_cache: Arc<parking_lot::Mutex<ListCache>>,
+    ticking: AbortHandle,
+    /// Messages published for later, of all shards.
+    delayed: SharedDelayedJournal,
+    pub(super) list_cache: Arc<parking_lot::Mutex<ListCache>>,
     /// To the replication loop, when clustered. Nothing publishes to it yet.
     #[cfg(feature = "cluster")]
     replication_tx: Arc<
@@ -68,79 +72,11 @@ pub struct ShardRouter {
     >,
 }
 
-/// F37 — list_streams / list_consumers TTL cache. 1-second freshness
-/// window. Built lazily on read; the cache is invalidated by the next
-/// expiry, no explicit eviction on writes (create/delete) needed.
-#[derive(Default)]
-struct ListCache {
-    streams: Option<(Instant, Arc<Vec<(u32, Vec<u8>)>>)>,
-    consumers: Option<(Instant, Arc<Vec<(u32, u32, u32, bool)>>)>,
-}
-
-impl ShardRouter {
-    /// F37: cache duration. Picked so that operator dashboards (1Hz
-    /// poll) see ~1 cache miss per second per shard cluster, but
-    /// scripts hammering `list_streams` don't fan out N×.
-    const LIST_CACHE_TTL: Duration = Duration::from_secs(1);
-
-    /// Return a cached `list_streams` aggregate if fresh.
-    /// The caller falls back to the fan-out path on `None`.
-    #[inline]
-    pub fn cached_list_streams(&self) -> Option<Arc<Vec<(u32, Vec<u8>)>>> {
-        let guard = self.list_cache.lock();
-        if let Some((ts, v)) = guard.streams.as_ref() {
-            if ts.elapsed() < Self::LIST_CACHE_TTL {
-                return Some(Arc::clone(v));
-            }
-        }
-        None
-    }
-
-    /// Store a freshly-built aggregate. Replaces any existing entry.
-    #[inline]
-    pub fn store_list_streams(&self, v: Vec<(u32, Vec<u8>)>) -> Arc<Vec<(u32, Vec<u8>)>> {
-        let v = Arc::new(v);
-        self.list_cache.lock().streams = Some((Instant::now(), Arc::clone(&v)));
-        v
-    }
-
-    /// Cached `list_consumers` aggregate if fresh.
-    #[inline]
-    pub fn cached_list_consumers(&self) -> Option<Arc<Vec<(u32, u32, u32, bool)>>> {
-        let guard = self.list_cache.lock();
-        if let Some((ts, v)) = guard.consumers.as_ref() {
-            if ts.elapsed() < Self::LIST_CACHE_TTL {
-                return Some(Arc::clone(v));
-            }
-        }
-        None
-    }
-
-    #[inline]
-    pub fn store_list_consumers(
-        &self,
-        v: Vec<(u32, u32, u32, bool)>,
-    ) -> Arc<Vec<(u32, u32, u32, bool)>> {
-        let v = Arc::new(v);
-        self.list_cache.lock().consumers = Some((Instant::now(), Arc::clone(&v)));
-        v
-    }
-
-    /// Invalidate both list caches. Called from create/delete paths so
-    /// the next `list_streams` / `list_consumers` reflects the write.
-    #[inline]
-    pub fn invalidate_list_cache(&self) {
-        let mut g = self.list_cache.lock();
-        g.streams = None;
-        g.consumers = None;
-    }
-}
-
 impl ShardRouter {
     /// Spawn the shards: a drain and a command worker each.
     pub fn spawn(config: &Config, registry: &ConnectionRegistry) -> Self {
         let names = Arc::new(NameRegistry::new());
-        let clock = spawn_clock();
+        let (clock, ticking) = spawn_clock();
         let mut tasks = Vec::with_capacity(2 * config.shard_count);
         let shards = (0..config.shard_count)
             .map(|id| spawn_shard(id, config, registry, &names, &clock, &mut tasks))
@@ -151,6 +87,8 @@ impl ShardRouter {
             tasks: Arc::new(parking_lot::Mutex::new(tasks)),
             command_log: None,
             clock,
+            ticking,
+            delayed: Arc::default(),
             list_cache: Arc::default(),
             #[cfg(feature = "cluster")]
             replication_tx: Arc::default(),
@@ -187,8 +125,20 @@ impl ShardRouter {
         &self.names
     }
 
+    /// Taken inside a stream's idempotency tracker and outside its store.
     #[inline]
-    fn of(&self, stream_id: StreamId) -> &Shard {
+    pub fn delayed(&self) -> &SharedDelayedJournal {
+        &self.delayed
+    }
+
+    /// What went through one shard. Asks nobody (F9).
+    pub fn traffic(&self, shard: usize) -> Traffic {
+        let shard = &self.shards[shard];
+        Traffic::read(&shard.published, &shard.metrics)
+    }
+
+    #[inline]
+    pub(super) fn of(&self, stream_id: StreamId) -> &Shard {
         &self.shards[stream_id.raw() as usize % self.shards.len()]
     }
 
@@ -237,8 +187,28 @@ impl ShardRouter {
         self.shards.len()
     }
 
-    /// Set the replication sender. Called once during cluster boot in
-    /// `server.rs` after the `replication_loop` task is spawned.
+    /// Delete a stream with its consumers and what waits to be published to
+    /// it. `false` if there is none of that name.
+    pub async fn delete_stream(&self, wire_id: u32) -> Result<bool, SendError> {
+        let Some(stream) = self.names.stream_seq(wire_id) else {
+            return Ok(false);
+        };
+        self.shard_for(stream).delete_stream(stream, true).await?;
+        // The engine removed them; here are their names.
+        for consumer in self.names.consumers_for_stream(stream) {
+            self.names.remove_consumer_by_id(consumer);
+        }
+        {
+            // One lock for both: the id is free for another stream after it.
+            let mut delayed = self.delayed.lock();
+            self.names.remove_stream(wire_id);
+            delayed.retain(|entry| entry.stream_id != stream.raw());
+        }
+        self.invalidate_list_cache();
+        Ok(true)
+    }
+
+    /// Set the replication sender. Called once by `cluster::boot`.
     #[cfg(feature = "cluster")]
     pub fn set_replication_tx(
         &self,
@@ -263,23 +233,24 @@ impl ShardRouter {
             // `supervise` logged how it ended.
             let _ = task.await;
         }
+        self.ticking.abort();
     }
 }
 
 /// Refreshes the cached millisecond timestamp at ~1000 Hz. Hot paths read it
 /// with one relaxed atomic load (~1 ns) instead of paying the
 /// `SystemTime::now()` syscall (~25–50 ns on Linux, more on Windows).
-fn spawn_clock() -> SharedClock {
+fn spawn_clock() -> (SharedClock, AbortHandle) {
     let clock = SharedClock::new();
     let clk = clock.clone();
-    tokio::spawn(async move {
+    let ticking = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(1));
         loop {
             interval.tick().await;
             clk.refresh();
         }
     });
-    clock
+    (clock, ticking.abort_handle())
 }
 
 fn spawn_shard(
@@ -299,11 +270,13 @@ fn spawn_shard(
     let counters = Arc::new(SharedCounters::new());
     let snapshot = Arc::new(SnapshotSwap::new(DrainSnapshot::empty()));
     let shard = Shard {
-        handle: ShardHandle::new(id as u32, tx, engine.metrics_arc()),
+        handle: ShardHandle::new(id as u32, tx),
         store: Arc::new(parking_lot::Mutex::new(new_store(config, data_path.clone()))),
         gate: Arc::new(Gate::new()),
         idempotency: new_shared_idempotency(),
         running: Arc::new(AtomicBool::new(true)),
+        published: AtomicU64::new(0),
+        metrics: engine.metrics_arc(),
     };
     let drain = DrainWorker::new(DrainParts {
         shard_id: id as u32,

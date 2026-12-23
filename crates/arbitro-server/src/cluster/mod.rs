@@ -7,6 +7,7 @@
 //! shard path for maximum throughput (Kafka-style async replication).
 
 pub mod apply_loop;
+pub(crate) mod boot;
 pub mod replication;
 pub mod security;
 pub mod state_machine;

@@ -17,7 +17,7 @@ the engine what happened, and acts on the answer.
 | Admin | `create_stream`, `delete_stream`, `create_consumer`, `delete_consumer`, `subscribe`, `unsubscribe`, `pause_consumer`, `resume_consumer`, `open_connection`, `mark_connection_dead` |
 | Introspection | `consumer`, `list_streams`, `list_consumers`, `consumer_states_snapshot`, `metrics_arc`, `ctx` (read only) |
 
-`Command` is `Delivered`, `Ack`, `Nack`, `PublishAccepted` or `Tombstone`.
+`Command` is `Delivered`, `Ack` or `Nack`. Publishes never reach the engine.
 
 ## Rules
 

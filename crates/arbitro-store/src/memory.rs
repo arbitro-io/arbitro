@@ -113,18 +113,6 @@ impl MemoryStore {
         entry_in(self.segment(r.segment), r)
     }
 
-    /// Reject what can never be stored, before anything is.
-    #[inline]
-    fn check(&self, entry: &EntryRef<'_>) -> Result<(), StoreError> {
-        if entry.subject.len() > u16::MAX as usize {
-            return Err(StoreError::InvalidSubjectLength);
-        }
-        if entry.subject.len() + entry.payload.len() > self.segment_size {
-            return Err(StoreError::EntryTooLarge);
-        }
-        Ok(())
-    }
-
     #[inline]
     fn push_entry(&mut self, entry: &EntryRef<'_>, ts: u64) -> Result<u64, StoreError> {
         if self.active.len + entry.subject.len() + entry.payload.len() > self.segment_size {
@@ -179,6 +167,17 @@ fn entry_in<'a>(segment: &'a [u8], r: &Record) -> Entry<'a> {
 }
 
 impl Store for MemoryStore {
+    #[inline]
+    fn check(&self, entry: &EntryRef<'_>) -> Result<(), StoreError> {
+        if entry.subject.len() > u16::MAX as usize {
+            return Err(StoreError::InvalidSubjectLength);
+        }
+        if entry.subject.len() + entry.payload.len() > self.segment_size {
+            return Err(StoreError::EntryTooLarge);
+        }
+        Ok(())
+    }
+
     #[inline]
     fn append(&mut self, entry: EntryRef<'_>, timestamp: u64) -> Result<u64, StoreError> {
         self.check(&entry)?;

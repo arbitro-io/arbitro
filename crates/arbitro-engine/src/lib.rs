@@ -57,10 +57,10 @@ pub mod runtime;
 
 // ── Re-exports for ergonomic access ─────────────────────────────────────────
 
-pub use command::{AckEntry, Command, DeliveredEntry, DropReason};
+pub use command::{AckEntry, Command, DeliveredEntry};
 pub use events::{DeltaEvents, Released};
 pub use inflight::InFlightScope;
-pub use metrics::{EngineMetrics, MetricsSnapshot};
+pub use metrics::EngineMetrics;
 
 /// Per-consumer state gauge — point-in-time picture of one consumer's
 /// load. Sent over the shard mpsc by `consumer_states_snapshot()`.
@@ -339,14 +339,8 @@ impl ArbitroEngine {
             .collect()
     }
 
-    /// Point-in-time snapshot of all counters.
-    #[inline]
-    pub fn metrics_snapshot(&self) -> metrics::MetricsSnapshot {
-        self.ctx.metrics.snapshot()
-    }
-
-    /// Shared handle to the atomic metrics — callers can snapshot without
-    /// routing through the shard command channel (F9).
+    /// Shared handle to the counters: they are read without asking the shard
+    /// (F9).
     #[inline]
     pub fn metrics_arc(&self) -> std::sync::Arc<EngineMetrics> {
         std::sync::Arc::clone(&self.ctx.metrics)

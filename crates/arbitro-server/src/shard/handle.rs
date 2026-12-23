@@ -4,11 +4,10 @@
 //! and awaits the oneshot reply. Backpressure if channel is full.
 
 use std::fmt;
-use std::sync::Arc;
 
 use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
 use arbitro_engine_v2::types::*;
-use arbitro_engine_v2::{ConsumerStateSnapshot, EngineMetrics, MetricsSnapshot};
+use arbitro_engine_v2::ConsumerStateSnapshot;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::shard::command::*;
@@ -18,21 +17,16 @@ use crate::shard::command::*;
 pub struct ShardHandle {
     shard_id: u32,
     tx: mpsc::Sender<ShardCommand>,
-    /// Shared metrics — read directly via atomic loads (F9), no shard round-trip.
-    metrics: Arc<EngineMetrics>,
 }
 
 impl ShardHandle {
-    pub fn new(
-        shard_id: u32,
-        tx: mpsc::Sender<ShardCommand>,
-        metrics: Arc<EngineMetrics>,
-    ) -> Self {
-        Self {
-            shard_id,
-            tx,
-            metrics,
-        }
+    pub fn new(shard_id: u32, tx: mpsc::Sender<ShardCommand>) -> Self {
+        Self { shard_id, tx }
+    }
+
+    /// Whether there is still a worker to take commands.
+    pub fn is_alive(&self) -> bool {
+        !self.tx.is_closed()
     }
 
     pub fn shard_id(&self) -> u32 {
@@ -279,23 +273,6 @@ impl ShardHandle {
         self.send(ShardCommand::ListConsumers(ListConsumersCmd { reply: tx }))
             .await?;
         rx.await.map_err(|_| SendError::SHARD_DOWN)
-    }
-
-    pub async fn store_info(&self, stream_id: StreamId) -> Result<StoreInfoReply, SendError> {
-        let (tx, rx) = oneshot::channel();
-        self.send(ShardCommand::StoreInfo(StoreInfoCmd {
-            stream_id,
-            reply: tx,
-        }))
-        .await?;
-        rx.await.map_err(|_| SendError::SHARD_DOWN)
-    }
-
-    /// Snapshot this shard's engine metrics. Sync — reads Arc<EngineMetrics>
-    /// directly via Relaxed loads, no shard command round-trip (F9).
-    #[inline]
-    pub fn metrics(&self) -> MetricsSnapshot {
-        self.metrics.snapshot()
     }
 
     /// Snapshot per-consumer live state (pending ACKs, paused flag, etc.).

@@ -150,6 +150,9 @@ pub trait Store: Send + Sync {
 
     // ── Hot path ────────────────────────────────────────────────────
 
+    /// Refuse what this store could never hold, however empty it is.
+    fn check(&self, entry: &EntryRef<'_>) -> Result<(), StoreError>;
+
     /// Append a single message. Returns the assigned sequence.
     fn append(&mut self, entry: EntryRef<'_>, timestamp: u64) -> Result<u64, StoreError>;
 

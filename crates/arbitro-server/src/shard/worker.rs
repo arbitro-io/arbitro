@@ -66,10 +66,8 @@ pub(in crate::shard) struct ActiveBinding {
     pub max_inflight: u32,
     /// `AckPolicy::None`: nothing is in flight, nothing is given again.
     pub fire_and_forget: bool,
-    /// To the connection's writer task.
+    /// To the connection's writer task. Closed: the connection is over.
     pub write_tx: mpsc::Sender<bytes::Bytes>,
-    /// Set by the writer task when the socket failed.
-    pub write_failed: Arc<AtomicBool>,
 }
 
 /// What the command worker of a shard is made of.
@@ -215,7 +213,6 @@ impl CommandWorker {
             ShardCommand::ResumeConsumer(cmd) => self.handle_resume_consumer(cmd),
             ShardCommand::ListStreams(cmd) => self.handle_list_streams(cmd),
             ShardCommand::ListConsumers(cmd) => self.handle_list_consumers(cmd),
-            ShardCommand::StoreInfo(cmd) => self.handle_store_info(cmd),
             ShardCommand::ConsumerStates(cmd) => self.handle_consumer_states(cmd),
             ShardCommand::ConsumerPending(cmd) => self.handle_consumer_pending(cmd),
             ShardCommand::ConsumerCursor(cmd) => self.handle_consumer_cursor(cmd),

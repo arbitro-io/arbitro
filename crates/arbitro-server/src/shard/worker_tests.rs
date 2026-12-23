@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::Config;
 use crate::shard::drain::{DrainConfig, DrainParts};
 use crate::shard::drain_events::{DrainEvent, DrainEventConsumer, DrainEventRing};
 use crate::shard::ledger::Reader;
@@ -27,7 +28,7 @@ pub(in crate::shard) fn test_shard(
         snapshot: Arc::new(SnapshotSwap::new(DrainSnapshot::empty())),
         store: Arc::new(parking_lot::Mutex::new(store)),
         gate: Arc::new(Gate::new()),
-        registry: ConnectionRegistry::new(64),
+        registry: ConnectionRegistry::new(&Config::default()),
         names: Arc::new(NameRegistry::new()),
         commands: mpsc::channel(4).1,
         notices,

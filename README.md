@@ -89,7 +89,7 @@ On startup, the broker logs a single summary line of the recovered state:
 
 ```
 INFO arbitro_server::server: listening addr=0.0.0.0:9898
-INFO arbitro_server::server: broker state ready streams=4 consumers=12 messages=18302 bytes=4823104
+INFO arbitro_server::observe::summary: broker state ready streams=4 consumers=12 messages=18302 bytes=4823104
 ```
 
 Every `ARBITRO_METRICS_INTERVAL` seconds it then emits a metrics line with:
@@ -97,14 +97,14 @@ Every `ARBITRO_METRICS_INTERVAL` seconds it then emits a metrics line with:
 - **Gauges** (current state): `connections`, `streams`, `consumers`, `consumers_paused`,
   `ack_pending` (total in-flight unacked), `max_ack_pending` (worst-loaded consumer),
   `stream_messages`, `stream_bytes`.
-- **Deltas this tick**: `published`, `delivered`, `acked`, `nacked`, `pub_no_match`,
-  `held_inflight`, `held_subject`.
+- **Deltas this tick**: `published`, `delivered` (redeliveries included), `acked`,
+  `nacked`, `drop_conn_write` (frames for a client that does not read).
 
 ```
-INFO arbitro_server::server: metrics interval_s=5 connections=2 streams=4 consumers=12
-     consumers_paused=0 ack_pending=87 max_ack_pending=43 stream_messages=18302
-     stream_bytes=4823104 published=4128 delivered=4115 acked=4072 nacked=0
-     pub_no_match=0 held_inflight=12 held_subject=4
+INFO arbitro_server::observe::summary: metrics interval_s=5 connections=2 streams=4
+     consumers=12 consumers_paused=0 ack_pending=87 max_ack_pending=43
+     stream_messages=18302 stream_bytes=4823104 published=4128 delivered=4115
+     acked=4072 nacked=0 drop_conn_write=0
 ```
 
 Clients can also query a single consumer's pending-ack count over the wire
@@ -115,9 +115,10 @@ via the `ConsumerStats` action -- see the Rust/TypeScript clients for
 
 | Surface | Trigger | Output |
 |---------|---------|--------|
-| `/health` (HTTP) | `ARBITRO_HEALTH_LISTEN=0.0.0.0:9090` | `200 OK` / `503` based on shard liveness. |
-| `/metrics` (HTTP) | `ARBITRO_METRICS_LISTEN=0.0.0.0:9091` | Prometheus text-format counters + gauges: `arbitro_publish_total`, `arbitro_deliver_total`, `arbitro_ack_total`, `arbitro_nack_total`, `arbitro_streams`, `arbitro_consumers`, `arbitro_connections`, `arbitro_ack_pending`, `arbitro_silent_drops_conn_write`. |
-| `SIGUSR1` (Unix) | `kill -USR1 <pid>` | Writes `/tmp/arbitro-dump-<pid>.json` with a flat diagnostic snapshot (gauges, silent drops, per-stream messages/bytes). |
+| `/health` (HTTP) | `ARBITRO_HEALTH_LISTEN=0.0.0.0:9090` | `200` while every shard is alive, else `503`: restart it. |
+| `/ready` (HTTP) | the same address | `200` when every shard answers, else `503`: send it no clients for now. |
+| `/metrics` (HTTP) | `ARBITRO_METRICS_LISTEN=0.0.0.0:9091` | Prometheus text-format counters + gauges: `arbitro_publish_total`, `arbitro_deliver_total`, `arbitro_ack_total`, `arbitro_ack_not_found_total`, `arbitro_nack_total`, `arbitro_nack_not_found_total`, `arbitro_streams`, `arbitro_consumers`, `arbitro_connections`, `arbitro_ack_pending`, `arbitro_silent_drops_conn_write`. |
+| `SIGUSR1` (Unix) | `kill -USR1 <pid>` | Writes `<data dir>/arbitro-dump-<pid>-<ms>.json` with a flat diagnostic snapshot (gauges, counters, silent drops, per-stream messages/bytes). |
 | `SIGHUP` (Unix) | `kill -HUP <pid>` | Re-reads the log filter from `ARBITRO_LOG` (live log-level reload, no restart). |
 | `arbitroctl` (CLI) | `cargo install --git ... arbitroctl` | `list-streams`, `list-consumers`, `create-stream`, `delete-stream`, `purge-stream`, `drain-subject`, `delete-message`, `consumer-pending`. Talks to `ARBITRO_ADDR` (default `127.0.0.1:9898`). |
 

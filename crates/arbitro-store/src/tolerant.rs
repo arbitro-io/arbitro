@@ -131,18 +131,6 @@ impl TolerantStore {
         Ok(())
     }
 
-    /// Reject what can never be stored, before anything is.
-    #[inline]
-    fn check(&self, entry: &EntryRef<'_>) -> Result<(), StoreError> {
-        if entry.subject.len() > u16::MAX as usize {
-            return Err(StoreError::InvalidSubjectLength);
-        }
-        if record_size(entry) > self.segment_bytes {
-            return Err(StoreError::EntryTooLarge);
-        }
-        Ok(())
-    }
-
     /// The active segment with room for `needed` more bytes.
     #[inline]
     fn make_room(&mut self, needed: u64) -> Result<(), StoreError> {
@@ -250,6 +238,17 @@ impl Store for TolerantStore {
             self.load_segment(first_seq)?;
         }
         self.rotate()
+    }
+
+    #[inline]
+    fn check(&self, entry: &EntryRef<'_>) -> Result<(), StoreError> {
+        if entry.subject.len() > u16::MAX as usize {
+            return Err(StoreError::InvalidSubjectLength);
+        }
+        if record_size(entry) > self.segment_bytes {
+            return Err(StoreError::EntryTooLarge);
+        }
+        Ok(())
     }
 
     fn append(&mut self, entry: EntryRef<'_>, timestamp: u64) -> Result<u64, StoreError> {

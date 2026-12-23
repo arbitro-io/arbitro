@@ -53,7 +53,6 @@ pub enum ShardCommand {
     // Query
     ListStreams(ListStreamsCmd),
     ListConsumers(ListConsumersCmd),
-    StoreInfo(StoreInfoCmd),
     ConsumerStates(ConsumerStatesCmd),
     ConsumerPending(ConsumerPendingCmd),
     ConsumerCursor(ConsumerCursorCmd),
@@ -205,16 +204,6 @@ pub struct ListConsumersCmd {
 /// Each entry is (consumer_id, stream_id, queue_id, paused).
 pub struct ListConsumersReply {
     pub consumers: Vec<(u32, u32, u32, bool)>,
-}
-
-pub struct StoreInfoCmd {
-    pub stream_id: StreamId,
-    pub reply: oneshot::Sender<StoreInfoReply>,
-}
-
-pub struct StoreInfoReply {
-    pub messages: u64,
-    pub bytes: u64,
 }
 
 /// Snapshot every consumer's live state on this shard (id, stream, queue,

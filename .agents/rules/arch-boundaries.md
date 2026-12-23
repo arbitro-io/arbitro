@@ -63,16 +63,28 @@ fn map_stream_config(wire: &proto::config::StreamConfig) -> engine::catalog::Str
 | `shard/drain_events.rs` | SPSC ring (command → drain) | — |
 | `shard/handle.rs` | `ShardHandle`: async API w/ oneshot replies | `command`, `tokio::sync` |
 | `shard/router.rs` | `ShardRouter`: spawn shards, route by stream_id | `handle`, `worker` |
+| `shard/append.rs` | The only way a client's message enters a store, published now or for later: quota, append, count, ring | `router`, `arbitro-store` |
+| `shard/traffic.rs` | Counts of what went through a shard | `arbitro-engine` |
+| `shard/list_cache.rs` | What the list commands answered, for a second | `router` |
 | `shard/shared.rs` | `SharedCounters` + `DrainSnapshot` + ring types | — |
 | `transport/dispatch_v2.rs` | v2 frame dispatch and the COLD mgmt handlers | `arbitro-proto`, `router` |
-| `transport/publish.rs` | HOT publish frames: quota, dedup, append. The only place a client publish enters a store | `router`, `idempotency`, `arbitro-store` |
-| `transport/registry.rs` | `ConnectionRegistry` + per-conn writer tasks | `tokio::sync`, `common::session` |
-| `transport/tls.rs` | Optional TLS acceptor | `tokio-rustls` (feature-gated) |
+| `transport/publish.rs` | HOT publish frames: validation, dedup, `RepOk` | `router`, `idempotency`, `shard/append` |
+| `transport/listener.rs` | The accept loop. Holds the task of every connection | `connection`, `socket` |
+| `transport/connection.rs` | One connection from HELLO to its last frame: handshake, rate limit, keepalive, and what it held once it ends | `dispatch_v2`, `registry` |
+| `transport/writer.rs` | The task that writes what is queued for a connection, and closes its socket | `common::session` |
+| `transport/socket.rs`, `transport/tls.rs` | Plain or TLS, the same two halves | `tokio-rustls` (feature-gated) |
+| `transport/registry.rs` | `ConnectionRegistry`: who is connected, by id | `common::session`, `writer` |
 | `common/reply_v2.rs` | RepOk / RepError builders | `transport::registry` |
-| `common/session.rs` | `Session`, `ConnIdGen`, write-buffer cap | `tokio::sync` |
+| `common/session.rs` | `Session`: the queue of a connection, and the only way to close it | `tokio::sync` |
+| `delayed/` | Messages published for later: the journal, its file, and storing them when due | `router`, `shard/append` |
+| `observe/` | The log summary, `/health`, `/ready`, `/metrics`, the `SIGUSR1` dump | `router`, `registry` |
 | `persistence/command_log.rs` | Optional metadata journal | `arbitro-store` |
 | `persistence/recovery.rs` | `ReplayApplier` for startup replay | `command_log`, `router` |
-| `server.rs` | Accept loop, keepalive, metrics_loop, shutdown | every module above |
+| `persistence/cursor_persist.rs` | Writes down how far each consumer got | `command_log` |
+| `persistence/durable_file.rs` | Replaces a file so that a power cut leaves the old one or the new one | — |
+| `persistence/shard_marker.rs` | Refuses a directory written with another number of shards | `durable_file` |
+| `cluster/boot.rs` | Starts the raft node and the replication, when there are peers | `cluster/*` |
+| `server.rs` | Puts the broker together, starts it and stops it. No protocol, no loop of its own | every module above |
 
 ### Dependency direction (strict)
 `handle -> command -> engine` | `router -> handle, worker, drain, shared` | `transport -> proto, router, common`. No circular dependencies.

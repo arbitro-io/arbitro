@@ -48,6 +48,8 @@ impl CommandWorker {
             DrainNotification::ConnectionDead(conn) => {
                 let events = self.engine.mark_connection_dead(conn);
                 self.apply(&events, After::GiveAgain);
+                // Still there but slow, it would wait for messages for ever.
+                self.registry.close(conn.0);
             }
         }
     }

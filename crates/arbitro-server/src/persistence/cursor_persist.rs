@@ -6,13 +6,20 @@
 //! waits for the disk. `recovery.rs` reads it back.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use arbitro_common::{Progress, Slice};
 use arbitro_engine_v2::types::ConsumerId;
 use arbitro_proto::metadata::{build_consumer_progress, build_cursor_update};
+use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
 
 use crate::common::NameRegistry;
 use crate::persistence::command_log::SharedCommandLog;
+
+/// A7: at most this much is delivered again after a crash.
+const SWEEP_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Knows what the log already says.
 #[derive(Default)]
@@ -24,6 +31,24 @@ pub struct CursorPersister {
 impl CursorPersister {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sweep until the broker stops. Returns itself, for the last sweep: that
+    /// one is after the shards put down where everybody was.
+    pub(crate) async fn run(
+        mut self,
+        names: Arc<NameRegistry>,
+        log: SharedCommandLog,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Self {
+        let mut tick = tokio::time::interval(SWEEP_INTERVAL);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => return self,
+                _ = tick.tick() => self.persist_changed(&names, &log),
+            };
+        }
     }
 
     /// Append a record for everything that moved since the last call. Returns

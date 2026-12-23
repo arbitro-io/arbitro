@@ -20,6 +20,59 @@ pub struct TestServerBuilder {
     auth_token: Option<String>,
     max_consumers_per_conn: Option<u32>,
     max_subscriptions_per_conn: Option<u32>,
+    metrics_listen: Option<String>,
+    max_ops_per_sec: u32,
+}
+
+/// An address nobody listens on, for what the server opens itself.
+#[allow(dead_code)]
+pub fn free_addr() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+/// The whole answer to one HTTP GET, sent with `extra` header lines.
+#[allow(dead_code)]
+pub async fn http_get(addr: &str, path: &str, extra: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for _ in 0..100 {
+        if let Ok(mut sock) = tokio::net::TcpStream::connect(addr).await {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: x\r\n{extra}\r\n");
+            sock.write_all(req.as_bytes()).await.expect("request");
+            let mut resp = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut resp)).await;
+            return String::from_utf8_lossy(&resp).into_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("http endpoint at {addr} never came up");
+}
+
+/// A raw protocol connection past the HELLO, for a peer the client library
+/// would not be.
+#[allow(dead_code)]
+pub async fn raw_connection(addr: &str) -> tokio::net::TcpStream {
+    use arbitro_proto::v2::ingress::hello::{HelloFrame, Role};
+    use tokio::io::AsyncWriteExt;
+    use zerocopy::IntoBytes;
+    let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    sock.write_all(HelloFrame::new(Role::Client).as_bytes()).await.expect("HELLO");
+    sock
+}
+
+/// The action and the body of the next frame on a raw connection.
+#[allow(dead_code)]
+pub async fn read_frame(sock: &mut tokio::net::TcpStream) -> std::io::Result<(u16, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0u8; arbitro_proto::v2::header::HEADER_SIZE];
+    let reading = async {
+        sock.read_exact(&mut header).await?;
+        let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len];
+        sock.read_exact(&mut body).await?;
+        Ok((u16::from_le_bytes([header[0], header[1]]), body))
+    };
+    tokio::time::timeout(Duration::from_secs(5), reading).await.expect("a frame within 5 s")
 }
 
 impl Default for TestServerBuilder {
@@ -45,7 +98,20 @@ impl TestServerBuilder {
             auth_token: None,
             max_consumers_per_conn: None,
             max_subscriptions_per_conn: None,
+            metrics_listen: None,
+            max_ops_per_sec: 0,
         }
+    }
+
+    pub fn max_ops_per_sec(mut self, max: u32) -> Self {
+        self.max_ops_per_sec = max;
+        self
+    }
+
+    /// Serve `/metrics` at `addr`.
+    pub fn metrics_listen(mut self, addr: &str) -> Self {
+        self.metrics_listen = Some(addr.to_string());
+        self
     }
 
     pub fn max_consumers_per_conn(mut self, max: u32) -> Self {
@@ -145,6 +211,7 @@ impl TestServerBuilder {
         let mut config = Config::default()
             .listen_addr(addr)
             .shard_count(self.shard_count)
+            .max_ops_per_sec(self.max_ops_per_sec)
             .shutdown_timeout(self.shutdown_timeout);
 
         if let Some(size) = self.max_frame_size {
@@ -181,6 +248,7 @@ impl TestServerBuilder {
         if let Some(ref token) = self.auth_token {
             config.auth_token = Some(token.clone());
         }
+        config.metrics_listen = self.metrics_listen;
 
         let mut server = ArbitroServer::new(config);
 

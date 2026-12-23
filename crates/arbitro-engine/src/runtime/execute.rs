@@ -12,7 +12,7 @@
 use std::sync::atomic::Ordering;
 
 use crate::catalog::Pending;
-use crate::command::{AckEntry, Command, DeliveredEntry, DropReason};
+use crate::command::{AckEntry, Command, DeliveredEntry};
 use crate::context::EngineContext;
 use crate::events::{DeltaEvents, Released};
 use crate::types::{BindingId, ConnectionId, ConsumerId, QueueId};
@@ -30,9 +30,8 @@ pub fn apply(ctx: &mut EngineContext, cmd: &Command<'_>) -> DeltaEvents {
             entries,
             ..
         } => {
-            ctx.metrics
-                .claim_entries_delivered
-                .fetch_add(entries.len() as u64, Ordering::Relaxed);
+            let count = entries.len() as u64;
+            ctx.metrics.delivered.fetch_add(count, Ordering::Relaxed);
             delivered(ctx, binding_id, entries);
         }
 
@@ -42,10 +41,9 @@ pub fn apply(ctx: &mut EngineContext, cmd: &Command<'_>) -> DeltaEvents {
             entries,
         } => {
             let missing = release(ctx, conn_id, consumer_id, entries, &mut events);
-            let m = &ctx.metrics;
-            m.ack_accepted
-                .fetch_add(entries.len() as u64, Ordering::Relaxed);
-            m.ack_not_found.fetch_add(missing, Ordering::Relaxed);
+            let found = entries.len() as u64 - missing;
+            ctx.metrics.acked.fetch_add(found, Ordering::Relaxed);
+            ctx.metrics.ack_not_found.fetch_add(missing, Ordering::Relaxed);
         }
 
         Command::Nack {
@@ -54,26 +52,9 @@ pub fn apply(ctx: &mut EngineContext, cmd: &Command<'_>) -> DeltaEvents {
             entries,
         } => {
             let missing = release(ctx, conn_id, consumer_id, entries, &mut events);
-            let m = &ctx.metrics;
-            m.nack_accepted
-                .fetch_add(entries.len() as u64, Ordering::Relaxed);
-            m.nack_not_found.fetch_add(missing, Ordering::Relaxed);
-        }
-
-        Command::PublishAccepted { .. } => {
-            ctx.metrics
-                .publish_entries_accepted
-                .fetch_add(1, Ordering::Relaxed);
-        }
-
-        Command::Tombstone { reason, .. } => {
-            let m = &ctx.metrics;
-            let counter = match reason {
-                DropReason::Expired => &m.entries_expired,
-                DropReason::Tombstoned => &m.entries_tombstoned,
-                DropReason::NoSubscribers => &m.publish_no_match,
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
+            let found = entries.len() as u64 - missing;
+            ctx.metrics.nacked.fetch_add(found, Ordering::Relaxed);
+            ctx.metrics.nack_not_found.fetch_add(missing, Ordering::Relaxed);
         }
     }
 

@@ -325,8 +325,7 @@ struct PeerConn {
     stream: TcpStream,
 }
 
-/// Leader-side replication loop. Spawned as a tokio task in `server.rs`
-/// when the cluster boots. Receives `ReplicationBatch`es from shard
+/// Leader-side replication loop, started by `cluster::boot`. Receives `ReplicationBatch`es from shard
 /// workers and sends `ReplicateEntries` frames to all follower peers.
 ///
 /// Each peer gets its own lazy TCP connection (separate from the Raft
@@ -461,8 +460,7 @@ pub(crate) fn parse_replicated_entries(
     refs
 }
 
-/// Follower-side replication handler. Spawned as a tokio task in
-/// `server.rs` when the cluster boots. Receives `ReplicateEntries`
+/// Follower-side replication handler, started by `cluster::boot`. Receives `ReplicateEntries`
 /// frames from the transport's replication channel (extracted via
 /// `TcpRaftTransport::take_replication_rx`), appends entries to the
 /// local store, and sends `ReplicateAck` frames back to the leader.
