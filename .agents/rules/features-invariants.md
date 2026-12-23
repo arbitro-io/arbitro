@@ -22,6 +22,7 @@ it. Messages are told apart by `created_at_seq`, the stream's birth seq.
    - *Invariant*: A fanout consumer is in no queue (`QueueId(0)`), whatever its group.
 2. **Queue (`DeliverMode::Queue`)**: Round-robin across bindings with the same `QueueId`.
    - *Invariant*: All members must share the same `group` and `stream_id`.
+   - *Invariant*: Asked first is the one after the last that took a message (`drain/turns.rs`), never one picked by `seq`: the whole shard counts on with that.
 3. **`max_subject_inflight`**: Caps outstanding deliveries per `(consumer, subject)`.
    - *Invariant*: Only with `AckPolicy::Explicit`. With `None` nothing would free a full subject, so `catalog/consumers.rs` drops the limits.
    - *Invariant*: Set at creation. Creating the consumer again with another configuration is `InvalidConsumerConfig`, and the old one stays.

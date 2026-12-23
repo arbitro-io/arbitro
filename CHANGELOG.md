@@ -144,6 +144,8 @@ The stream, the subjects and the reply address keep their format.
 - A stream could have 6,250 delayed messages waiting, now 125,000. The whole
   broker could have 100,000, now 500,000. Together they take up to 256 MB.
 - Nacks that a client sent in one frame all waited as long as the longest one.
+- One member of a queue group could get every message and the others none: two
+  workers of a service that answers each call did. They now take turns.
 - A health probe that was being answered while the broker stopped could panic.
 
 ### Fixed — deployment

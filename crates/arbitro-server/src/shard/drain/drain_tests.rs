@@ -126,9 +126,13 @@ impl Shard {
     }
 
     fn consumer(&mut self, id: u32, max_inflight: u32, ack_policy: AckPolicy) {
+        self.consumer_in(QueueId(0), id, max_inflight, ack_policy);
+    }
+
+    fn consumer_in(&mut self, queue_id: QueueId, id: u32, max_inflight: u32, ack_policy: AckPolicy) {
         let config = ConsumerConfig {
             id: ConsumerId(id),
-            queue_id: QueueId(0),
+            queue_id,
             stream_id: STREAM,
             durable: true,
             ack_policy,
@@ -168,9 +172,13 @@ impl Shard {
     }
 
     fn publish(&self, count: usize) {
+        self.publish_to(STREAM, count);
+    }
+
+    fn publish_to(&self, stream: StreamId, count: usize) {
         for _ in 0..count {
             let entry = EntryRef {
-                stream_id: STREAM.raw(),
+                stream_id: stream.raw(),
                 subject: b"s.a",
                 payload: b"p",
                 flags: 0,
@@ -301,6 +309,35 @@ async fn a_full_window_does_not_hold_up_a_subscription_without_acks() {
     s.turn().await;
     assert_eq!(got(&mut acks), [1]);
     assert_eq!(got(&mut forgets), (1..=100).collect::<Vec<_>>());
+}
+
+/// The seqs of a shard are those of all its streams. Between two calls of a
+/// service there is a reply, and by its seq one instance got every call.
+#[tokio::test]
+async fn a_group_takes_turns_whatever_is_stored_in_between() {
+    let mut s = Shard::new(0);
+    s.consumer_in(QueueId(1), 1, 100, AckPolicy::Explicit);
+    s.consumer_in(QueueId(2), 2, 100, AckPolicy::Explicit);
+    let mut members = [(1, 1), (2, 1), (3, 2), (4, 2), (5, 2)]
+        .map(|(conn, consumer)| s.subscribe(conn, consumer, 8));
+    for between in [0, 1, 2, 3, 5, 1] {
+        s.publish(1);
+        s.publish_to(StreamId(2), between);
+        s.turn().await;
+    }
+    assert_eq!(members.each_mut().map(|m| got(m).len()), [3, 3, 2, 2, 2]);
+}
+
+#[tokio::test]
+async fn the_share_of_a_full_member_goes_to_all_others() {
+    let mut s = Shard::new(0);
+    s.consumer_in(QueueId(1), 1, 100, AckPolicy::Explicit);
+    let mut members = [(1, 1), (2, 8), (3, 8)].map(|(conn, room)| s.subscribe(conn, 1, room));
+    for _ in 0..9 {
+        s.publish(1);
+        s.turn().await;
+    }
+    assert_eq!(members.each_mut().map(|m| got(m).len()), [1, 4, 4]);
 }
 
 /// The last work and the shutdown come together: the one must not clear the

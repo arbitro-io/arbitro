@@ -12,6 +12,7 @@ use super::payload;
 use super::position::{Positions, Walk};
 use super::scene::Scene;
 use super::subjects::{StreamCaches, Subject};
+use super::turns::Turns;
 use super::writers::Writers;
 use crate::shard::accumulator::{Accumulator, DeliveryEntry};
 use crate::shard::consumer_subjects::SubjectCounts;
@@ -66,6 +67,7 @@ pub(in crate::shard) struct Dispatch {
     pub counts: SubjectCounts,
     pub caches: StreamCaches,
     pub notices: Notices,
+    turns: Turns,
     matches: Vec<MatchEntry>,
     served: Vec<QueueId>,
     turned: Vec<Turned>,
@@ -84,6 +86,7 @@ impl Dispatch {
             counts: SubjectCounts::default(),
             caches: StreamCaches::default(),
             notices: Notices::default(),
+            turns: Turns::default(),
             matches: Vec::with_capacity(16),
             served: Vec::with_capacity(8),
             turned: Vec::with_capacity(8),
@@ -137,11 +140,8 @@ impl Dispatch {
         })
     }
 
-    /// `matches` start with another one for every message: the members of a
-    /// group take turns.
-    fn next_entry(&mut self, scene: Scene<'_>, seq: u64) {
-        let first = seq as usize % self.matches.len();
-        self.matches.rotate_left(first);
+    fn next_entry(&mut self, scene: Scene<'_>) {
+        self.turns.order(&mut self.matches);
         self.entry_no += 1;
         self.served.clear();
         self.turned.clear();
@@ -160,7 +160,7 @@ impl Dispatch {
         let Some(msg) = self.resolve(scene, entry) else {
             return;
         };
-        self.next_entry(scene, msg.seq);
+        self.next_entry(scene);
         for i in 0..self.matches.len() {
             let me = self.matches[i];
             let Some(binding) = scene.binding(me.binding_idx) else {
@@ -269,7 +269,7 @@ impl Dispatch {
         let Some(msg) = self.resolve(scene, entry) else {
             return Fate::Waits { wait, turned_away };
         };
-        self.next_entry(scene, msg.seq);
+        self.next_entry(scene);
         for i in 0..self.matches.len() {
             let me = self.matches[i];
             let Some(binding) = scene.binding(me.binding_idx) else {
@@ -375,6 +375,9 @@ impl Dispatch {
             },
         );
         self.copied[binding.group_idx as usize] = self.entry_no;
+        if binding.queue_id != QueueId(0) {
+            self.turns.took(binding.queue_id, binding.subscription_id);
+        }
         if !binding.fire_and_forget {
             self.hand(scene, msg, b);
         }

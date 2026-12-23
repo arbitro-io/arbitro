@@ -9,6 +9,7 @@
 //! * `owed` — what a place passed and still has to give.
 //! * `cycle` — one pass: what is owed, who is behind, who is in step.
 //! * `dispatch` — one message: who gets it, who waits for it.
+//! * `turns` — which member of a group is asked first.
 //! * `writers` — room at the connections, and which ones are lost.
 //! * `subjects`, `payload`, `scene`, `notices` — what those work with.
 //!
@@ -23,6 +24,7 @@ mod payload;
 mod position;
 mod scene;
 mod subjects;
+mod turns;
 mod writers;
 
 use std::sync::atomic::{AtomicBool, Ordering};
