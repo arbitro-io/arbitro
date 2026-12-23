@@ -43,6 +43,7 @@ use arbitro_proto::config::{DiscardPolicy, JournalKind, RetentionPolicy};
 
 use crate::client::Client;
 use crate::error::ClientError;
+use crate::manage::number_in;
 
 /// Longest stream name the broker accepts, per `StreamConfig`'s contract.
 const MAX_NAME_LEN: usize = 255;
@@ -175,12 +176,7 @@ impl<'a> StreamBuilder<'a> {
             )
             .await?;
 
-        if resp.len() < 8 {
-            return Err(ClientError::InvalidConfig(
-                "broker reply shorter than expected u64 stream_id".into(),
-            ));
-        }
-        Ok(u64::from_le_bytes(resp[..8].try_into().expect("8 bytes")) as u32)
+        Ok(number_in(&resp)? as u32)
     }
 
     /// Create the stream, or succeed if one with this configuration is

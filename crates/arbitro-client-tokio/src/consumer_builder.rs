@@ -43,6 +43,7 @@ use arbitro_proto::v2::manager::SubjectLimit;
 use crate::client::Client;
 use crate::error::ClientError;
 use crate::group::resolve_group;
+use crate::manage::number_in;
 
 /// Fluent builder that validates invariants and ends in [`Self::create`].
 #[derive(Debug)]
@@ -211,13 +212,7 @@ impl<'a> ConsumerBuilder<'a> {
             )
             .await?;
 
-        if resp.len() < 8 {
-            return Err(ClientError::InvalidConfig(
-                "broker reply shorter than expected u64 consumer_id".into(),
-            ));
-        }
-        let id = u64::from_le_bytes(resp[..8].try_into().expect("8 bytes")) as u32;
-        Ok(id)
+        Ok(number_in(&resp)? as u32)
     }
 
     /// Run the same invariant checks `ConsumerConfigBuilder::build` runs,

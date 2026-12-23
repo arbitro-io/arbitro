@@ -127,7 +127,7 @@ async fn persistent_dedup_survives_restart() {
     }
     assert_eq!(processed, TOTAL, "session 1 must process all messages");
 
-    // Let the ack-batcher's periodic WAL sync run, flush the WAL.
+    // Let the periodic WAL sync run.
     tokio::time::sleep(Duration::from_millis(250)).await;
     drop(sub1);
 

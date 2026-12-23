@@ -7,7 +7,9 @@
 
 pub use arbitro_proto::v2::manager::SubjectLimit;
 
-use crate::error::RequestResult;
+use arbitro_proto::error::ProtoError;
+
+use crate::error::{ClientError, RequestResult};
 use crate::state::Inner;
 use crate::transport::encode::{
     encode_consumer_stats_v2, encode_create_consumer_v2, encode_create_stream_v2,
@@ -16,6 +18,13 @@ use crate::transport::encode::{
     encode_list_consumers_v2, encode_list_streams_v2, encode_pause_consumer_v2,
     encode_purge_stream_v2, encode_resume_consumer_v2,
 };
+
+/// The number a reply carries: an id, a seq or a count.
+pub(crate) fn number_in(reply: &[u8]) -> Result<u64, ClientError> {
+    let number = reply.first_chunk().copied().map(u64::from_le_bytes);
+    let too_short = ProtoError::BufferTooShort { need: 8, have: reply.len() as u32 };
+    number.ok_or(ClientError::Proto(too_short))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_stream(

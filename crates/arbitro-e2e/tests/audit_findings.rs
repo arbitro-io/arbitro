@@ -149,7 +149,7 @@ async fn an_unacked_gap_survives_a_restart() {
                 msg.ack();
             }
         }
-        // Let the client's ack batcher reach the broker before it stops.
+        // Let the acks reach the broker before it stops.
         tokio::time::sleep(Duration::from_millis(500)).await;
         drop(handle);
         server.shutdown().await;

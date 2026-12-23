@@ -1,12 +1,12 @@
 //! Shared client state — `Inner` plus all sub-modules.
 //!
 //! `Inner` is the single owner of all mutable state (producers, pending
-//! map, subscriptions, ack channel, heartbeat timestamp).  It lives in
+//! map, subscriptions, outbound queue, heartbeat timestamp).  It lives in
 //! an `Arc` shared by every `Client` clone and every spawned task.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -21,7 +21,8 @@ use crate::state::backlog::{Backlog, Mark};
 use crate::state::pending::{Pending, ReplySlot};
 use crate::state::seq::{SeqAllocator, SubIdAllocator};
 use crate::state::subscriptions::Subscriptions;
-use crate::transport::frame::{WriteFrame, WritePool};
+use crate::transport::frame::WritePool;
+use crate::transport::sender::Outbound;
 
 pub(crate) mod backlog;
 pub(crate) mod pending;
@@ -34,8 +35,7 @@ pub(crate) struct Inner {
     pub(crate) cfg: ClientConfig,
     /// Shared pool of write producers.  Publish callers lease a slot for the
     /// duration of a single `try_send`; the long-lived background tasks
-    /// (heartbeat, ack/nack batchers, control sender) hold a dedicated lease
-    /// for their whole lifetime.
+    /// (heartbeat, sender) hold a dedicated lease for their whole lifetime.
     pub(crate) pool: Arc<WritePool>,
     /// In-flight request-reply correlation (`seq → OneShotAsyncSender`).
     pub(crate) pending: Arc<Pending>,
@@ -58,14 +58,10 @@ pub(crate) struct Inner {
     pub(crate) subscriptions: Subscriptions,
     /// What the subscriptions hold, and whether the reader should go on.
     pub(crate) backlog: Arc<Backlog>,
-    /// Into the ack-batcher task. Bounded: a full one defers to `ackrel`.
-    ack_tx: mpsc::Sender<AckCmd>,
-    /// Into the nack-batcher task. Unbounded: nothing else keeps a nack, and
-    /// there is at most one per message the application holds.
-    nack_tx: mpsc::UnboundedSender<NackCmd>,
-    /// Into the control sender: every frame that must leave, in this order.
-    /// Unbounded, because each one answers to a caller or a handle.
-    control_tx: mpsc::UnboundedSender<WriteFrame>,
+    /// Into the sender task: all that must leave, in this order. Unbounded,
+    /// because nothing else keeps it: there is at most one ack or nack per
+    /// message the application holds, and a frame per caller or handle.
+    outbound: mpsc::UnboundedSender<Outbound>,
     /// [`Inner::now_ns`] of the last received `Pong` (or of the start of the
     /// session).  Updated by reader task; read by heartbeat watchdog.
     pub(crate) last_pong_ns: AtomicU64,
@@ -76,30 +72,20 @@ pub(crate) struct Inner {
     pub(crate) metrics: ClientMetrics,
     /// Active cron job handlers — keyed by name, used by dispatch + reconnect.
     pub(crate) cron_state: crate::cron::CronState,
-    /// Ack-reliability hot layer: per-consumer deferred-ack tracking.
-    pub(crate) ackrel: crate::ackrel::AckRelay,
     /// Optional durable redelivery-dedup store (WAL). `None` unless the caller
     /// enables persistence via [`crate::config::ClientConfig::ack_store`].
     /// Replaces the old SQLite cold tier.
     pub(crate) ack_store: Option<Arc<dyn crate::ackstore::Store>>,
 }
 
-/// The receiving ends of the channels [`Inner`] feeds, one per task.
-pub(crate) struct TaskInputs {
-    pub ack: mpsc::Receiver<AckCmd>,
-    pub nack: mpsc::UnboundedReceiver<NackCmd>,
-    pub control: mpsc::UnboundedReceiver<WriteFrame>,
-}
-
 impl Inner {
+    /// The other end of the queue is for the sender task.
     pub(crate) fn new(
         cfg: ClientConfig,
         pool: Arc<WritePool>,
         ack_store: Option<Arc<dyn crate::ackstore::Store>>,
-    ) -> (Arc<Self>, TaskInputs) {
-        let (ack_tx, ack) = mpsc::channel(cfg.ack_queue_capacity);
-        let (nack_tx, nack) = mpsc::unbounded_channel();
-        let (control_tx, control) = mpsc::unbounded_channel();
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Outbound>) {
+        let (outbound, queue) = mpsc::unbounded_channel();
         let backlog = Arc::new(Backlog::new(cfg.max_buffered_bytes));
         let inner = Arc::new(Self {
             cfg,
@@ -113,17 +99,14 @@ impl Inner {
             session_cancel: Mutex::new(None),
             subscriptions: Subscriptions::new(Arc::clone(&backlog)),
             backlog,
-            ack_tx,
-            nack_tx,
-            control_tx,
+            outbound,
             last_pong_ns: AtomicU64::new(Self::now_ns()),
             last_ping_ns: AtomicU64::new(0),
             metrics: ClientMetrics::new(),
             cron_state: crate::cron::CronState::new(),
-            ackrel: crate::ackrel::AckRelay::new(),
             ack_store,
         });
-        (inner, TaskInputs { ack, nack, control })
+        (inner, queue)
     }
 
     /// Nanoseconds on a clock that never goes back. Only differences mean
@@ -134,22 +117,12 @@ impl Inner {
         START.get_or_init(Instant::now).elapsed().as_nanos() as u64
     }
 
-    /// Milliseconds since the Unix epoch, for the records that outlive the
-    /// process.
+    /// Hand over a frame that must reach the broker. Frames, acks and nacks
+    /// leave in the order they were handed over, now or after a reconnect.
     #[inline]
-    pub(crate) fn unix_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
-
-    /// Hand over a frame that must reach the broker. Frames leave in the
-    /// order they were handed over, now or after a reconnect.
-    #[inline]
-    pub(crate) fn send_control(&self, frame: WriteFrame) -> Result<(), ClientError> {
-        self.control_tx
-            .send(frame)
+    pub(crate) fn send_control(&self, frame: Bytes) -> Result<(), ClientError> {
+        self.outbound
+            .send(Outbound::Frame(frame))
             .map_err(|_| ClientError::ChannelClosed)
     }
 
@@ -168,34 +141,25 @@ impl Inner {
     /// One management round-trip: send `frame`, await the reply to `seq`.
     pub(crate) async fn request(&self, seq: u64, frame: Bytes) -> RequestResult {
         let slot = self.expect_reply(seq)?;
-        self.send_control(WriteFrame::Mono(frame))?;
+        self.send_control(frame)?;
         self.metrics
             .manage_requests_sent
             .fetch_add(1, Ordering::Relaxed);
         slot.wait(self.cfg.request_timeout).await
     }
 
-    /// Queue one ack. A full channel defers it to the hot layer, which the
-    /// batcher sweeps until the broker confirms.
+    /// Queue one ack. It is only refused by a closed client, and then the
+    /// broker delivers the message again.
     #[inline]
     pub(crate) fn ack(&self, cmd: AckCmd) {
-        let Err(refused) = self.ack_tx.try_send(cmd) else {
-            return;
-        };
-        let AckCmd {
-            seq, consumer_id, ..
-        } = refused.into_inner();
-        let generation = self.ackrel.generation_of(consumer_id);
-        self.ackrel
-            .record_deferred(consumer_id, generation, seq, Self::unix_ms());
-        self.metrics.acks_deferred.fetch_add(1, Ordering::Relaxed);
+        let _ = self.outbound.send(Outbound::Ack(cmd));
     }
 
     /// Queue one nack. It is only refused by a closed client, and then the
     /// broker requeues the message itself.
     #[inline]
     pub(crate) fn nack(&self, cmd: NackCmd) {
-        let _ = self.nack_tx.send(cmd);
+        let _ = self.outbound.send(Outbound::Nack(cmd));
     }
 
     /// Whether the reader should leave the rest on the socket. See

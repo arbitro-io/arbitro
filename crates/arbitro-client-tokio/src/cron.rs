@@ -23,7 +23,6 @@ use arbitro_proto::wire::cron::{
 
 use crate::error::ClientError;
 use crate::state::{Held, Inner};
-use crate::transport::frame::WriteFrame;
 
 // ── CronContext ─────────────────────────────────────────────────────────────
 
@@ -280,7 +279,7 @@ pub(crate) fn on_cron_fire(frame: &Bytes, inner: &Arc<Inner>) -> Result<(), Clie
 
 fn send_cron_ack(inner: &Inner, name: &[u8], ok: bool) -> Result<(), ClientError> {
     let seq = inner.seq_alloc.next();
-    inner.send_control(WriteFrame::Mono(encode_cron_ack(seq, name, ok)))
+    inner.send_control(encode_cron_ack(seq, name, ok))
 }
 
 // ── Reconnect replay ───────────────────────────────────────────────────────

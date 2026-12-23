@@ -137,9 +137,9 @@ async fn connect_purges_ackstore_against_server_cursor() {
         }
     }
 
-    // Let the ack-batcher flush the acks to the broker and the periodic WAL
-    // sync persist the recorded seqs, then close. NOTE: nothing confirms the
-    // WAL entries — every one of the TOTAL seqs is still live.
+    // Let the acks reach the broker and the periodic WAL sync persist the
+    // recorded seqs, then close. NOTE: nothing confirms the WAL entries —
+    // every one of the TOTAL seqs is still live.
     tokio::time::sleep(Duration::from_millis(500)).await;
     drop(sub1);
     c1.close();

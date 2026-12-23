@@ -17,15 +17,15 @@ pub struct ClientConfig {
     /// Must be a non-zero power of two — the ring indexes with a mask.
     /// [`Client::connect`](crate::Client::connect) rejects anything else.
     ///
-    /// The four long-lived control tasks (heartbeat, the ack and nack
-    /// batchers, the control sender) do not use this depth; they take
+    /// The two long-lived control tasks (heartbeat and the sender) do not use
+    /// this depth; they take
     /// [`CONTROL_QUEUE_CAP`](crate::transport::frame::CONTROL_QUEUE_CAP)
     /// instead, so raising this does not multiply their memory too.
     pub write_queue_capacity: usize,
 
     /// How many producers may hold a lease at once — one ring each.
     ///
-    /// Four are reserved for the control tasks; the rest serve publishes, and
+    /// Two are reserved for the control tasks; the rest serve publishes, and
     /// a fire-and-forget one that finds none free gets
     /// [`ClientError::PoolExhausted`](crate::ClientError::PoolExhausted).
     /// Calls that await a reply never do.
@@ -65,15 +65,6 @@ pub struct ClientConfig {
     /// one does not starve its siblings; this is where that ends.
     pub max_buffered_bytes: usize,
 
-    /// Depth of the ack batcher channel, in commands.
-    ///
-    /// When full, an ack falls back to the deferred hot tier (`ackrel`) and a
-    /// sweep retries it, so a small value costs latency, not correctness.
-    /// Nacks do not count: nothing else keeps them, so their queue is not
-    /// bounded.
-    pub ack_queue_capacity: usize,
-    /// TTL for hot-tier deferred acks before the sweep drops them unpersisted.
-    pub ack_pending_ttl: Duration,
     /// Durable redelivery-dedup store (WAL), including **where it lives**.
     ///
     /// `None` (the default) means no dedup store: a redelivered message runs
@@ -141,8 +132,6 @@ impl Default for ClientConfig {
             request_timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(10),
             max_buffered_bytes: 64 * 1024 * 1024,
-            ack_queue_capacity: 4096,
-            ack_pending_ttl: Duration::from_secs(24 * 3600),
             ack_store: None,
             // Env fallback so a deployment can turn auth on without a code
             // change. An explicit field set by the caller overrides this,

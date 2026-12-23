@@ -12,11 +12,12 @@ use tracing::{debug, warn};
 
 use arbitro_proto::v2::ingress::hello::Role;
 
+use crate::ackstore::broker::cursor_request;
 use crate::conn::dial::{dial, ReadHalf, WriteHalf};
 use crate::conn::reconnect::Backoff;
 use crate::error::ClientError;
 use crate::state::Inner;
-use crate::transport::encode::{encode_ack_state_req_v2, encode_auth_v2, encode_hello_v2};
+use crate::transport::encode::{encode_auth_v2, encode_hello_v2};
 use crate::transport::frame::WriteConsumer;
 use crate::transport::reader::reader_task;
 use crate::transport::writer::{disconnect_frame, writer_task};
@@ -169,36 +170,10 @@ fn replay_frames(inner: &Inner) -> Vec<Bytes> {
     let mut frames = inner
         .subscriptions
         .replay_frames(|seq| inner.pending.awaits(seq));
-    frames.extend(ack_state_reqs(inner));
+    let deduped = inner.subscriptions.dedup_consumers();
+    frames.extend(deduped.into_iter().map(|id| cursor_request(inner, id)));
     frames.extend(crate::cron::replay_frames(inner));
     frames
-}
-
-/// Ack-reliability: request the broker's cursor/retention state for every
-/// consumer with outstanding deferred acks, AND for every consumer that
-/// carries a durable ackstore slot. The `AckStateRep` handler in
-/// `ackrel::broker` drives the follow-up `AckBatchFrame` flush and the WAL
-/// `confirm_up_to` purge.
-///
-/// The slotted sweep exists for the reconnect-purge guarantee: WAL entries
-/// recorded by a session that died before its `AckBatchResp` arrived are
-/// never confirmed by the normal flow, so on every (re)connect each slotted
-/// consumer asks the broker for its authoritative cursor once and drops
-/// everything at or below it. Cold path — one 24 B frame per consumer per
-/// (re)connect, nothing added to the delivery/ack hot path.
-fn ack_state_reqs(inner: &Inner) -> Vec<Bytes> {
-    let mut consumers = inner.ackrel.active_consumers();
-    // Durable-dedup consumers with no outstanding deferred acks still need
-    // the cursor snapshot (idle consumers never see an AckBatchResp).
-    for consumer_id in inner.subscriptions.dedup_consumers() {
-        if !consumers.iter().any(|&(id, _)| id == consumer_id) {
-            consumers.push((consumer_id, inner.ackrel.generation_of(consumer_id)));
-        }
-    }
-    consumers
-        .into_iter()
-        .map(|(id, generation)| encode_ack_state_req_v2(inner.seq_alloc.next(), id, generation))
-        .collect()
 }
 
 /// Run writer + reader concurrently until the first of the two ends, or the
@@ -307,33 +282,21 @@ mod tests {
         }
     }
 
-    /// The (re)connect sweep must send one `AckStateReq` per consumer that
-    /// carries a durable ackstore slot, even when it has no outstanding
-    /// deferred acks — that request is what drives the reconnect WAL purge.
-    /// Consumers without a slot and without deferred acks get nothing.
+    /// Nothing else would clean the store of what a dead session left in it.
     #[test]
-    fn ack_state_reqs_cover_slotted_consumers() {
+    fn the_cursor_is_asked_for_every_consumer_with_a_store() {
         let (pool, _consumer) = WritePool::new(8, WRITE_QUEUE_CAP);
         let (inner, _) = Inner::new(ClientConfig::default(), pool, None);
-
-        // Consumer 7: durable dedup slot, no deferred acks. Consumer 8:
-        // plain subscription, no slot, no deferred acks.
         let store: Arc<dyn crate::ackstore::Store> =
             Arc::new(crate::ackstore::memory::MemoryStore::new(0));
         let slot = store.slot("s", "c").unwrap();
         let _rx7 = inner.subscriptions.register(registration(7, Some(slot)));
         let _rx8 = inner.subscriptions.register(registration(8, None));
 
-        let asked: Vec<u32> = ack_state_reqs(&inner)
-            .iter()
-            .map(|bytes| {
-                let action = u16::from_le_bytes([bytes[0], bytes[1]]);
-                assert_eq!(action, Action::AckStateReq.as_u16());
-                let id = bytes[HEADER_SIZE..HEADER_SIZE + 4].try_into().unwrap();
-                u32::from_le_bytes(id)
-            })
-            .collect();
-        assert_eq!(asked, vec![7], "exactly the slotted consumer is queried");
+        let mut frames = replay_frames(&inner);
+        frames.retain(|f| f.starts_with(&Action::AckStateReq.as_u16().to_le_bytes()));
+        let asked: Vec<&[u8]> = frames.iter().map(|f| &f[HEADER_SIZE..HEADER_SIZE + 4]).collect();
+        assert_eq!(asked, [7u32.to_le_bytes()]);
     }
 
     /// A subscription whose request is still unanswered has its own frame on

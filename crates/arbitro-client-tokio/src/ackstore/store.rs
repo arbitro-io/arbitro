@@ -70,8 +70,8 @@ pub trait Store: Send + Sync {
     /// caches the returned [`SlotRef`].
     fn slot(&self, stream: &str, consumer: &str) -> Result<Arc<dyn SlotRef>, StoreError>;
 
-    /// Flush buffered writes and (if configured) fsync. The client's ack
-    /// batcher calls this after a batch of confirms.
+    /// Flush buffered writes and (if configured) fsync. The client calls this
+    /// every 100 ms, on a thread that may block.
     fn sync(&self) -> Result<(), StoreError>;
 
     /// Rebuild in-memory state from persistent storage. Called once at
@@ -105,7 +105,7 @@ pub trait Store: Send + Sync {
 /// ```ignore
 /// // on delivery:  if !slot.seen(seq) { run_handler(); }
 /// // on ack:        slot.record(seq);          // batched write
-/// // on broker-ack: slot.confirm_up_to(cursor) // driven by AckBatchResp
+/// // on (re)connect: slot.confirm_up_to(cursor) // driven by AckStateRep
 /// ```
 ///
 /// **B) test-and-set at delivery (records eagerly):**

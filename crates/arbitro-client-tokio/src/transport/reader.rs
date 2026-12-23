@@ -13,18 +13,17 @@ use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 use arbitro_proto::action::Action;
 use arbitro_proto::error::{ErrorCode, ProtoError};
 use arbitro_proto::v2::egress::rep_frame::RepErrFrame;
 use arbitro_proto::v2::header::{Header, HEADER_SIZE, MAX_FRAME_BODY_BYTES};
 
-use crate::ackrel::broker;
+use crate::ackstore::broker::on_ack_state;
 use crate::consume::demux;
 use crate::error::ClientError;
 use crate::state::Inner;
-use crate::transport::frame::WriteFrame;
 
 /// Initial read buffer capacity.
 const READ_BUF_INITIAL: usize = 64 * 1024;
@@ -147,12 +146,11 @@ fn dispatch(inner: &Arc<Inner>, frame: Bytes) -> Result<bool, ClientError> {
         // evicts it after its idle timeout.
         Some(Action::Ping) => {
             let pong = Header::new(Action::Pong.as_u16(), 0, seq);
-            inner.send_control(WriteFrame::inline(&pong))?;
+            inner.send_control(Bytes::copy_from_slice(pong.as_bytes()))?;
         }
 
         Some(Action::CronFire) => crate::cron::on_cron_fire(&frame, inner)?,
-        Some(Action::AckStateRep) => broker::on_ack_state(inner, &frame),
-        Some(Action::AckBatchResp) => broker::on_ack_batch(inner, &frame),
+        Some(Action::AckStateRep) => on_ack_state(inner, &frame),
 
         _ => {
             let seen = inner.metrics.unknown_frames.fetch_add(1, Ordering::Relaxed);

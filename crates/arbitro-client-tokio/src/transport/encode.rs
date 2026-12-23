@@ -17,10 +17,10 @@ use arbitro_proto::v2::cold::{
     SubjectLimit as ColdSubjectLimit, Unsubscribe,
 };
 use arbitro_proto::v2::header::{Header, HEADER_SIZE};
-use arbitro_proto::v2::ingress::ack_frame::{AckFrame, BatchAckFrame};
-use arbitro_proto::v2::ingress::ack_state::{AckBatchFrame, AckStateReqFrame};
+use arbitro_proto::v2::ingress::ack_frame::BatchAckFrame;
+use arbitro_proto::v2::ingress::ack_state::AckStateReqFrame;
 use arbitro_proto::v2::ingress::hello::{HelloFrame, Role};
-use arbitro_proto::v2::ingress::nack_frame::{BatchNackFrame, NackFrame};
+use arbitro_proto::v2::ingress::nack_frame::BatchNackFrame;
 use arbitro_proto::v2::ingress::pub_with_reply::PubWithReplyFrame;
 use arbitro_proto::v2::ingress::{BatchPubFrame, BATCH_PUB_ENTRY_HEADER_SIZE};
 use arbitro_proto::v2::manager::SubjectLimit;
@@ -343,12 +343,6 @@ pub(crate) fn encode_auth_v2(token: &[u8]) -> Bytes {
 }
 
 #[inline]
-pub(crate) fn encode_ack_v2(seq: u64, consumer_id: u32, ack_seq: u64, sub_id: u32) -> Bytes {
-    let f = AckFrame::new(seq, consumer_id, ack_seq, sub_id);
-    Bytes::copy_from_slice(f.as_bytes())
-}
-
-#[inline]
 pub(crate) fn encode_batch_ack_v2(seq: u64, consumer_id: u32, entries: &[(u64, u32)]) -> Bytes {
     let size = BatchAckFrame::wire_size(entries.len());
     let mut buf = vec![0u8; size];
@@ -356,27 +350,12 @@ pub(crate) fn encode_batch_ack_v2(seq: u64, consumer_id: u32, entries: &[(u64, u
     Bytes::from(buf)
 }
 
-/// Ack-reliability: request the broker's cursor/retention state for one
-/// consumer. Sent on reconnect for every consumer with outstanding
-/// deferred acks (see `conn::session::send_ack_state_reqs`).
+/// Ask how far a consumer is acked. The broker does not look at the
+/// generation.
 #[inline]
-pub(crate) fn encode_ack_state_req_v2(seq: u64, consumer_id: u32, generation: u32) -> Bytes {
-    let f = AckStateReqFrame::new(seq, consumer_id, generation);
+pub(crate) fn encode_ack_state_req_v2(seq: u64, consumer_id: u32) -> Bytes {
+    let f = AckStateReqFrame::new(seq, consumer_id, 0);
     Bytes::copy_from_slice(f.as_bytes())
-}
-
-/// Ack-reliability: flush a batch of deferred `seq`s for one consumer.
-pub(crate) fn encode_ack_batch_v2(
-    seq: u64,
-    consumer_id: u32,
-    generation: u32,
-    flags: u32,
-    seqs: &[u64],
-) -> Bytes {
-    let size = AckBatchFrame::wire_size(seqs.len());
-    let mut buf = vec![0u8; size];
-    AckBatchFrame::encode_into(&mut buf, seq, consumer_id, generation, flags, seqs);
-    Bytes::from(buf)
 }
 
 // ─── Unit tests ───────────────────────────────────────────────────────────────
@@ -430,13 +409,6 @@ mod tests {
         assert!(frame.windows(2).any(|w| w == b"p1"));
         assert!(frame.windows(8).any(|w| w == b"payload2"));
     }
-}
-
-/// Single nack — same wire layout as `encode_ack_v2`, action = Nack.
-#[inline]
-pub(crate) fn encode_nack_v2(seq: u64, consumer_id: u32, nack_seq: u64, sub_id: u32) -> Bytes {
-    let f = NackFrame::new(seq, consumer_id, nack_seq, sub_id);
-    Bytes::copy_from_slice(zerocopy::IntoBytes::as_bytes(&f))
 }
 
 /// Batch nack — entries are `(seq, sub_id, delay_ms)`.

@@ -6,15 +6,14 @@ use std::sync::Arc;
 
 use tracing::warn;
 
+use crate::ackstore::broker::cursor_request;
 use crate::consume::message::Message;
 use crate::error::ClientError;
 use crate::state::backlog::DeliveryRx;
 use crate::state::subscriptions::Registration;
 use crate::state::Held;
-use crate::transport::encode::{encode_ack_state_req_v2, encode_sub_v2, encode_unsub_v2};
-use crate::transport::frame::WriteFrame;
+use crate::transport::encode::{encode_sub_v2, encode_unsub_v2};
 
-pub(crate) mod batcher;
 pub mod demux;
 pub mod message;
 
@@ -23,7 +22,8 @@ pub mod message;
 /// Handle to an active subscription.
 ///
 /// Dropping the handle unregisters the subscription locally and tells the
-/// broker to retire it, which requeues what was delivered and never acked.
+/// broker to retire it, which requeues what was delivered and not acked by
+/// then.
 pub struct SubscriptionHandle {
     rx: DeliveryRx,
     sub_id: u32,
@@ -94,7 +94,7 @@ impl Drop for SubscriptionHandle {
         // binding of the connection by itself.
         let seq = self.inner.seq_alloc.next();
         let frame = encode_unsub_v2(seq, self.consumer_id, self.sub_id);
-        let _ = self.inner.send_control(WriteFrame::Mono(frame));
+        let _ = self.inner.send_control(frame);
     }
 }
 
@@ -166,20 +166,9 @@ pub(crate) fn subscribe_async(
                 .subscriptions
                 .set_fanout(consumer_id, u64::from_le_bytes(*b) >> 63 == 1);
         }
-        // On-connect ackstore purge: the WAL may hold entries recorded by a
-        // previous, dead session (its `AckBatchResp` never arrived, so
-        // nothing confirmed them). Ask the broker for its authoritative ack
-        // cursor ONCE, now that the subscribe is confirmed (the consumer
-        // provably exists server-side); the `AckStateRep` handler in
-        // `transport::reader` drops every WAL entry at or below that cursor.
-        // Cold path — one 24 B frame per subscribe, nothing on the
-        // delivery/ack hot path. Reconnects are covered separately by
-        // `conn::session::replay_frames`.
+        // Not before: only now it is sure that the broker knows the consumer.
         if has_slot {
-            let req_seq = inner.seq_alloc.next();
-            let generation = inner.ackrel.generation_of(consumer_id);
-            let req = encode_ack_state_req_v2(req_seq, consumer_id, generation);
-            inner.send_control(WriteFrame::Mono(req))?;
+            inner.send_control(cursor_request(&inner, consumer_id))?;
         }
         Ok(handle)
     }

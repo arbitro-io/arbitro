@@ -71,9 +71,9 @@ async fn enqueue_wait(inner: &Inner, frame: WriteFrame) -> Result<(), ClientErro
     let mut lease = match inner.pool.acquire() {
         Ok(lease) => lease,
         Err(AcquireError::Closed) => return Err(ClientError::ChannelClosed),
-        // More callers at once than rings. The control queue takes the frame:
+        // More callers at once than rings. The outbound queue takes the frame:
         // each caller waits for its reply, so it holds one at most.
-        Err(AcquireError::Exhausted) => return inner.send_control(frame),
+        Err(AcquireError::Exhausted) => return inner.send_control(frame.into_bytes()),
     };
     let frame = match lease.try_send(frame) {
         Ok(()) => return Ok(()),

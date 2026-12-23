@@ -8,15 +8,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use crate::ackstore::broker::sync_task;
 use crate::config::ClientConfig;
 use crate::conn::heartbeat::heartbeat_task;
 use crate::conn::session::spawn_connection;
-use crate::consume::batcher::{ack_batcher_task, control_sender_task, nack_batcher_task};
 use crate::consume::SubscriptionHandle;
 use crate::error::ClientError;
 use crate::queue::QueueOptions;
 use crate::state::{Held, Inner};
 use crate::transport::frame::{WritePool, MAX_WRITE_PRODUCERS};
+use crate::transport::sender::sender_task;
 
 /// One entry of a batch publish: `{ subject: &[u8], payload: Bytes }`.
 pub use crate::transport::encode::BatchEntry;
@@ -129,9 +130,9 @@ impl Client {
                 cfg.write_queue_capacity
             )));
         }
-        // Heartbeat, both batchers and the control sender each hold a lease
-        // for the client's lifetime; publishes need at least one beyond them.
-        const RESERVED_LEASES: usize = 4;
+        // Heartbeat and the sender each hold a lease for the client's
+        // lifetime; publishes need at least one beyond them.
+        const RESERVED_LEASES: usize = 2;
         if cfg.max_write_producers <= RESERVED_LEASES
             || cfg.max_write_producers > MAX_WRITE_PRODUCERS
         {
@@ -150,20 +151,20 @@ impl Client {
 
         // Dedicated leases for the long-lived background tasks — carved out
         // up front so they never contend with ad-hoc publish leases.
-        let [beat_lease, ack_lease, nack_lease, control_lease]: [_; RESERVED_LEASES] =
-            std::array::from_fn(|_| {
-                pool.acquire_control()
-                    .expect("validated: max_write_producers > RESERVED_LEASES")
-            });
-        let (inner, inputs) = Inner::new(cfg, pool, ack_store);
+        let [beat_lease, sender_lease]: [_; RESERVED_LEASES] = std::array::from_fn(|_| {
+            pool.acquire_control()
+                .expect("validated: max_write_producers > RESERVED_LEASES")
+        });
+        let (inner, outbound) = Inner::new(cfg, pool, ack_store);
 
         // They run for the client's lifetime, not per session, so each keeps
         // its lease across reconnects.
         let tasks = &inner.tasks;
         tasks.spawn(heartbeat_task(Arc::clone(&inner), beat_lease));
-        tasks.spawn(ack_batcher_task(inputs.ack, Arc::clone(&inner), ack_lease));
-        tasks.spawn(nack_batcher_task(inputs.nack, Arc::clone(&inner), nack_lease));
-        tasks.spawn(control_sender_task(inputs.control, Arc::clone(&inner), control_lease));
+        tasks.spawn(sender_task(outbound, Arc::clone(&inner), sender_lease));
+        if let Some(store) = &inner.ack_store {
+            tasks.spawn(sync_task(Arc::clone(store), Arc::clone(&inner)));
+        }
 
         // Establish the first connection; background loop handles reconnects.
         if let Err(e) = spawn_connection(consumer, Arc::clone(&inner)).await {
@@ -194,9 +195,8 @@ impl Client {
     /// If a durable ackstore is configured, its buffered records are flushed
     /// and the log is closed (final fsync) before returning.
     pub fn close(&self) {
-        // Cancel the background tasks FIRST so the ack-batcher's periodic
-        // `store.sync()` can't race a spurious call against a store we're
-        // about to close, then do the final flush + close.
+        // Cancel the background tasks FIRST, so the periodic `store.sync()`
+        // does not report the store we are about to close.
         self.inner.close();
         if let Some(store) = &self.inner.ack_store {
             let flushed = store.sync().and_then(|()| store.close());
@@ -640,12 +640,7 @@ impl Client {
                 &limits,
             )
             .await?;
-        if resp.len() < 8 {
-            return Err(ClientError::InvalidConfig(
-                "broker reply shorter than expected u64 consumer_id".into(),
-            ));
-        }
-        let consumer_id = u64::from_le_bytes(resp[..8].try_into().expect("8 bytes")) as u32;
+        let consumer_id = crate::manage::number_in(&resp)? as u32;
 
         // The subject filter is applied on the subscription, not on the
         // consumer — matching how every other call site scopes delivery, and
@@ -1029,17 +1024,7 @@ impl Client {
             consumer_id,
         )
         .await?;
-        // RepOk body is 8 bytes — server packs the u64 count in place of ref_seq.
-        if resp.len() < 8 {
-            return Err(ClientError::Proto(
-                arbitro_proto::error::ProtoError::BufferTooShort {
-                    need: 8,
-                    have: resp.len() as u32,
-                },
-            ));
-        }
-        let count = u64::from_le_bytes(resp[..8].try_into().unwrap());
-        Ok(count)
+        crate::manage::number_in(&resp)
     }
 
     // ── observability ─────────────────────────────────────────────────────────
@@ -1058,20 +1043,6 @@ impl Client {
     #[inline]
     pub fn metrics_snapshot(&self) -> crate::metrics::ClientMetricsSnapshot {
         self.inner.metrics.snapshot()
-    }
-
-    /// Total deferred-ack entries currently buffered in the client-side
-    /// ack-reliability hot layer, across all consumers.
-    #[inline]
-    pub fn pending_hot_count(&self) -> u64 {
-        self.inner.ackrel.hot_count()
-    }
-
-    /// Age in milliseconds of the oldest deferred ack still buffered in
-    /// the hot layer. `0` if nothing is pending.
-    #[inline]
-    pub fn oldest_pending_age_ms(&self) -> u64 {
-        self.inner.ackrel.oldest_pending_age_ms(Inner::unix_ms())
     }
 
     // ── Cron scheduling ────────────────────────────────────────────────

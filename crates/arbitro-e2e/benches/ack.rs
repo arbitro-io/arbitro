@@ -3,11 +3,11 @@
 //! Two stages:
 //!
 //! **ack_single** — `msg.ack()` per message (fire-and-forget). Measures
-//!   receive throughput with per-message ack enqueued via the ack-batcher.
+//!   receive throughput with one ack queued per message.
 //!
 //! **ack_batch** — `msg.ack()` (fire-and-forget) for every message. The
-//!   client's internal `ack_loop` coalesces the queued acks into
-//!   `BatchAck` frames (up to 256 per frame).
+//!   client's `sender_task` puts the queued acks into `BatchAck` frames (up
+//!   to 256 per frame).
 //!
 //! Correctness check: after acks complete, the consumer's inflight must be
 //! 0 and publishing fresh messages must still deliver (no stuck pendings).

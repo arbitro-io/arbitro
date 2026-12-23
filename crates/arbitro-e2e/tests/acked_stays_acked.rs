@@ -4,7 +4,7 @@
 mod test_helper;
 use std::time::Duration;
 
-use arbitro_client_tokio::{Client, Message, SubscriptionHandle};
+use arbitro_client_tokio::{BatchEntry, Client, Message, SubscriptionHandle};
 use bytes::Bytes;
 use test_helper::{TestServer, TestServerBuilder};
 
@@ -226,6 +226,61 @@ async fn a_subscription_that_was_away_gets_what_it_missed() {
     let mut back = client.subscribe(mine, id, b"mine.b").await.unwrap();
     assert_eq!(work(&mut back).await, 50, "messages lost while it was away");
     server.shutdown().await;
+}
+
+/// The last thing many programs do: take a message, ack it and leave.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ack_right_before_leaving_counts() {
+    let mut server = TestServerBuilder::new().shard_count(1).spawn().await;
+    let client = server.connect().await;
+    let mine = stream(&client, b"mine").await;
+    let id = consumer(&client, mine, b"worker", b"", 1000).await;
+    let mut again = 0;
+    for round in 0..200u32 {
+        let mut sub = client.subscribe(mine, id, b"").await.unwrap();
+        let payload = Bytes::from(round.to_string());
+        client.publish_wait(mine, b"mine.a", payload.clone()).await.unwrap();
+        loop {
+            let m = sub.recv().await.unwrap();
+            m.ack();
+            if m.data() == payload {
+                break;
+            }
+            again += 1;
+        }
+    }
+    server.shutdown().await;
+    assert_eq!(again, 0, "acked messages came back");
+}
+
+/// Thousands are acked at once while the first one is still at work.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_ack_arrives_however_many_there_are() {
+    const MESSAGES: u32 = 20_000;
+    let mut server = TestServerBuilder::new().shard_count(1).spawn().await;
+    let client = server.connect().await;
+    let mine = stream(&client, b"mine").await;
+    let id = consumer(&client, mine, b"worker", b"", 30_000).await;
+    let mut sub = client.subscribe(mine, id, b"").await.unwrap();
+    let payload = Bytes::from_static(b"x");
+    let all: Vec<_> = (0..MESSAGES).map(|_| BatchEntry::new(b"mine.a", payload.clone())).collect();
+    client.publish_batch_wait(mine, &all).await.unwrap();
+    let mut got = Vec::new();
+    while got.len() < MESSAGES as usize {
+        assert!(sub.recv_batch(&mut got, MESSAGES as usize).await > 0);
+    }
+    got[1..].iter().for_each(Message::ack);
+
+    let mut waiting = 0;
+    for _ in 0..200 {
+        waiting = client.get_pending(id).await.unwrap();
+        if waiting == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.shutdown().await;
+    assert_eq!(waiting, 1, "acks that never arrived");
 }
 
 /// Members of a queue group with a consumer each: a message goes to one of

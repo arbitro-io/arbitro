@@ -36,8 +36,8 @@ pub fn decode_reply_to(reply_to: &[u8]) -> Option<(u32, &[u8])> {
     }
 }
 
-/// Internal command enqueued by `Message::ack()` and drained by the
-/// ack-batcher task.  Never exposed publicly.
+/// Internal command enqueued by `Message::ack()` and drained by the sender
+/// task.  Never exposed publicly.
 pub(crate) struct AckCmd {
     pub seq: u64,
     pub consumer_id: u32,
@@ -45,7 +45,7 @@ pub(crate) struct AckCmd {
 }
 
 /// Internal command enqueued by `Message::nack()` / `nack_delay()` and
-/// drained by the nack-batcher task.
+/// drained by the sender task.
 pub(crate) struct NackCmd {
     pub seq: u64,
     pub consumer_id: u32,
@@ -175,10 +175,10 @@ impl Message {
 
     /// Fire-and-forget acknowledgement.
     ///
-    /// Enqueues an `AckCmd` into the ack-batcher task. If the channel is
-    /// full or the batcher is gone, the ack is not dropped — it is
-    /// recorded in the ack-reliability hot layer and flushed by the
-    /// batcher's periodic sweep (or replayed after reconnect).
+    /// Queued, and sent in the order of the calls: dropping the subscription
+    /// or calling [`Client::close`](crate::Client::close) right after it does
+    /// not undo it. After `close` it does nothing, and the broker delivers the
+    /// message again.
     #[inline]
     pub fn ack(&self) {
         // Durable dedup: record this seq as processed so a redelivery (even
@@ -210,10 +210,10 @@ impl Message {
 
     /// Fire-and-forget negative acknowledgement (immediate requeue).
     ///
-    /// Enqueues a `NackCmd` into the nack-batcher task, which never refuses
-    /// one: the broker will requeue the message for redelivery to this
-    /// consumer. After [`Client::close`](crate::Client::close) it does
-    /// nothing, and the broker requeues what the connection held.
+    /// Queued like an [`ack`](Self::ack): the broker will requeue the message
+    /// for redelivery to this consumer. After
+    /// [`Client::close`](crate::Client::close) it does nothing, and the broker
+    /// requeues what the connection held.
     #[inline]
     pub fn nack(&self) {
         self.nack_delay(0);

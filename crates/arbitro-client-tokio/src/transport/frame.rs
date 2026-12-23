@@ -26,9 +26,8 @@
 //!
 //! Everything outbound funnels into one fan-in channel and one writer task,
 //! but not everything wants the same ring depth. Publishes are bursty and
-//! want a deep ring; the four long-lived control tasks — heartbeat, the ack
-//! and nack batchers, the control sender — send a frame at a time and would
-//! waste a deep one.
+//! want a deep ring; the two long-lived control tasks — heartbeat and the
+//! sender — send a frame at a time and would waste a deep one.
 //!
 //! [`MpscLazy`] makes that a runtime choice: depth is picked per producer at
 //! claim time and the slot array is allocated on the first claim, so an
@@ -53,10 +52,10 @@ pub const WRITE_QUEUE_CAP: usize = 4096;
 
 /// Depth of a control producer's ring, in frames.
 ///
-/// Heartbeat, the ack and nack batchers and the control sender each hold a
-/// lease for the life of the client and send one frame at a time. A deep ring
-/// would buy them nothing: if the writer task is so far behind that 64 control
-/// frames are outstanding, 4096 would only defer the same problem.
+/// Heartbeat and the sender each hold a lease for the life of the client and
+/// send one frame at a time. A deep ring would buy them nothing: if the writer
+/// task is so far behind that 64 control frames are outstanding, 4096 would
+/// only defer the same problem.
 pub const CONTROL_QUEUE_CAP: usize = 64;
 
 /// Max concurrent producers — i.e. max simultaneous `Client` clones plus the
@@ -123,19 +122,6 @@ impl WritePool {
         self.inner.acquire(self.control_depth)
     }
 
-    /// Producer slots not currently leased.
-    #[inline]
-    pub(crate) fn available(&self) -> usize {
-        self.inner.available()
-    }
-
-    /// Slots actually allocated across every ring claimed at least once —
-    /// the number that says what this client is really paying for.
-    #[inline]
-    pub(crate) fn allocated_slots(&self) -> usize {
-        self.inner.allocated_slots()
-    }
-
     /// Shut the channel down: parked producers and the writer task wake and
     /// see a closed channel.
     #[inline]
@@ -166,6 +152,13 @@ impl WriteFrame {
         let mut data = [0u8; INLINE_CAP];
         data[..bytes.len()].copy_from_slice(bytes);
         WriteFrame::Inline(data, bytes.len() as u16)
+    }
+
+    pub(crate) fn into_bytes(self) -> Bytes {
+        match self {
+            WriteFrame::Inline(..) => Bytes::copy_from_slice(self.as_slice()),
+            WriteFrame::Mono(b) | WriteFrame::PubBatch(b) => b,
+        }
     }
 
     /// Returns the wire bytes to write, regardless of variant.

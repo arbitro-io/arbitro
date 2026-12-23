@@ -10,6 +10,7 @@
 //! gate on the delivery hot path, server-cursor-driven cleanup, and log
 //! compaction.
 
+pub(crate) mod broker;
 mod compact;
 pub mod dir;
 mod format;
