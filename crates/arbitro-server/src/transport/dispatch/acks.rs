@@ -2,7 +2,6 @@
 //! acked comes again. So nobody waits for the shard to be done with it either,
 //! up to `Session::room_for_acks`.
 
-use arbitro_engine_v2::AckEntry;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::egress::ack_state::{AckBatchRespFrame, AckStateRepFrame};
 use arbitro_proto::v2::ingress::ack_frame::{AckFrame, BatchAckFrame};
@@ -11,9 +10,10 @@ use arbitro_proto::v2::ingress::ack_state::{
     ACK_STATUS_CONSUMER_UNKNOWN, ACK_STATUS_OK,
 };
 use arbitro_proto::v2::ingress::nack_frame::{BatchNackFrame, NackFrame};
+use smallvec::smallvec;
 
 use super::{shard_down, whole_of, Answer, Consumer, Reply, Request};
-use crate::shard::command::{AckCmd, NackCmd, ShardCommand};
+use crate::shard::command::{AckCmd, AckEntries, AckEntry, NackCmd, ShardCommand};
 
 /// The frame does not name the subscription: the shard looks for it.
 const UNKNOWN: u32 = 0;
@@ -32,7 +32,7 @@ async fn one_ack(request: &Request<'_>, command: fn(AckCmd) -> ShardCommand) -> 
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
         return Ok(Reply::Nothing);
     };
-    let entries = vec![entry(&consumer, f.body.ack_seq.get(), f.body.sub_id.get())];
+    let entries = smallvec![entry(&consumer, f.body.ack_seq.get(), f.body.sub_id.get())];
     let acked = command(acked(request, &consumer, entries).await?);
     hand_over(&consumer, acked).await
 }
@@ -54,7 +54,7 @@ pub(super) async fn nack(request: &Request<'_>) -> Answer {
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
         return Ok(Reply::Nothing);
     };
-    let entries = vec![entry(&consumer, f.body.nack_seq.get(), UNKNOWN)];
+    let entries = smallvec![entry(&consumer, f.body.nack_seq.get(), UNKNOWN)];
     nacked(request, &consumer, entries, 0).await
 }
 
@@ -126,7 +126,7 @@ fn entry(consumer: &Consumer<'_>, seq: u64, sub_id: u32) -> AckEntry {
 async fn acked(
     request: &Request<'_>,
     consumer: &Consumer<'_>,
-    entries: Vec<AckEntry>,
+    entries: AckEntries,
 ) -> Result<AckCmd, ErrorCode> {
     let room = request.session.room_for_acks().await.map_err(|_| ErrorCode::InternalError)?;
     Ok(AckCmd { consumer_id: consumer.id, conn_id: request.session.id, entries, room })
@@ -135,7 +135,7 @@ async fn acked(
 async fn nacked(
     request: &Request<'_>,
     consumer: &Consumer<'_>,
-    entries: Vec<AckEntry>,
+    entries: AckEntries,
     delay_ms: u32,
 ) -> Answer {
     let AckCmd { consumer_id, conn_id, entries, room } = acked(request, consumer, entries).await?;

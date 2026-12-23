@@ -7,15 +7,12 @@ use arbitro_common::name_registry::PublishRules;
 use arbitro_engine_v2::types::StreamId;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::header::entry_flag;
-use arbitro_proto::v2::ingress::batch_pub_frame::{
-    BatchPubEntryView, BatchPubFrame, MAX_BATCH_ENTRIES,
-};
+use arbitro_proto::v2::ingress::batch_pub_frame::{BatchPubFrame, MAX_BATCH_ENTRIES};
 use arbitro_proto::v2::ingress::pub_delayed_frame::PubDelayedFrame;
 use arbitro_proto::v2::ingress::pub_frame::PubFrame;
 use arbitro_proto::v2::ingress::pub_with_reply::PubWithReplyFrame;
 use arbitro_proto::wire::msg_headers::{
-    encode_extended_payload, encode_extended_payload_vec, ExtendedPayload, HeadersBlock,
-    HDR_MSG_ID,
+    encode_extended_payload, ExtendedPayload, HeadersBlock, HDR_MSG_ID,
 };
 use arbitro_store::flags::{HAS_HEADERS, HAS_REPLY_TO};
 use arbitro_store::{EntryRef, StoreError};
@@ -28,25 +25,20 @@ use crate::delayed::{stamp_now_ms, DelayedAppendError};
 use crate::shard::idempotency::{idempotency_for_stream, stored_msg_id};
 use crate::shard::router::ShardRouter;
 
-/// A payload with something put in front of it or around it. Inline up to
-/// here, so a small publish allocates nothing.
-type Wrapped = SmallVec<[u8; 256]>;
-
 /// The seq the publish got, or 0 when it has none yet (delayed).
 type Outcome = Result<u64, ErrorCode>;
 
-pub(super) fn publish(frame: &Bytes, server: &ShardRouter) -> Answer {
+pub(super) fn publish(frame: &Bytes, server: &ShardRouter, wrapped: &mut Vec<u8>) -> Answer {
     let f = PubFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;
     f.validate()?;
     let rules = rules_for(server, f.body.stream_id.get())?;
 
     let packed = f.header.entry_flags & entry_flag::HAS_HEADERS != 0;
     let msg_id = msg_id_of(f.msg_id(), f.payload(), packed);
-    let mut buf = Wrapped::new();
     // Headers the client packed are stored as they came.
     let (payload, flags) = match packed {
         true => (f.payload(), HAS_HEADERS),
-        false => with_msg_id(&mut buf, f.payload(), msg_id),
+        false => with_msg_id(wrapped, f.payload(), msg_id),
     };
     let entry = entry_ref(rules.stream, f.subject(), payload, flags);
     let ids = [msg_id];
@@ -55,25 +47,35 @@ pub(super) fn publish(frame: &Bytes, server: &ShardRouter) -> Answer {
 
 /// Stored as `[reply_len: u16 LE][reply_to][payload]`; the drain takes the
 /// reply address off before it delivers.
-pub(super) fn publish_with_reply(frame: &Bytes, server: &ShardRouter) -> Answer {
+pub(super) fn publish_with_reply(
+    frame: &Bytes,
+    server: &ShardRouter,
+    wrapped: &mut Vec<u8>,
+) -> Answer {
     let f = PubWithReplyFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;
     f.validate()?;
     let rules = rules_for(server, f.body.stream_id.get())?;
 
     let reply_to = f.reply_to();
-    let mut addressed = Wrapped::with_capacity(2 + reply_to.len() + f.payload().len());
-    addressed.extend_from_slice(&(reply_to.len() as u16).to_le_bytes());
-    addressed.extend_from_slice(reply_to);
-    addressed.extend_from_slice(f.payload());
-
-    let mut buf = Wrapped::new();
-    let (payload, flags) = with_msg_id(&mut buf, &addressed, f.msg_id());
+    wrapped.extend_from_slice(&(reply_to.len() as u16).to_le_bytes());
+    wrapped.extend_from_slice(reply_to);
+    wrapped.extend_from_slice(f.payload());
+    let addressed = wrapped.len();
+    let (payload, flags) = match f.msg_id() {
+        [] => (&wrapped[..], 0),
+        id => {
+            wrapped.resize(addressed + wrapped_len(addressed, id), 0);
+            let (addressed, all) = wrapped.split_at_mut(addressed);
+            encode_extended_payload(all, addressed, &[(HDR_MSG_ID, id)]);
+            (&all[..], HAS_HEADERS)
+        }
+    };
     let entry = entry_ref(rules.stream, f.subject(), payload, flags | HAS_REPLY_TO);
     let ids = [f.msg_id()];
     admit(server, &rules, one_or_none(&ids), || append(server, &rules, &[entry]))
 }
 
-pub(super) fn publish_batch(frame: &Bytes, server: &ShardRouter) -> Answer {
+pub(super) fn publish_batch(frame: &Bytes, server: &ShardRouter, wrapped: &mut Vec<u8>) -> Answer {
     let f = BatchPubFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;
     // B3: the iterator stops at the first entry whose lengths do not add up,
     // so a short count means a malformed frame. Checked before storing any.
@@ -85,19 +87,21 @@ pub(super) fn publish_batch(frame: &Bytes, server: &ShardRouter) -> Answer {
 
     // One flag for the whole batch: every payload was packed by the client.
     let packed = f.header.entry_flags & entry_flag::HAS_HEADERS != 0;
-    // Buffers only for a batch that carries ids the client did not pack.
-    let wrapped: Vec<Option<Vec<u8>>> = match packed || f.iter().all(|v| v.msg_id().is_empty()) {
-        true => Vec::new(),
-        false => f.iter().map(wrap_batch_entry).collect(),
-    };
+    for v in f.iter().filter(|v| !packed && !v.msg_id().is_empty()) {
+        wrap(wrapped, v.payload(), v.msg_id());
+    }
+    let mut wrapped = &wrapped[..];
     let entries: SmallVec<[EntryRef<'_>; 16]> = f
         .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let (payload, flags) = match wrapped.get(i) {
-                Some(Some(w)) => (w.as_slice(), HAS_HEADERS),
+        .map(|v| {
+            let (payload, flags) = match v.msg_id() {
                 _ if packed => (v.payload(), HAS_HEADERS),
-                _ => (v.payload(), 0),
+                [] => (v.payload(), 0),
+                id => {
+                    let own;
+                    (own, wrapped) = wrapped.split_at(wrapped_len(v.payload().len(), id));
+                    (own, HAS_HEADERS)
+                }
             };
             entry_ref(rules.stream, v.subject(), payload, flags)
         })
@@ -114,14 +118,17 @@ pub(super) fn publish_batch(frame: &Bytes, server: &ShardRouter) -> Answer {
 /// Everything is checked now, against what the stream holds now: a message
 /// accepted here is stored when it is due, however full the stream is by then.
 /// Its msg_id is taken from now.
-pub(super) fn publish_delayed(frame: &Bytes, server: &ShardRouter) -> Answer {
+pub(super) fn publish_delayed(
+    frame: &Bytes,
+    server: &ShardRouter,
+    wrapped: &mut Vec<u8>,
+) -> Answer {
     let f = PubDelayedFrame::ref_from_bytes(frame).map_err(|_| ErrorCode::BufferTooShort)?;
     f.validate()?;
     let wire_stream = f.body.stream_id.get();
     let rules = rules_for(server, wire_stream)?;
 
-    let mut buf = Wrapped::new();
-    let (payload, flags) = with_msg_id(&mut buf, f.payload(), f.msg_id());
+    let (payload, flags) = with_msg_id(wrapped, f.payload(), f.msg_id());
     let entry = entry_ref(rules.stream, f.subject(), payload, flags);
     let ids = [f.msg_id()];
     let ids = one_or_none(&ids);
@@ -230,18 +237,27 @@ fn msg_id_of<'a>(field: &'a [u8], payload: &'a [u8], packed: bool) -> &'a [u8] {
 /// The payload to store and its flag. A msg_id travels in the headers, where
 /// a restart finds it to rebuild the dedup window.
 #[inline]
-fn with_msg_id<'a>(buf: &'a mut Wrapped, payload: &'a [u8], msg_id: &[u8]) -> (&'a [u8], u8) {
+fn with_msg_id<'a>(
+    wrapped: &'a mut Vec<u8>,
+    payload: &'a [u8],
+    msg_id: &[u8],
+) -> (&'a [u8], u8) {
     if msg_id.is_empty() {
         return (payload, 0);
     }
-    let headers = [(HDR_MSG_ID, msg_id)];
-    let section = HeadersBlock::section_size(&headers);
-    buf.resize(ExtendedPayload::wire_size(payload.len(), section), 0);
-    encode_extended_payload(buf, payload, &headers);
-    (buf, HAS_HEADERS)
+    wrap(wrapped, payload, msg_id);
+    (wrapped, HAS_HEADERS)
 }
 
-fn wrap_batch_entry(v: BatchPubEntryView<'_>) -> Option<Vec<u8>> {
-    let id = v.msg_id();
-    (!id.is_empty()).then(|| encode_extended_payload_vec(v.payload(), &[(HDR_MSG_ID, id)]))
+/// Behind what is there already.
+#[inline]
+fn wrap(wrapped: &mut Vec<u8>, payload: &[u8], msg_id: &[u8]) {
+    let from = wrapped.len();
+    wrapped.resize(from + wrapped_len(payload.len(), msg_id), 0);
+    encode_extended_payload(&mut wrapped[from..], payload, &[(HDR_MSG_ID, msg_id)]);
+}
+
+#[inline]
+fn wrapped_len(payload: usize, msg_id: &[u8]) -> usize {
+    ExtendedPayload::wire_size(payload, HeadersBlock::section_size(&[(HDR_MSG_ID, msg_id)]))
 }

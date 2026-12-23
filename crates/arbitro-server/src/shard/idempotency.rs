@@ -27,10 +27,9 @@
 //!
 //! ## Memory budget
 //!
-//! Per entry: `(u32 stream_id, u64 msg_id_hash, u64 expires_at_ms)`
-//! plus HashMap overhead → ~48 B (entry + hash slot). At 10 k/s ×
-//! 60 s window = 600 k × 48 B ≈ 29 MB. `MAX_TRACKED_BYTES` is the limit
-//! per stream.
+//! An id of up to 36 bytes lies in its map slot, and takes 120 to 230 B with
+//! its wheel entry: a map is 44 to 88 % full. `MAX_TRACKED_BYTES` counts less,
+//! 64 B beside the id: it lets a stream have about 670,000 of them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,6 +41,7 @@ use arbitro_proto::error::ErrorCode;
 use arbitro_proto::validate::MAX_MSG_ID_LEN;
 use arbitro_proto::wire::msg_headers::{ExtendedPayload, HDR_MSG_ID};
 use arbitro_store::flags::HAS_HEADERS;
+use smallvec::SmallVec;
 use zerocopy::FromBytes;
 
 /// Hash a client's `msg_id` for the tracker. Equal hashes are told apart by
@@ -141,7 +141,7 @@ pub const WHEEL_BUCKETS: usize = (MAX_WINDOW_MS as usize) / (TICK_MS as usize) +
 /// break of the stream's contract.
 pub const MAX_TRACKED_BYTES: usize = 64 << 20;
 
-/// Map slot, wheel entry and Vec header an id costs beyond its own bytes.
+/// Map slot and wheel entry an id costs beyond its own bytes.
 const ENTRY_OVERHEAD_BYTES: usize = 64;
 
 #[inline]
@@ -165,7 +165,8 @@ const _: () = assert!(core::mem::size_of::<IdempotencyEntry>() == 16);
 
 struct HeldId {
     serial: u32,
-    bytes: Box<[u8]>,
+    /// In place up to the length of a UUID.
+    bytes: SmallVec<[u8; 36]>,
 }
 
 /// The message ids that a shard has seen, and a wheel that says when each may be
@@ -175,7 +176,7 @@ struct HeldId {
 /// second one is no duplicate.
 pub struct IdempotencyTracker {
     /// Random seed: the keys come from msg_ids the client chooses.
-    seen: HashMap<(StreamId, u64), Vec<HeldId>, RandomState>,
+    seen: HashMap<(StreamId, u64), SmallVec<[HeldId; 1]>, RandomState>,
     wheel: TimingWheel<IdempotencyEntry>,
     next_serial: u32,
     /// Scratch buffer, reused to avoid allocation.
@@ -225,8 +226,7 @@ impl IdempotencyTracker {
     /// M2: hash collisions between distinct ids are resolved by storing
     /// every full id that landed in the same hash slot and comparing
     /// bytes on lookup. In the common case (no collision) the slot
-    /// holds exactly one id and the cost is one Vec push + one
-    /// `[u8]::eq`.
+    /// holds exactly one id, in place.
     ///
     /// The window is clamped to `MAX_WINDOW_MS`. Repeat-records do
     /// NOT extend the existing entry's lifetime — the original

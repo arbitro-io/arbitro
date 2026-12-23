@@ -14,6 +14,7 @@ use crate::shard::worker::ActiveBinding;
 use arbitro_engine_v2::catalog::match_table::MatchTable;
 use arbitro_engine_v2::command::DeliveredEntry;
 use arbitro_engine_v2::types::*;
+use smallvec::SmallVec;
 
 /// Slots for consumers and for queues. Creation refuses an id past them.
 const SLOT_COUNT: usize = 4096;
@@ -173,6 +174,9 @@ pub(in crate::shard) type NotifyProducer =
 pub(in crate::shard) type NotifyConsumer =
     arbitro_kit::route::MpscConsumer<DrainNotification, 8192, arbitro_kit::NotifyWaiter>;
 
+/// What one cycle gave to one binding. A message or two allocate nothing.
+pub(in crate::shard) type Given = SmallVec<[DeliveredEntry; 2]>;
+
 /// Drain → command worker, applied in the order it was sent.
 pub(in crate::shard) enum DrainNotification {
     /// Given to a binding that will ack them.
@@ -181,7 +185,7 @@ pub(in crate::shard) enum DrainNotification {
         consumer_id: ConsumerId,
         queue_id: QueueId,
         place: PlaceId,
-        entries: Vec<DeliveredEntry>,
+        entries: Given,
     },
     /// Stepped over at `place`, a subject limit was in the way. Given later.
     Held { place: PlaceId, seq: u64 },

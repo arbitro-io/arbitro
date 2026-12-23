@@ -9,6 +9,7 @@ use crate::shard::shared::{DrainNotification, NotifyRing};
 use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
 use arbitro_engine_v2::command::{AckEntry, DeliveredEntry};
 use arbitro_store::{EntryRef, MemoryStore, Store};
+use smallvec::smallvec;
 use tokio::sync::{oneshot, Semaphore};
 
 const STREAM: StreamId = StreamId(1);
@@ -115,7 +116,7 @@ impl Held {
             consumer_id: CONSUMER,
             queue_id: QueueId(0),
             place: self.place,
-            entries: vec![DeliveredEntry {
+            entries: smallvec![DeliveredEntry {
                 seq: self.seq,
                 subject_hash: SUBJECT,
                 round,
@@ -197,7 +198,7 @@ fn ack_term(w: &mut CommandWorker, conn_id: u64, seq: u64) {
     w.handle_ack_term(AckCmd {
         consumer_id: CONSUMER,
         conn_id,
-        entries: vec![AckEntry {
+        entries: smallvec![AckEntry {
             stream_id: STREAM,
             seq,
             sub_id: 0,
@@ -246,7 +247,7 @@ fn a_nacked_message_is_owed_again_and_an_acked_one_is_not() {
     assert!(h.w.handle_ack(AckCmd {
         consumer_id: CONSUMER,
         conn_id: HOLDER,
-        entries: vec![h.entry(h.seq)],
+        entries: smallvec![h.entry(h.seq)],
         room: room(),
     }));
     assert_eq!(h.said(), [CREDIT]);

@@ -524,6 +524,45 @@ async fn delivery_with_headers_strips_metadata() {
     server.shutdown().await;
 }
 
+/// All that one connection publishes is prepared in the same buffer, whatever
+/// its kind and size: nothing of one message may be left in another.
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_a_connection_publishes_comes_back_as_it_was() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let create = client.create_stream(b"mixed", b"k", 0, 0, 0, 1, 0, 0, 0, 60_000);
+    let stream = TestServer::parse_id(&create.await.unwrap());
+
+    let mut sent: Vec<(Bytes, &[u8])> = Vec::new();
+    for (round, size) in [7, 100_000, 0, 300].into_iter().enumerate() {
+        let body = |n: u8| Bytes::from(vec![round as u8 * 16 + n; size + usize::from(n)]);
+        let id = |n: u8| format!("{round}-{n}").into_bytes();
+        let (one, three) = (id(1), id(3));
+        client.publish_wait_with_id(stream, b"k", &id(0), body(0)).await.unwrap();
+        let batch = [
+            BatchEntry::with_msg_id(b"k", &one, body(1)),
+            BatchEntry::new(b"k", body(2)),
+            BatchEntry::with_msg_id(b"k", &three, body(3)),
+        ];
+        client.publish_batch_wait(stream, &batch).await.unwrap();
+        client.publish_with_reply_msg_id(stream, b"k", b"back", &id(4), body(4)).await.unwrap();
+        client.publish_with_reply(stream, b"k", b"there", body(5)).await.unwrap();
+        client.publish_wait(stream, b"k", body(6)).await.unwrap();
+        sent.extend((0..4).map(|n| (body(n), &b""[..])));
+        sent.extend([(body(4), &b"back"[..]), (body(5), b"there"), (body(6), b"")]);
+    }
+
+    let create = client.create_consumer(stream, b"c", b"c", b"", 0, 1, 0, 0, 5_000, 0);
+    let consumer = TestServer::parse_id(&create.await.unwrap());
+    let mut sub = client.subscribe(stream, consumer, b"").await.unwrap();
+    let got = receive(&mut sub, sent.len()).await;
+    assert_eq!(got.len(), sent.len());
+    for (i, (got, (body, back))) in got.iter().zip(&sent).enumerate() {
+        assert!(got.data() == &body[..] && got.reply_to_raw() == *back, "message {i}");
+    }
+    server.shutdown().await;
+}
+
 /// Cross-restart with a consumer: after reboot the idempotency state is
 /// rebuilt from the journal, duplicate msg_ids are still rejected, new ones
 /// succeed, and the consumer only receives the new message (no replay of

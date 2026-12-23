@@ -2,6 +2,8 @@
 //!
 //! Level 0 — depends only on `types`.
 
+use smallvec::SmallVec;
+
 use crate::types::{BindingId, ConsumerId, QueueId, StreamId};
 
 /// One message that stopped being in flight: acked, nacked, or held by a
@@ -28,7 +30,7 @@ pub struct DeltaEvents {
     pub bindings_retired: Vec<BindingId>,
     /// One row per message the engine really matched: whoever mirrors the
     /// inflight credit gives back exactly this.
-    pub released: Vec<Released>,
+    pub released: SmallVec<[Released; 1]>,
     /// Consumers removed by `delete_consumer` or along with their stream.
     /// Their ids are recycled, so everything keyed by one has to go.
     pub consumers_removed: Vec<ConsumerId>,

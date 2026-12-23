@@ -114,6 +114,7 @@ fn release(
         bare_holders(ctx, conn_id, consumer_id, &mut holders);
     }
     let before = events.released.len();
+    events.released.reserve(entries.len());
     for entry in entries {
         if entry.sub_id != 0 {
             // (connection, subscription) is a key: no way to reach a binding

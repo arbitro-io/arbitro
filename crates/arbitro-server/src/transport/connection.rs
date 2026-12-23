@@ -25,7 +25,7 @@ use crate::common::Session;
 use crate::config::Config;
 use crate::cron::CronRegistry;
 use crate::shard::ShardRouter;
-use crate::transport::dispatch::dispatch;
+use crate::transport::dispatch::{dispatch, Scratch};
 use crate::transport::socket::{ConnReader, ConnWriter};
 use crate::transport::ConnectionRegistry;
 
@@ -153,6 +153,7 @@ struct Connection<'a> {
     reader: ConnReader,
     /// Read, and not handled yet.
     buf: BytesMut,
+    scratch: Scratch,
     service: &'a Service,
     peer: Peer<'a>,
     window: Instant,
@@ -174,6 +175,7 @@ impl<'a> Connection<'a> {
         Self {
             reader,
             buf: BytesMut::with_capacity(READ_BUFFER),
+            scratch: Scratch::new(),
             service,
             peer,
             window: now,
@@ -292,7 +294,8 @@ impl<'a> Connection<'a> {
 
     async fn handle(&mut self, frame: Bytes) -> Result<(), End> {
         let session = self.peer.session;
-        let Ok(answer) = dispatch(session, frame, self.service).await else {
+        let done = dispatch(session, frame, self.service, &mut self.scratch).await;
+        let Ok(answer) = done else {
             tracing::warn!(conn_id = session.id, "malformed frame, dropping connection");
             return Err(End::Closed);
         };

@@ -4,12 +4,12 @@
 use arbitro_engine_v2::command::DeliveredEntry;
 
 use crate::shard::place::PlaceId;
-use crate::shard::shared::{DrainNotification, DrainSnapshot, NotifyProducer};
+use crate::shard::shared::{DrainNotification, DrainSnapshot, Given, NotifyProducer};
 
 #[derive(Default)]
 pub(in crate::shard) struct Notices {
     /// Given to bindings that will ack it, by binding.
-    given: Vec<Vec<DeliveredEntry>>,
+    given: Vec<Given>,
     /// Bindings with something in `given`.
     takers: Vec<u32>,
     /// Stepped over at a place, to be given later.
@@ -23,7 +23,7 @@ impl Notices {
     pub(super) fn given(&mut self, binding: u32, entry: DeliveredEntry) {
         let i = binding as usize;
         if i >= self.given.len() {
-            self.given.resize_with(i + 1, Vec::new);
+            self.given.resize_with(i + 1, Given::new);
         }
         if self.given[i].is_empty() {
             self.takers.push(binding);

@@ -15,7 +15,7 @@ mod manage;
 mod publish;
 mod subscribe;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use arbitro_engine_v2::types::{ConsumerId, StreamId};
@@ -40,6 +40,30 @@ enum Reply {
     Done(u64),
     Frame(Bytes),
 }
+
+/// What a connection needs for every frame and does not allocate for every one.
+pub(super) struct Scratch {
+    /// The answers are cut off it. It takes the room back once they are sent.
+    answers: BytesMut,
+    /// What a publish is stored as, where that is not what came. Empty between
+    /// two frames.
+    wrapped: Vec<u8>,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        Self { answers: BytesMut::with_capacity(ANSWERS_BYTES), wrapped: Vec::new() }
+    }
+
+    fn answer(&mut self, frame: &(impl IntoBytes + Immutable)) -> Bytes {
+        self.answers.extend_from_slice(frame.as_bytes());
+        self.answers.split().freeze()
+    }
+}
+
+const ANSWERS_BYTES: usize = 4 * 1024;
+/// A large publish does not cost its connection memory for good.
+const KEPT_BYTES: usize = 64 * 1024;
 
 /// The peer does not speak this protocol. It is hung up on.
 pub(super) struct Malformed;
@@ -112,6 +136,7 @@ pub(super) async fn dispatch(
     session: &Session,
     frame: Bytes,
     service: &Service,
+    scratch: &mut Scratch,
 ) -> Result<Option<Bytes>, Malformed> {
     let (header, body) = Header::ref_from_prefix(&frame).map_err(|_| Malformed)?;
     let (action, seq) = (Action::from_u16(header.action.get()), header.seq.get());
@@ -123,15 +148,17 @@ pub(super) async fn dispatch(
             Err(ErrorCode::InvalidLength)
         }
         Some(action) if !session.may(needed(action)) => Err(ErrorCode::PermissionDenied),
-        Some(action) => carry_out(action, &request).await,
+        Some(action) => carry_out(action, &request, &mut scratch.wrapped).await,
         None => Err(ErrorCode::UnknownAction),
     };
+    scratch.wrapped.clear();
+    scratch.wrapped.shrink_to(KEPT_BYTES);
     Ok(match answer {
         Ok(Reply::Nothing) => None,
-        Ok(Reply::Done(reference)) => Some(whole_of(&RepOkFrame::new(seq, reference))),
+        Ok(Reply::Done(reference)) => Some(scratch.answer(&RepOkFrame::new(seq, reference))),
         Ok(Reply::Frame(frame)) => Some(frame),
         Err(code) => {
-            let error = whole_of(&RepErrFrame::new(seq, seq, code.as_u16()));
+            let error = scratch.answer(&RepErrFrame::new(seq, seq, code.as_u16()));
             if matches!(code, ErrorCode::UnknownAction | ErrorCode::Unimplemented) {
                 session.send(error);
                 return Err(Malformed);
@@ -183,13 +210,13 @@ fn needed(action: Action) -> Option<Permission> {
     }
 }
 
-async fn carry_out(action: Action, request: &Request<'_>) -> Answer {
+async fn carry_out(action: Action, request: &Request<'_>, wrapped: &mut Vec<u8>) -> Answer {
     let (frame, router) = (request.frame, request.router());
     match action {
-        Action::Publish => publish::publish(frame, router),
-        Action::PublishBatch => publish::publish_batch(frame, router),
-        Action::PublishWithReply => publish::publish_with_reply(frame, router),
-        Action::PublishDelayed => publish::publish_delayed(frame, router),
+        Action::Publish => publish::publish(frame, router, wrapped),
+        Action::PublishBatch => publish::publish_batch(frame, router, wrapped),
+        Action::PublishWithReply => publish::publish_with_reply(frame, router, wrapped),
+        Action::PublishDelayed => publish::publish_delayed(frame, router, wrapped),
 
         Action::Ack => acks::ack(request).await,
         Action::AckTerm => acks::ack_term(request).await,

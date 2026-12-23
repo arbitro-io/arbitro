@@ -7,6 +7,7 @@ use arbitro_engine_v2::types::*;
 use arbitro_engine_v2::ConsumerStateSnapshot;
 use arbitro_proto::config::RetentionPolicy;
 
+use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
 use crate::common::session::AckRoom;
@@ -71,11 +72,14 @@ pub enum ShardCommand {
 
 // ── Hot path commands ───────────────────────────────────────────────────────
 
+/// One is the usual number, and allocates nothing.
+pub type AckEntries = SmallVec<[AckEntry; 1]>;
+
 /// Acknowledge messages. Uses engine's AckEntry (stream_id + seq).
 pub struct AckCmd {
     pub consumer_id: ConsumerId,
     pub conn_id: u64,
-    pub entries: Vec<AckEntry>,
+    pub entries: AckEntries,
     pub room: AckRoom,
 }
 
@@ -83,7 +87,7 @@ pub struct AckCmd {
 pub struct NackCmd {
     pub consumer_id: ConsumerId,
     pub conn_id: u64,
-    pub entries: Vec<AckEntry>,
+    pub entries: AckEntries,
     /// Delay in ms before redelivery. 0 = at once.
     pub delay_ms: u32,
     pub room: AckRoom,
