@@ -52,6 +52,7 @@ pub(crate) mod manage;
 pub(crate) mod publish;
 pub(crate) mod state;
 pub(crate) mod transport;
+pub(crate) mod unique;
 
 #[doc(hidden)]
 pub mod bench_helpers {

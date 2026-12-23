@@ -34,6 +34,30 @@ pub fn free_addr() -> String {
     listener.local_addr().unwrap().to_string()
 }
 
+/// Waits until `holds`, and no longer than it takes.
+#[allow(dead_code)]
+pub async fn eventually(what: &str, holds: impl Fn() -> bool) {
+    let waiting = async {
+        while !holds() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let held = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+    assert!(held.is_ok(), "not within 10 s: {what}");
+}
+
+/// Runs `test` of this binary again as a process of its own, which finds
+/// `vars` in its environment.
+#[allow(dead_code)]
+pub async fn in_another_process(test: &str, vars: &[(&str, &str)]) {
+    let mut again = tokio::process::Command::new(std::env::current_exe().unwrap());
+    again.args(["--exact", test, "--nocapture"]).envs(vars.iter().copied()).kill_on_drop(true);
+    let ran = tokio::time::timeout(Duration::from_secs(30), again.output()).await;
+    let ran = ran.expect("the other process ends").unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "the other process {vars:?}: {said}");
+}
+
 /// The whole answer to one HTTP GET, sent with `extra` header lines.
 #[allow(dead_code)]
 pub async fn http_get(addr: &str, path: &str, extra: &str) -> String {

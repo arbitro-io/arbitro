@@ -213,33 +213,37 @@ The service pattern uses:
 
 Client-side workflow pipelines over Arbitro streams. The broker has no workflow-specific code -- everything uses streams, consumer groups, and idempotent publish.
 
+Start the same workflow in as many processes as you like: they share its tasks, and an instance goes on in another one when its process dies. A handler runs at least once for each step, so it has to stand being called again.
+
 ### WorkflowBuilder API
+
+One of `trigger` and `source` is required.
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `trigger` | `(subject: &[u8]) -> Self` | Subject pattern that triggers new instances. |
 | `trigger_stream` | `(stream_id: u32) -> Self` | Auto-subscribe to this stream for the trigger subject. |
-| `trigger_with_id` | `(client, id: &[u8], context: &[u8]) -> Result` | Trigger with an explicit instance ID (dedup-safe). |
 | `source` | `(stream_name: &[u8], subject: &[u8]) -> Self` | External stream as event source for triggers. |
 | `step` | `(name: &[u8], handler) -> Self` | Append a processing step. |
-| `suspend_step` | `(name: &[u8], timeout_ms: u64, run, on_resume) -> Self` | Step that can suspend (park) and wait for external resume. |
-| `on_timeout` | `(handler) -> Self` | Timeout handler for the preceding suspend step. |
-| `compensate` | `(name: &[u8], handler) -> Self` | Rollback handler for the most recently added step. Runs in reverse on permanent failure. |
-| `max_retries` | `(n: u8) -> Self` | Attempts before DLQ (default: 3). |
+| `suspend_step` | `(name: &[u8], timeout_ms: u64, run, on_resume) -> Self` | Step that can suspend (park) and wait for external resume. `0` waits for ever. |
+| `on_timeout` | `(handler) -> Self` | Timeout handler for the preceding suspend step. Without one, a timeout counts as a permanent failure. |
+| `compensate` | `(step_name: &[u8], handler) -> Self` | Rollback handler for the step of that name. When a later step fails for good they run one at a time, the last step first. |
+| `max_retries` | `(n: u8) -> Self` | How often a failing handler is called again before its task goes to the dead letters (default: 3). |
 | `max_context_size` | `(bytes: usize) -> Self` | Max context payload in bytes (default: 256 KB). |
-| `ack_wait_ms` | `(ms: u32) -> Self` | Ack timeout for failover (default: 30000). |
-| `max_inflight` | `(n: u16) -> Self` | Concurrent tasks per worker (default: 10). |
-| `start` | `() -> Result<WorkflowHandle>` | Register streams, consumer, and spawn processing loop. |
+| `ack_wait_ms` | `(ms: u32) -> Self` | How long a handler may take before another worker gets its task too (default: 30000). |
+| `max_inflight` | `(n: u16) -> Self` | Tasks handled at once, by all workers together (default: 10). |
+| `start` | `() -> Result<WorkflowHandle>` | Open the streams, join the workers and take tasks. |
 
 ### WorkflowHandle API
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
-| `trigger` | `(&self, client, context: &[u8]) -> Result<u32>` | Trigger a new workflow instance. Returns the instance ID. |
-| `trigger_with_id` | `(&self, client, id: &[u8], context: &[u8]) -> Result<()>` | Trigger with an explicit instance ID. |
-| `resume` | `(&self, client, instance_id: &[u8], payload: &[u8]) -> Result<()>` | Resume a suspended workflow instance. |
-| `cancel` | `(&self, client, instance_id: &[u8]) -> Result<()>` | Cancel a running or suspended workflow instance. |
-| `stop` | `(&self)` | Cancel the processing loop. |
+| `trigger` | `(&self, client, context: &[u8]) -> Result<String>` | Trigger a new workflow instance. Returns the instance ID, unique in all processes. |
+| `trigger_with_id` | `(&self, client, instance_id: &str, context: &[u8]) -> Result<()>` | Trigger with an instance ID of your own. Within five minutes the same ID again is `IdempotencyDuplicate`. |
+| `resume` | `(&self, client, instance_id: &str, event: &[u8]) -> Result<()>` | Resume a suspended workflow instance. |
+| `cancel` | `(&self, client, instance_id: &str) -> Result<()>` | Cancel a suspended workflow instance. One that is running goes on. |
+| `stop` | `(&self)` | Take no more tasks. Dropping the handle does the same. |
+| `stopped` | `async (&self)` | Resolves when the last running handler is done. Wait for it before you close the client. |
 | `task_stream_id` | `(&self) -> u32` | Internal task stream ID. |
 | `dlq_stream_id` | `(&self) -> u32` | Dead letter queue stream ID. |
 | `name` | `(&self) -> &[u8]` | Workflow name. |
@@ -247,15 +251,15 @@ Client-side workflow pipelines over Arbitro streams. The broker has no workflow-
 ### Basic Example
 
 ```rust
-use arbitro_client_tokio::{Client, StepResult, StepContext};
+use arbitro_client_tokio::{Client, ClientConfig, StepContext, StepResult, StreamBuilder};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::connect(b"127.0.0.1:9898").await?;
+    let cfg = ClientConfig { addr: "127.0.0.1:9898".into(), ..ClientConfig::default() };
+    let client = Client::connect(cfg).await?;
 
-    let orders_stream_id = client
-        .create_stream(b"ORDERS", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
-        .await?;
+    let orders_stream_id =
+        StreamBuilder::new(b"ORDERS").filter(b"orders.>").create(&client).await?;
 
     let wf = client.workflow(b"order-process")
         .trigger(b"orders.created")
@@ -289,7 +293,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let instance_id = wf.trigger(&client, b"order-123-payload").await?;
     println!("started instance {instance_id}");
 
+    tokio::signal::ctrl_c().await?;
     wf.stop();
+    wf.stopped().await;
     Ok(())
 }
 ```

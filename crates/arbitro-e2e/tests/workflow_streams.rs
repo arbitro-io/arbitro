@@ -341,9 +341,6 @@ async fn workflow_worker_disconnect_redelivers() {
     client1.close();
     drop(client1);
 
-    // Wait for the ack_wait timeout to expire so the server redelivers.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-
     // Client 2: connect, register the same workflow, pick up the redelivered task.
     let client2 = server.connect().await;
     let completed = Arc::new(AtomicBool::new(false));
@@ -401,16 +398,15 @@ async fn workflow_step_timeout_redelivers() {
     let handle = client
         .workflow(b"timeout-test")
         .trigger(b"timeout.start")
-        .ack_wait_ms(1000) // 1 second timeout
+        .ack_wait_ms(300)
         .step(b"maybe-slow", move |_ctx: StepContext| {
             let att = attempts_clone.clone();
             let flag = completed_flag.clone();
             async move {
                 let n = att.fetch_add(1, Ordering::SeqCst) + 1;
                 if n == 1 {
-                    // First attempt: sleep longer than ack_wait (5s > 1s).
-                    // The broker will auto-nack after 1s and redeliver.
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    // Longer than ack_wait: the broker redelivers meanwhile.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     // Even if we return Ok here, the message was already
                     // redelivered — the ack will be a no-op or ignored.
                     Ok(StepResult {
@@ -886,11 +882,8 @@ async fn workflow_trigger_returns_string_id() {
         returned_id, handler_id,
         "trigger() return value must match ctx.instance_id in handler"
     );
-    // Auto-generated IDs are numeric strings (from AtomicU32).
-    assert!(
-        returned_id.parse::<u32>().is_ok(),
-        "auto-generated ID must be a numeric string, got: {returned_id}"
-    );
+    let another = handle.trigger(&client, b"data").await.expect("trigger");
+    assert_ne!(returned_id, another);
 
     handle.stop();
     server.shutdown().await;
@@ -1318,7 +1311,7 @@ async fn workflow_suspend_resume_before_timeout() {
             |_ctx: StepContext| async move {
                 Ok(StepOutcome::Suspend {
                     state: b"s".to_vec(),
-                    timeout_ms: 2000,
+                    timeout_ms: 1000,
                 })
             },
             move |_rctx: ResumeContext| {
@@ -1356,8 +1349,8 @@ async fn workflow_suspend_resume_before_timeout() {
     .await
     .expect("on_resume did not fire");
 
-    // Wait a bit more to see if timeout fires (it shouldn't).
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Past the timeout, which must not fire.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(
         !timed_out.load(Ordering::Acquire),
         "timeout should NOT fire after successful resume"
@@ -1514,7 +1507,7 @@ async fn workflow_cancel_removes_suspended() {
         .trigger(b"cancel-basic.>")
         .suspend_step(
             b"wait",
-            2000, // 2s timeout
+            1000,
             |_ctx: StepContext| async move {
                 Ok(StepOutcome::Suspend {
                     state: b"parked".to_vec(),
@@ -1544,13 +1537,13 @@ async fn workflow_cancel_removes_suspended() {
         .trigger_with_id(&client, "cancel_1", b"")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Cancel while suspended.
     handle.cancel(&client, "cancel_1").await.unwrap();
 
     // Wait past the original timeout window.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
 
     assert!(
         !timed_out.load(Ordering::Acquire),
@@ -1716,7 +1709,7 @@ async fn workflow_cancel_running_instance() {
         .workflow(b"cancel-run")
         .trigger(b"cancel-run.>")
         .step(b"slow", |_ctx: StepContext| async move {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
             Ok(StepResult {
                 context: b"done".to_vec(),
             })
@@ -2713,9 +2706,9 @@ async fn workflow_max_retries_stops_and_compensates() {
         .await
         .expect("trigger workflow");
 
-    // Long enough for MAX_RETRIES + 1 attempts at a 500ms ack_wait, and long
-    // enough for an unbounded loop to overshoot the ceiling visibly.
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    test_helper::eventually("compensated", || compensated.load(Ordering::Acquire)).await;
+    // Long enough for one attempt too many.
+    tokio::time::sleep(Duration::from_millis(800)).await;
 
     let seen = attempts.load(Ordering::SeqCst);
     let ceiling = u32::from(MAX_RETRIES) + 1;

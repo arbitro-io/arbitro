@@ -55,6 +55,36 @@ oldest messages. Check the limits of your streams before you upgrade.
 - A cron that is refused, deleted or created again no longer uses up a place of
   its connection's quota.
 
+### Behaviour change — workflows of the Rust client
+
+A workflow lost or repeated work whenever its process died, was started twice
+or was restarted. It is rebuilt, and its messages keep their format:
+
+- Two processes gave their instances the same ids, so the broker took the second
+  one for a duplicate and dropped it. Ids are now unique, and
+  `WorkflowHandle::trigger` returns a `String`.
+- All workers of a workflow share its tasks, and take over from one that died.
+  `max_inflight` is now for **all of them together**, not for each.
+- An instance that waits survives a restart, and its timeout is kept by the
+  broker. Any worker can resume it, also one that was started later.
+- A handler that panics is called again like one that returns an error. After
+  `max_retries` the task goes to the dead letters, and the compensations run one
+  at a time, the last step first.
+- A timeout without `on_timeout` is a dead letter. The instance just stopped.
+- A source is enough to start a workflow; `trigger` is no longer required.
+- `WorkflowHandle::stopped()` waits for the handlers that still run.
+
+### Behaviour change — acks of the Rust client
+
+- Acks, nacks and all other frames leave in the order of the calls. An
+  unsubscribe could overtake the last acks, and their messages came back.
+- With more than 4,096 acks waiting, the rest was put aside and thousands never
+  left. There is one queue now, without a limit.
+- Removed with it: `ClientConfig::ack_queue_capacity` and `ack_pending_ttl`,
+  `Client::pending_hot_count` and `oldest_pending_age_ms`, and the metrics
+  `acks_deferred`, `acks_expired`, `acks_confirmed` and
+  `suspicious_seq_over_high`.
+
 ### Fixed — TLS
 
 - A program with both the broker's and the client's TLS panicked at the first
@@ -87,6 +117,10 @@ oldest messages. Check the limits of your streams before you upgrade.
   confirmed, and what a shard notes down about a new stream was not synced.
 - A `shards.toml` that a power cut left empty was taken for a new data
   directory. The broker now says that it is damaged, and does not start.
+- A client that published faster than it read the answers was cut off, and what
+  it had sent by then was lost. It now has to wait, and is not cut off.
+- A stream could have 6,250 delayed messages waiting, now 125,000. The whole
+  broker could have 100,000, now 500,000. Together they take up to 256 MB.
 
 ### Fixed — clusters
 
@@ -103,7 +137,7 @@ oldest messages. Check the limits of your streams before you upgrade.
 
 - One full subscription stopped the whole connection: replies, pongs and every
   other subscription waited behind it.
-- Acks and nacks were dropped when their queue was full or closing.
+- Acks and nacks were dropped while the client was closing.
 - A reconnect lost the subscriptions past the 64th, and the crons.
 - `publish_batch_wait` returned after the first chunk of a large batch.
 - Requests and dials have deadlines.
@@ -117,10 +151,6 @@ oldest messages. Check the limits of your streams before you upgrade.
 - A connection no longer waits for each ack to be carried out: batches went from
   0.9 to 4.4 million acks a second. What it sends next may overtake an ack: a
   publish right after one can still find a full `work_queue` stream full.
-- A client that published faster than it read the answers was cut off, and what
-  it had sent by then was lost. It now has to wait, and is not cut off.
-- A stream could have 6,250 delayed messages waiting, now 125,000. The whole
-  broker could have 100,000, now 500,000. Together they take up to 256 MB.
 - Purging 5,000 messages on disk went from 10.8 s to 1.3 ms.
 - A full segment is synced and indexed in the background. Publishers waited for
   it, 50 ms for every 64 MB: batches to disk went from 2.4 to 3.4 million
