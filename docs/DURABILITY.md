@@ -23,7 +23,10 @@ publish frame, so publish in batches when you use it.
 
 A record cut in half by a crash is dropped when the broker starts; the ones
 before it are kept. If the metadata log or a journal cannot be read at all, the
-broker refuses to start: it does not come up empty and accept publishes.
+broker refuses to start: it does not come up empty and accept publishes. Neither
+does it start when the record of a stream or a consumer is broken and others
+follow: those would get the messages and the progress of the one before them.
+[Restore](./BACKUP.md#restore) a backup then.
 
 ## What the broker deletes
 

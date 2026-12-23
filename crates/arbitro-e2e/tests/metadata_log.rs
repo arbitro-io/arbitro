@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use arbitro_client_tokio::Client;
+use arbitro_server::{ArbitroServer, Config};
 use test_helper::{TestServer, TestServerBuilder};
 
 async fn start(dir: &Path) -> TestServer {
@@ -125,6 +126,47 @@ fn records(log: &[u8]) -> Vec<&[u8]> {
         rest = after;
     }
     records
+}
+
+/// Without the second stream the third took its id, and lost its own messages.
+/// A consumer's progress is no reason not to start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_stream_before_others_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = start(dir.path()).await;
+    let client = server.connect().await;
+    let one = create(&client, "one").await;
+    client.publish_wait(one, b"one.a", "acked".into()).await.unwrap();
+    let consumer = worker(&client, one).await;
+    assert_eq!(take(&client, one, consumer).await, ["acked"]);
+    server.shutdown().await;
+    let mut server = start(dir.path()).await;
+    let client = server.connect().await;
+    create(&client, "two").await;
+    create(&client, "three").await;
+    server.shutdown().await;
+
+    let path = dir.path().join("metadata.log");
+    let whole = std::fs::read(&path).unwrap();
+    let break_the_last = |is_it: fn(u8) -> bool| {
+        let all = records(&whole);
+        let nth = all[..all.len() - 1].iter().rposition(|record| is_it(record[8])).unwrap();
+        let end: usize = all[..=nth].iter().map(|record| record.len()).sum();
+        let mut log = whole.clone();
+        log[end - 1] ^= 1;
+        std::fs::write(&path, &log).unwrap();
+    };
+    break_the_last(|kind| matches!(kind, 5 | 6));
+    let mut server = start(dir.path()).await;
+    assert_eq!(names(&server.connect().await).await, ["one", "three", "two"]);
+    server.shutdown().await;
+
+    break_the_last(|kind| kind == 1);
+    let config = Config::default().listen_addr("127.0.0.1:0").shard_count(2);
+    let again = ArbitroServer::new(config.data_dir(dir.path().to_str().unwrap())).run();
+    let started = tokio::time::timeout(Duration::from_secs(5), again).await;
+    let why = started.expect("it started").expect_err("it started and ended");
+    assert_eq!(why.kind(), std::io::ErrorKind::InvalidData, "{why}");
 }
 
 /// Progress is written for ever, and every start reads all of it. What does

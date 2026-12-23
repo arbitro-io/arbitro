@@ -51,10 +51,11 @@ impl CommandLog {
         self.end
     }
 
-    /// Everything that was written, from the start.
-    pub fn commands(&self) -> io::Result<Commands> {
+    /// Everything that was written, from the start. `spare`: nothing after this
+    /// command goes by it.
+    pub fn commands(&self, spare: fn(&[u8]) -> bool) -> io::Result<Commands> {
         let file = BufReader::new(File::open(&self.path)?);
-        Ok(Commands { file, payload: Vec::new(), at: 0, end: 0 })
+        Ok(Commands { file, spare, payload: Vec::new(), at: 0, end: 0, missing: None })
     }
 
     /// Drop what is behind `end`, where [`Commands`] made no sense any more: a
@@ -143,13 +144,17 @@ fn framed(commands: &[Vec<u8>]) -> io::Result<Vec<u8>> {
 /// The commands of a log, in the order they were written.
 pub struct Commands {
     file: BufReader<File>,
+    spare: fn(&[u8]) -> bool,
     payload: Vec<u8>,
     at: u64,
     end: u64,
+    /// Where a broken one ends that is not spare.
+    missing: Option<u64>,
 }
 
 impl Commands {
-    /// `None` at the end, or where the file makes no sense any more.
+    /// `None` at the end, or where the file makes no sense any more. An error
+    /// when one is missing before others.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> io::Result<Option<&[u8]>> {
         loop {
@@ -178,6 +183,13 @@ impl Commands {
                 break;
             }
             tracing::error!(at = self.at, "a command of the metadata log is broken, skipping it");
+            if !(self.spare)(&self.payload) {
+                self.missing.get_or_insert(self.at);
+            }
+        }
+        if let Some(at) = self.missing {
+            let why = format!("the command before byte {at} is broken, and the next ones need it");
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
         self.end = self.at;
         Ok(Some(&self.payload))
@@ -216,7 +228,7 @@ mod tests {
     /// Open it as a start of the broker does.
     fn read(dir: &Path) -> (CommandLog, Vec<Vec<u8>>) {
         let mut log = open(dir);
-        let (mut commands, mut all) = (log.commands().unwrap(), Vec::new());
+        let (mut commands, mut all) = (log.commands(|_| true).unwrap(), Vec::new());
         while let Some(command) = commands.next().unwrap() {
             all.push(command.to_vec());
         }
@@ -259,6 +271,10 @@ mod tests {
         bytes[8 + 3 + 8] ^= 1;
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(read(dir.path()).1, commands(&["one", "three"]));
+        // Unless the next ones go by it.
+        let mut all = open(dir.path()).commands(|_| false).unwrap();
+        assert_eq!(all.next().unwrap(), Some(&b"one"[..]));
+        assert_eq!(all.next().unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

@@ -27,6 +27,11 @@ pub(super) enum Record {
     Progress { consumer: ConsumerId, slice: Slice, done: Done },
 }
 
+/// All it costs when it is broken is that some messages come twice.
+pub(super) fn is_progress(command: &[u8]) -> bool {
+    matches!(command.first(), Some(&(CMD_CURSOR_UPDATE | CMD_CONSUMER_PROGRESS)))
+}
+
 /// `None`: broken, or of a kind only a newer broker knows.
 pub(super) fn read(command: &[u8]) -> Option<Record> {
     let view = MetadataCommandView::new(command)?;

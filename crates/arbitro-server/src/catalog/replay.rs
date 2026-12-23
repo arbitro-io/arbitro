@@ -11,11 +11,11 @@ use crate::shard::ShardRouter;
 
 /// Bring back what the log at `path` says and go on writing it.
 ///
-/// An error stops the start: without its streams a broker would hand their
-/// ids, and what is stored under them, to new ones.
+/// An error stops the start: without one of its streams a broker would hand the
+/// id, and what is stored under it, to the next one.
 pub(crate) async fn run(router: &ShardRouter, path: &Path, policy: FsyncPolicy) -> io::Result<()> {
     let mut file = CommandLog::open_with_policy(path, policy)?;
-    let mut commands = file.commands()?;
+    let mut commands = file.commands(records::is_progress)?;
     let mut log = router.catalog().lock().await;
     while let Some(command) = commands.next()? {
         if let Err(why) = restore(router, &mut log, command).await {
