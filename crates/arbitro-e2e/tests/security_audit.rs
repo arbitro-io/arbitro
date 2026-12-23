@@ -443,12 +443,16 @@ async fn http_status(addr: &str, path: &str, extra: &str) -> String {
 /// authentication for every client connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn metrics_require_the_brokers_credentials() {
-    let port = |_| std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-    let (broker, metrics) = (port(0), port(1));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let broker = listener.local_addr().expect("local addr").to_string();
+    // The server opens the metrics port itself, so this one is picked and let go.
+    let metrics = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     let mut config = arbitro_server::Config::default().listen_addr(broker);
     config.auth_token = Some("s3cret".into());
     config.metrics_listen = Some(metrics.clone());
-    let running = tokio::spawn(arbitro_server::ArbitroServer::new(config).run());
+    let mut server = arbitro_server::ArbitroServer::new(config);
+    server.set_listener(listener);
+    let running = tokio::spawn(server.run());
 
     let anonymous = http_status(&metrics, "/metrics", "").await;
     assert!(anonymous.contains("401"), "/metrics answered without credentials: {anonymous}");
