@@ -69,6 +69,8 @@ x509-parser       = { version = "0.16", optional = true }
 [dev-dependencies]
 # Ephemeral test certificates for the cluster mTLS / identity-binding tests.
 rcgen    = "0.13"
+# A disk that refuses a sync, for the tests of `ARBITRO_FSYNC_POLICY`.
+libc     = "0.2"
 tempfile = { workspace = true }
 
 # Benches removed: they were strategy comparisons used during
