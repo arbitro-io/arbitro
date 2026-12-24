@@ -60,6 +60,12 @@ impl OpenSeqs {
         }
     }
 
+    pub(super) fn forget_before(&mut self, seq: u64) {
+        while let Some(first) = self.first().filter(|&first| first < seq) {
+            self.remove(first);
+        }
+    }
+
     fn remove_among(&mut self, seq: u64) {
         let Ok(i) = self.position(seq) else {
             return;

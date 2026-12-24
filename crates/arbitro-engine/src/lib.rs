@@ -518,6 +518,18 @@ mod engine_tests {
         (engine, binding_id)
     }
 
+    /// Whoever counts the credit counted two, and there will be one ack.
+    #[test]
+    fn a_second_copy_gives_its_credit_back_at_once() {
+        let (mut engine, binding_id) = one_in_flight();
+        let entries = [command::DeliveredEntry { seq: 7, subject_hash: 0xABC, round: 2 }];
+        let again = command::Command::Delivered { stream_id: StreamId(1), binding_id, entries: &entries };
+        let events = engine.execute(&again);
+        assert_eq!(events.released.iter().map(|r| (r.binding_id, r.seq)).collect::<Vec<_>>(), [(binding_id, 7)]);
+        assert_eq!(engine.consumer_inflight(ConsumerId(1)), 1);
+        assert!(engine.ctx().catalog.binding(binding_id).unwrap().is_pending_since(7, 1));
+    }
+
     #[test]
     fn subscribing_again_gives_back_what_the_old_binding_held() {
         let (mut engine, old) = one_in_flight();

@@ -1,10 +1,9 @@
 use super::*;
-use crate::shard::place::filters;
-use arbitro_engine_v2::types::{ConsumerId, QueueId};
+use crate::shard::place::{admits, filters};
+use arbitro_engine_v2::types::QueueId;
 
-/// Lines.
-const A: u32 = 1;
-const B: u32 = 2;
+const A: Line = (ConnectionId(1), ConsumerId(1));
+const B: Line = (ConnectionId(2), ConsumerId(1));
 const GROUP: Addressee = Addressee::Queue(QueueId(1));
 const ALONE: Addressee = Addressee::Consumer(ConsumerId(1));
 
@@ -119,11 +118,16 @@ fn a_late_subscription_gets_only_what_no_other_was_given() {
 #[test]
 fn one_socket_is_sent_one_copy() {
     let mut p = Positions::default();
-    let defs = [place(0, ALONE, "", 20), place(1, ALONE, "a", 1)];
+    let defs = [place(0, ALONE, "", 1), place(1, ALONE, "a", 1)];
     p.sync(&defs, &[(0, A), (1, A)]);
+    plan(&mut p, &[]);
+    p.stop(1, 5);
+    p.advance(Walk::Tail, 20, &[]);
     assert!(p.covered(1, 1, 5, b"a"));
     p.sync(&defs, &[(0, B), (1, A)]);
     assert!(!p.covered(1, 2, 5, b"a"));
+    p.sync(&defs, &[(0, A), (1, A)]);
+    assert!(!p.covered(1, 3, 5, b"a"), "from 20 on it is this socket again");
 }
 
 /// What `covered` says, asked of every place there is.
@@ -135,7 +139,8 @@ fn covered_by_any(p: &Positions, slot: u32, seq: u64, subject: &[u8]) -> bool {
     let mut seen = kin
         .filter(|k| k.def.id != me.def.id && k.passed(seq, p.tail) && k.def.origin <= seq)
         .filter(|k| admits(&k.def.filters, subject));
-    seen.any(|k| anyone || (!missed && !me.is_alone() && k.shared_line == me.shared_line))
+    let sent = |k: &Position| k.line == me.line && k.def.joined.max(k.line_from) <= seq;
+    seen.any(|k| anyone || (!missed && !me.is_alone() && sent(k)))
 }
 
 #[test]
@@ -161,7 +166,8 @@ fn asking_the_family_is_asking_each_of_them() {
             def.id.birth = birth - below(2).min(birth - 1);
             (def.origin, def.joined) = (1 + u64::from(below(4)), u64::from(below(16)));
             def.acks = below(4) > 0;
-            readers.extend((below(4) > 0).then(|| (slot, who * 3 + below(3))));
+            let line = (ConnectionId(u64::from(below(3))), ConsumerId(who));
+            readers.extend((below(4) > 0).then_some((slot, line)));
             defs.push(def);
         }
         p.sync(&defs, &readers);
@@ -183,8 +189,10 @@ fn asking_the_family_is_asking_each_of_them() {
 #[test]
 fn a_family_is_asked_once_for_each_line() {
     let mut p = Positions::default();
-    let defs: Vec<_> = (0..100).map(|slot| place(slot, GROUP, &format!("s.{slot}"), 1)).collect();
-    p.sync(&defs, &(0..100).map(|slot| (slot, slot % 2)).collect::<Vec<_>>());
+    let defs: Vec<_> = (0..100).map(|slot| place(slot, GROUP, &format!("s.{slot}"), 2)).collect();
+    let readers: Vec<_> = (0..100).map(|slot| (slot, [A, B][slot as usize % 2])).collect();
+    // Whatever reads when, each snapshot starts over.
+    (0..3).for_each(|_| p.sync(&defs, &readers));
     defs.iter().for_each(|def| p.owe(def.id, 1));
     let asked = std::cell::Cell::new(0);
     let no_room = |_| {

@@ -19,6 +19,9 @@ pub(super) enum After {
     Acked,
     GiveAgain,
     GiveLater { at_ms: u64 },
+    /// Another copy of it still is: a subscription that takes over from two
+    /// that are gone may be given the one of each.
+    StillInFlight,
 }
 
 impl CommandWorker {
@@ -44,7 +47,7 @@ impl CommandWorker {
             DrainNotification::Held { place, seq } => {
                 self.ledger.given(place, std::iter::once(seq));
             }
-            DrainNotification::Done { place, seq } => self.ledger.finish(place, seq),
+            DrainNotification::Done { place, seq } => self.ledger.let_go(place, seq),
             DrainNotification::ConnectionDead(conn) => {
                 let events = self.engine.mark_connection_dead(conn);
                 self.apply(&events, After::GiveAgain);
@@ -58,7 +61,6 @@ impl CommandWorker {
         let Some(b) = self.engine.ctx().catalog.binding(binding) else {
             return;
         };
-        debug_assert!(!entries.iter().any(|e| b.is_pending(e.seq)), "given twice");
         let stream_id = b.stream_id;
         let ack_wait_ms = self.engine.consumer(b.consumer_id).map_or(0, |c| c.ack_wait_ms);
         let events = self.engine.execute(&Command::Delivered {
@@ -66,7 +68,7 @@ impl CommandWorker {
             binding_id: binding,
             entries,
         });
-        debug_assert!(events.is_empty());
+        self.apply(&events, After::StillInFlight);
         if ack_wait_ms == 0 {
             return;
         }
@@ -139,6 +141,7 @@ impl CommandWorker {
                 After::Acked => self.ledger.finish(place, seq),
                 After::GiveAgain => self.outbox.push(DrainEvent::Owed { place, seq }),
                 After::GiveLater { at_ms } => self.owe_at(place, seq, at_ms),
+                After::StillInFlight => {}
             }
         }
     }

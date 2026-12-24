@@ -70,6 +70,12 @@ What the drain gave is reported to the ledger, which keeps the seqs that are
 still open. An ack closes one. A nack, a lost connection or the end of
 `ack_wait` sends it back to the drain, to be given again before anything new.
 
+What nobody acked before its subscription went away stays with its place. In a
+group, any other member takes it over once it has read as far itself. In fanout,
+only a subscription that had no copy of its own does: what another instance left
+waits for it to come back with the same filters. The place is kept until nothing
+is open there. A message can come twice that way.
+
 How far each place got is written to the metadata log every 500 ms, together
 with what was still open. After a restart only that is given again.
 

@@ -17,7 +17,8 @@ pub(in crate::shard) enum Wait {
     Fresh,
     /// Everybody who could take it is at its limit for that subject.
     Limited { hash: u32 },
-    /// No reader admits it. Another subscription may.
+    /// No reader that came as far admits it. One that is behind may, or another
+    /// subscription.
     Nobody,
 }
 
@@ -77,6 +78,19 @@ impl Owed {
     /// Credit came back: what a limit held may go now.
     pub(super) fn ask_again(&mut self) {
         self.stale = true;
+    }
+
+    /// Another place came past `seq`: whoever reads there may take it from now
+    /// on. `false`: it is not owed here.
+    pub(super) fn reach(&mut self, seq: u64) -> bool {
+        let Some(wait) = self.seqs.get_mut(&seq) else {
+            return false;
+        };
+        if *wait == Wait::Nobody {
+            *wait = Wait::Fresh;
+        }
+        self.stale = true;
+        true
     }
 
     /// There are other readers.

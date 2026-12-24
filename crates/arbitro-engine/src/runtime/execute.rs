@@ -33,7 +33,7 @@ pub fn apply(ctx: &mut EngineContext, cmd: &Command<'_>) -> DeltaEvents {
         } => {
             let count = entries.len() as u64;
             ctx.metrics.delivered.fetch_add(count, Ordering::Relaxed);
-            delivered(ctx, binding_id, entries);
+            delivered(ctx, binding_id, entries, &mut events);
         }
 
         Command::Ack {
@@ -75,27 +75,34 @@ pub fn apply_batch(ctx: &mut EngineContext, cmds: &[Command<'_>]) -> DeltaEvents
 /// Put `entries` in flight on `binding_id`. A fire-and-forget binding holds
 /// nothing: its acks never arrive.
 #[inline]
-fn delivered(ctx: &mut EngineContext, binding_id: BindingId, entries: &[DeliveredEntry]) {
+fn delivered(
+    ctx: &mut EngineContext,
+    binding_id: BindingId,
+    entries: &[DeliveredEntry],
+    events: &mut DeltaEvents,
+) {
     let Some(binding) = ctx.catalog.binding_mut(binding_id) else {
         return;
     };
     if binding.fire_and_forget {
         return;
     }
+    let (consumer_id, queue_id) = (binding.consumer_id, binding.queue_id);
     let mut admitted = 0;
-    for entry in entries {
-        // ROB-12: a seq already in flight here is not in flight twice.
-        if let Entry::Vacant(slot) = binding.pending.entry(entry.seq) {
-            slot.insert(Pending {
-                seq: entry.seq,
-                subject_hash: entry.subject_hash,
-                round: entry.round,
-            });
-            admitted += 1;
+    for &DeliveredEntry { seq, subject_hash, round } in entries {
+        match binding.pending.entry(seq) {
+            Entry::Vacant(slot) => {
+                slot.insert(Pending { seq, subject_hash, round });
+                admitted += 1;
+            }
+            // ROB-12: a seq already in flight here is not in flight twice, and
+            // only one ack will give credit back.
+            Entry::Occupied(_) => {
+                events.released.push(Released { binding_id, consumer_id, queue_id, subject_hash, seq });
+            }
         }
     }
-    let (consumer, queue) = (binding.consumer_id.raw(), binding.queue_id.raw());
-    ctx.inflight.inc_pending_by(consumer, queue, admitted);
+    ctx.inflight.inc_pending_by(consumer_id.raw(), queue_id.raw(), admitted);
 }
 
 /// Take `entries` out of flight. Returns how many were not in flight.

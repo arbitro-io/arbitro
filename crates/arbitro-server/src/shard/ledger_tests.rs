@@ -265,27 +265,59 @@ fn a_fire_and_forget_subscription_leaves_nothing_behind() {
     assert!(!l.knows(FANOUT));
 }
 
+fn count(l: &Ledger, addressee: Addressee) -> usize {
+    l.defs().iter().filter(|d| d.addressee == addressee).count()
+}
+
 #[test]
-fn a_sweep_forgets_twins_and_the_places_past_the_cap() {
+fn a_sweep_forgets_the_places_past_the_cap_that_owe_nothing() {
+    let mut l = Ledger::default();
+    let owe = 10;
+    for n in 0..100 + owe {
+        let p = l.join(BindingId(n), reader(GROUP, &format!("s.{n}"), 1));
+        let seq = u64::from(n) + 1;
+        l.given(p, std::iter::once(seq));
+        if n >= owe {
+            l.finish(p, seq);
+        }
+        l.leave(BindingId(n));
+    }
+    let has = |l: &Ledger, n: u32| l.defs().iter().any(|d| d.filters == asked(&format!("s.{n}")));
+    assert!(!l.sweep(1), "news about them may still be on its way");
+    assert!(l.sweep(1));
+    assert_eq!(count(&l, GROUP), VACANT_CAP + owe as usize);
+    assert!((0..owe).all(|n| has(&l, n)));
+    assert!(!has(&l, owe) && has(&l, 99 + owe), "the furthest stay");
+
+    assert!(l.sweep(6), "1 to 5 are not in the store any more");
+    assert_eq!(count(&l, GROUP), VACANT_CAP + owe as usize - 5);
+    l.keep_queues(|_| false);
+    assert!(l.defs().is_empty());
+}
+
+#[test]
+fn a_sweep_forgets_a_place_once_its_twin_was_given_all_it_owes() {
     let mut l = Ledger::default();
     let left = l.join(BindingId(1), reader(FANOUT, "", 1));
-    l.given(left, std::iter::once(3));
-    l.join(BindingId(2), reader(FANOUT, "", 5));
-    for n in 0..100 {
-        let p = l.join(BindingId(10 + n), reader(GROUP, &format!("s.{n}"), 1));
-        l.given(p, std::iter::once(u64::from(n) + 1));
-        l.leave(BindingId(10 + n));
-    }
+    let twin = l.join(BindingId(2), reader(FANOUT, "", 1));
+    l.given(left, [3, 7].into_iter());
     l.leave(BindingId(1));
-    assert!(!l.sweep(), "news about them may still be on its way");
-    assert!(l.sweep());
-    let count = |l: &Ledger, a| l.defs().iter().filter(|d| d.addressee == a).count();
-    assert_eq!(count(&l, GROUP), VACANT_CAP);
-    assert!(l.defs().iter().all(|d| d.filters != asked("s.0")), "the furthest stay");
-    assert_eq!(count(&l, FANOUT), 2, "3 was given to nobody else");
+    l.given(twin, std::iter::once(3));
+    assert!(!l.sweep(1) && !l.sweep(1), "7 is ahead of the twin");
+    l.given(twin, std::iter::once(7));
+    assert!(l.sweep(1));
+
+    let left = l.join(BindingId(3), reader(FANOUT, "", 8));
+    l.given(left, std::iter::once(3));
+    l.leave(BindingId(3));
+    assert!(!l.sweep(1) && l.sweep(1), "the twin had 3 itself");
+
+    let left = l.join(BindingId(4), reader(FANOUT, "", 8));
+    l.given(left, std::iter::once(3));
+    l.let_go(twin, 3);
+    l.leave(BindingId(4));
+    assert!(!l.sweep(1) && !l.sweep(1), "this is the copy the twin had");
     l.finish(left, 3);
-    assert!(l.sweep());
+    assert!(l.sweep(1));
     assert_eq!(count(&l, FANOUT), 1);
-    l.keep_queues(|_| false);
-    assert_eq!(l.defs().len(), 1);
 }

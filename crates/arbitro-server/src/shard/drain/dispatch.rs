@@ -182,13 +182,19 @@ impl Dispatch {
         let binding = &scene.snap.bindings[b as usize];
         let place = binding.place;
         let has_copy = self.copied[binding.group_idx as usize] == self.entry_no;
-        if (has_copy && binding.fire_and_forget)
-            || self.positions.covered(place.slot, self.entry_no, msg.seq, msg.subject)
+        if has_copy && binding.fire_and_forget {
+            return;
+        }
+        if self.positions.covered(place.slot, self.entry_no, msg.seq, msg.subject)
+            || (has_copy && !self.share_copy(scene, msg, b))
         {
+            self.positions.leave_to_line(place.slot, msg.seq);
+            if !binding.fire_and_forget {
+                self.notices.done(place, msg.seq);
+            }
             return;
         }
         if has_copy {
-            self.share_copy(scene, msg, b);
             return;
         }
         match self.give(scene, msg, b) {
@@ -203,7 +209,7 @@ impl Dispatch {
     }
 
     /// The client hands the copy its socket got to this subscription too, so
-    /// it owes an ack as well. Without credit for that there is nothing to do.
+    /// it owes an ack as well. `false`: it has no credit for that.
     fn share_copy(&mut self, scene: Scene<'_>, msg: &Message<'_>, b: u32) -> bool {
         let binding = &scene.snap.bindings[b as usize];
         let shares = !binding.fire_and_forget && self.has_credit(scene, msg, binding).is_ok();
@@ -274,7 +280,7 @@ impl Dispatch {
             let Some(binding) = scene.binding(me.binding_idx) else {
                 continue;
             };
-            if !self.takes_for(binding, slot, msg.seq) {
+            if !self.positions.may_take(binding.place.slot, slot, msg.seq) {
                 continue;
             }
             match self.give(scene, &msg, me.binding_idx) {
@@ -293,18 +299,6 @@ impl Dispatch {
             }
         }
         Fate::Waits { wait, turned_away }
-    }
-
-    /// May `binding` be given what the place in `slot` owes?
-    fn takes_for(&self, binding: &ActiveBinding, slot: u32, seq: u64) -> bool {
-        if binding.place.slot == slot {
-            return true;
-        }
-        let own = self.positions.at(binding.place.slot);
-        let queue = binding.queue_id != QueueId(0);
-        self.positions.shares_owed(slot) == Some(own.def.addressee)
-            // Of what came after it joined, a subscription had its own copy.
-            && (queue || (own.def.acks && seq < own.def.joined))
     }
 
     /// Siblings on the socket that owe the same message are served by the

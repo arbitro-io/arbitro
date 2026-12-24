@@ -57,7 +57,7 @@ impl Families {
         who: Addressee,
         pass: u64,
         subject: &[u8],
-        saw: impl Fn(u32) -> bool,
+        mut saw: impl FnMut(u32) -> bool,
     ) -> &[u32] {
         let family = self.0.entry(who).or_default();
         if std::mem::replace(&mut family.pass, pass) != pass {

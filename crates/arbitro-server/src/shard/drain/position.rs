@@ -5,11 +5,17 @@
 //! falls behind at that message and goes on alone. It waits, or it catches up,
 //! and nobody else notices.
 
+mod kin;
+
 use std::collections::HashMap;
 
 use super::families::Families;
 use super::owed::{Owed, Wait};
-use crate::shard::place::{admits, Addressee, PlaceDef, PlaceId};
+use crate::shard::place::{Addressee, PlaceDef, PlaceId};
+use arbitro_engine_v2::types::{ConnectionId, ConsumerId};
+
+/// One consumer on one connection: a writer and a window.
+pub(super) type Line = (ConnectionId, ConsumerId);
 
 /// Which places a walk moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,9 +33,14 @@ pub(in crate::shard) struct Position {
     pub owed: Owed,
     /// First seq it has not passed. `None`: in step.
     next: Option<u64>,
-    /// Line of its only reader, when another place of the same consumer is
-    /// read over it too. What was sent over it, both have seen.
-    shared_line: Option<u32>,
+    /// Over which line it was read last, and from where on.
+    line: Option<Line>,
+    line_from: u64,
+    /// Up to where some of what a line was sent is up to a sibling to ack.
+    left: Option<(Line, u64)>,
+    /// Another place of the same consumer is read over the line too. What was
+    /// sent over it, both have seen.
+    shares_line: bool,
     /// It has room and something to read this cycle.
     moving: bool,
     listed: bool,
@@ -44,7 +55,10 @@ impl Position {
             def,
             readers: Vec::new(),
             owed,
-            shared_line: None,
+            line: None,
+            line_from: 0,
+            left: None,
+            shares_line: false,
             moving: false,
             listed: false,
         }
@@ -53,7 +67,7 @@ impl Position {
     /// Does no other place of the consumer read over the same line?
     #[inline]
     pub fn is_alone(&self) -> bool {
-        self.shared_line.is_none()
+        !self.shares_line
     }
 
     #[inline]
@@ -73,14 +87,15 @@ pub(in crate::shard) struct Positions {
     /// Places not in step, or owed something, that somebody reads for.
     listed: Vec<u32>,
     families: Families,
+    /// A walk came past something owed at another place, and may take it now.
+    reached_owed: bool,
 }
 
 impl Positions {
     // ── Which places there are ──────────────────────────────────────────
 
-    /// Take over a new snapshot. `readers`: slot and line of each binding. A
-    /// line is one consumer on one connection.
-    pub fn sync(&mut self, defs: &[PlaceDef], readers: &[(u32, u32)]) {
+    /// Take over a new snapshot. `readers`: slot and line of each binding.
+    pub fn sync(&mut self, defs: &[PlaceDef], readers: &[(u32, Line)]) {
         let slots = defs.iter().map(|d| d.id.slot as usize + 1).max();
         let mut before = std::mem::take(&mut self.slots);
         self.slots.resize_with(slots.unwrap_or(0), || None);
@@ -103,26 +118,29 @@ impl Positions {
         self.list();
     }
 
-    fn seat(&mut self, readers: &[(u32, u32)]) {
+    fn seat(&mut self, readers: &[(u32, Line)]) {
         for p in self.slots.iter_mut().flatten() {
             p.readers.clear();
-            p.shared_line = None;
+            p.shares_line = false;
         }
         self.families.forget_lines();
-        let mut lines = HashMap::<u32, u32, foldhash::fast::FixedState>::default();
+        let mut lines = HashMap::<Line, u32, foldhash::fast::FixedState>::default();
         for (binding, &(slot, line)) in readers.iter().enumerate() {
             let Some(Some(p)) = self.slots.get_mut(slot as usize) else {
                 continue;
             };
             p.readers.push(binding as u32);
+            if p.line.replace(line) != Some(line) {
+                p.line_from = p.next.unwrap_or(self.tail);
+            }
             let who = p.def.addressee;
             let first = *lines.entry(line).or_insert_with(|| {
                 self.families.add_line(who, binding as u32);
                 slot
             });
             if first != slot && matches!(who, Addressee::Consumer(_)) {
-                self.at_mut(first).shared_line = Some(line);
-                self.at_mut(slot).shared_line = Some(line);
+                self.at_mut(first).shares_line = true;
+                self.at_mut(slot).shares_line = true;
             }
         }
     }
@@ -161,6 +179,7 @@ impl Positions {
             return;
         };
         if p.def.id == id {
+            debug_assert!(p.passed(seq, self.tail), "given ahead of what it has to read");
             p.owed.add(seq);
             self.enlist(id.slot);
         }
@@ -319,61 +338,6 @@ impl Positions {
     #[inline]
     pub fn at_mut(&mut self, slot: u32) -> &mut Position {
         self.slots[slot as usize].as_mut().expect("a slot of this snapshot")
-    }
-
-    /// Did another place see to `seq`, so that this one steps over it? `pass`
-    /// tells one look at a message from the next.
-    ///
-    /// In a group, whichever got there first did. A fanout subscription has a
-    /// copy of its own coming, except of what was there before it joined, and
-    /// of what its socket was sent for a sibling: the client hands that to both.
-    #[inline]
-    pub fn covered(&mut self, slot: u32, pass: u64, seq: u64, subject: &[u8]) -> bool {
-        // All in step: none was here before.
-        self.in_step < self.count && self.seen_by_kin(slot, pass, seq, subject)
-    }
-
-    fn seen_by_kin(&mut self, slot: u32, pass: u64, seq: u64, subject: &[u8]) -> bool {
-        let p = self.at(slot);
-        debug_assert!(!p.passed(seq, self.tail), "it would count as its own kin");
-        let missed = seq < p.def.joined;
-        let anyone = match p.def.addressee {
-            Addressee::Queue(_) => true,
-            Addressee::Consumer(_) => p.def.acks && missed,
-        };
-        if !anyone && (p.is_alone() || missed) {
-            return false;
-        }
-        let (who, line) = (p.def.addressee, p.shared_line);
-        let (slots, tail) = (&self.slots, self.tail);
-        let kin = |k: u32| slots[k as usize].as_ref();
-        // Nobody moves past it before the next pass: one answer does for all.
-        let saw = |p: &Position| {
-            p.passed(seq, tail) && p.def.origin <= seq && admits(&p.def.filters, subject)
-        };
-        let seen = self.families.seen(who, pass, subject, |k| kin(k).is_some_and(saw));
-        match anyone {
-            true => !seen.is_empty(),
-            false => seen.iter().any(|&k| kin(k).is_some_and(|p| p.shared_line == line)),
-        }
-    }
-
-    /// Its addressee, if another place of it can take what this one is owed. A
-    /// member of a group can always; for a consumer, only when nobody reads
-    /// this one.
-    pub fn shares_owed(&self, slot: u32) -> Option<Addressee> {
-        let p = self.at(slot);
-        let shares = matches!(p.def.addressee, Addressee::Queue(_)) || p.readers.is_empty();
-        shares.then_some(p.def.addressee)
-    }
-
-    /// Of the bindings that may be given what this place is owed, one for each
-    /// line.
-    pub fn takers(&self, slot: u32) -> &[u32] {
-        match self.shares_owed(slot) {
-            Some(who) => self.families.lines(who),
-            None => self.readers(slot),
-        }
     }
 
     #[inline]

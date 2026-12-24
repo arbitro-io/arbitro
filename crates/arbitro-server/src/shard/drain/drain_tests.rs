@@ -1,227 +1,11 @@
-//! The drain together with the command worker, one turn at a time.
-
-use std::sync::atomic::{AtomicU32, AtomicU64};
-
-use arbitro_engine_v2::catalog::{ConsumerConfig, StreamConfig, SubscriptionConfig};
 use arbitro_engine_v2::types::*;
-use arbitro_proto::wire::delivery::RepBatchView;
-use arbitro_proto::wire::envelope::ENVELOPE_SIZE;
-use arbitro_store::*;
+use arbitro_store::MemoryStore;
 use bytes::Bytes;
-use tokio::sync::mpsc::{channel, Receiver};
+use tokio::sync::mpsc::channel;
 
+use super::harness::{got, only, Shard, STREAM};
 use super::*;
-use crate::shard::place::filters;
-use crate::shard::subscriptions::Asked;
 use crate::shard::worker::tests::{ack, test_shard};
-use crate::shard::worker::CommandWorker;
-
-const STREAM: StreamId = StreamId(1);
-
-/// Counts who comes looking and what they read, and cannot read one message
-/// when told so.
-#[derive(Clone, Default)]
-struct Watch {
-    looks: Arc<AtomicU32>,
-    reads: Arc<AtomicU64>,
-    broken: Arc<AtomicU64>,
-}
-
-struct Watched(MemoryStore, Watch);
-
-impl Watched {
-    fn check(&self, seqs: std::ops::Range<u64>) -> Result<(), StoreError> {
-        match seqs.contains(&self.1.broken.load(Ordering::Relaxed)) {
-            true => Err(StoreError::Io(std::io::ErrorKind::InvalidData)),
-            false => Ok(()),
-        }
-    }
-}
-
-type OnEntry<'a> = &'a mut dyn FnMut(&Entry<'_>);
-
-impl Store for Watched {
-    fn check(&self, e: &EntryRef<'_>) -> Result<(), StoreError> {
-        self.0.check(e)
-    }
-    fn append(&mut self, e: EntryRef<'_>, at: u64) -> Result<u64, StoreError> {
-        self.0.append(e, at)
-    }
-    fn append_batch(&mut self, e: &[EntryRef<'_>], at: u64) -> Result<u64, StoreError> {
-        self.0.append_batch(e, at)
-    }
-    fn read(&self, seq: u64) -> Result<Option<Entry<'_>>, StoreError> {
-        self.0.read(seq)
-    }
-    fn read_range(&self, from: u64, to: u64) -> Result<Vec<Entry<'_>>, StoreError> {
-        self.0.read_range(from, to)
-    }
-    fn get(&self, seq: u64, f: OnEntry<'_>) -> Result<bool, StoreError> {
-        self.check(seq..seq + 1)?;
-        self.0.get(seq, f)
-    }
-    /// Like a file with a bad page: what is ahead of it was read.
-    fn for_each(&self, from: u64, to: u64, f: OnEntry<'_>) -> Result<(), StoreError> {
-        let good = self.1.broken.load(Ordering::Relaxed).clamp(from, to);
-        let up_to = if self.check(from..to).is_err() { good } else { to };
-        self.1.reads.fetch_add(up_to - from, Ordering::Relaxed);
-        self.0.for_each(from, up_to, f)?;
-        self.check(from..to)
-    }
-    fn seek(&self, seq: u64) -> Option<u64> {
-        self.0.seek(seq)
-    }
-    fn purge(&mut self) -> u64 {
-        self.0.purge()
-    }
-    fn drain(&mut self, stream: u32, subject: &[u8]) -> u64 {
-        self.0.drain(stream, subject)
-    }
-    fn tombstone(&mut self, seqs: &[u64]) -> u64 {
-        self.0.tombstone(seqs)
-    }
-    fn trim_stream(&mut self, stream: u32, keep: &Keep, budget: u64) -> u64 {
-        self.0.trim_stream(stream, keep, budget)
-    }
-    fn reclaim(&mut self) -> u64 {
-        self.0.reclaim()
-    }
-    fn skip_to(&mut self, seq: u64) {
-        self.0.skip_to(seq)
-    }
-    fn info(&self) -> StoreInfo {
-        self.1.looks.fetch_add(1, Ordering::Relaxed);
-        self.0.info()
-    }
-    fn stream_usage(&self, stream: u32) -> StreamUsage {
-        self.0.stream_usage(stream)
-    }
-}
-
-struct Shard {
-    w: CommandWorker,
-    drain: DrainWorker,
-    watch: Watch,
-    subscriptions: u32,
-}
-
-impl Shard {
-    fn new(stall_evict_ms: u64) -> Self {
-        let watch = Watch::default();
-        let store = Watched(MemoryStore::new(), watch.clone());
-        let config = DrainConfig {
-            max_feed: 1024,
-            stall_evict_ms,
-        };
-        let (mut w, parts) = test_shard(Box::new(store), config);
-        let stream = StreamConfig {
-            id: STREAM,
-            name: b"s".to_vec(),
-        };
-        w.engine.create_stream(stream).unwrap();
-        let drain = DrainWorker::new(parts);
-        Self {
-            w,
-            drain,
-            watch,
-            subscriptions: 0,
-        }
-    }
-
-    fn consumer(&mut self, id: u32, max_inflight: u32, ack_policy: AckPolicy) {
-        self.consumer_in(QueueId(0), id, max_inflight, ack_policy);
-    }
-
-    fn consumer_in(&mut self, queue_id: QueueId, id: u32, max_inflight: u32, ack_policy: AckPolicy) {
-        let config = ConsumerConfig {
-            id: ConsumerId(id),
-            queue_id,
-            stream_id: STREAM,
-            durable: true,
-            ack_policy,
-            max_inflight,
-            ack_wait_ms: 0,
-            max_nack: 0,
-            filter: Box::default(),
-        };
-        self.w.engine.create_consumer(config).unwrap();
-    }
-
-    /// On a connection of its own, whose writer has `room` for that many
-    /// frames.
-    fn subscribe(&mut self, conn: u64, consumer: u32, room: usize) -> Receiver<Bytes> {
-        self.subscribe_to(vec![], conn, consumer, room)
-    }
-
-    fn subscribe_to(
-        &mut self,
-        of: Vec<Vec<u8>>,
-        conn: u64,
-        consumer: u32,
-        room: usize,
-    ) -> Receiver<Bytes> {
-        self.subscriptions += 1;
-        let (connection_id, consumer_id) = (ConnectionId(conn), ConsumerId(consumer));
-        let subscription_id = SubscriptionId(self.subscriptions);
-        self.w.engine.open_connection(connection_id, NodeId(1));
-        let config = SubscriptionConfig {
-            id: subscription_id,
-            external_id: 1,
-            stream_id: STREAM,
-            consumer_id,
-            filters: of.clone(),
-        };
-        self.w.engine.create_subscription(config).unwrap();
-        let asked = Asked {
-            connection_id,
-            consumer_id,
-            subscription_id,
-            filters: filters(of),
-            origin: 1,
-        };
-        let (tx, rx) = channel(room);
-        assert!(self.w.attach(asked, tx));
-        rx
-    }
-
-    fn publish(&self, count: usize) {
-        self.publish_to(STREAM, b"s.a", count);
-    }
-
-    fn publish_to(&self, stream: StreamId, subject: &[u8], count: usize) {
-        for _ in 0..count {
-            let entry = EntryRef {
-                stream_id: stream.raw(),
-                subject,
-                payload: b"p",
-                flags: 0,
-                deliver_at_ms: 0,
-            };
-            self.w.store.lock().append(entry, 1).unwrap();
-        }
-    }
-
-    async fn turn(&mut self) -> Next {
-        self.w.tell_drain();
-        self.drain.parts.gate.lock();
-        let next = self.drain.turn().await;
-        self.w.drain_notifications();
-        next
-    }
-
-    fn looks(&self) -> u32 {
-        self.watch.looks.swap(0, Ordering::Relaxed)
-    }
-}
-
-fn got(rx: &mut Receiver<Bytes>) -> Vec<u64> {
-    let frames = std::iter::from_fn(|| rx.try_recv().ok());
-    let seqs = |f: Bytes| -> Vec<u64> {
-        let view = RepBatchView::new(&f[ENVELOPE_SIZE..]);
-        view.entries().map(|e| e.seq).collect()
-    };
-    frames.flat_map(seqs).collect()
-}
 
 #[tokio::test]
 async fn a_connection_that_is_gone_leaves_its_messages_to_the_next() {
@@ -278,6 +62,137 @@ async fn a_full_writer_is_in_nobody_elses_way() {
     assert_eq!(got(&mut full), [1]);
     assert_eq!(s.turn().await, Next::Parked);
     assert_eq!(got(&mut full), [2, 3, 4, 5]);
+}
+
+/// Both are owed a message, and one has no room for it.
+#[tokio::test]
+async fn a_full_writer_does_not_keep_what_another_is_owed() {
+    for queues in [[0, 0], [1, 2]] {
+        let mut s = Shard::new(0);
+        let [full, mut open] = [(1, 1), (2, 8)].map(|(id, room)| {
+            s.consumer_in(QueueId(queues[id as usize - 1]), id, 100, AckPolicy::Explicit);
+            s.subscribe(u64::from(id), id, room)
+        });
+        s.publish(1);
+        s.turn().await;
+        // Another one goes first every turn.
+        for _ in 0..4 {
+            assert_eq!(got(&mut open), [1], "{queues:?}");
+            [1, 2].iter().for_each(|&id| s.nacks(u64::from(id), id, 1));
+            s.turn().await;
+        }
+        assert_eq!((full.len(), got(&mut open)), (1, vec![1]));
+    }
+}
+
+/// The same for who has a backlog to read: with a member of its group that has
+/// no room, and with two that have credit for one message between them.
+#[tokio::test]
+async fn who_has_a_backlog_reads_it_whoever_else_has_no_room() {
+    for turns in 0..3 {
+        let mut s = Shard::new(0);
+        s.consumer(1, 1, AckPolicy::None);
+        s.consumer(2, 1, AckPolicy::Explicit);
+        s.consumer_in(QueueId(1), 3, 100, AckPolicy::Explicit);
+        let mut ahead = s.subscribe(1, 1, 8);
+        s.publish(3);
+        s.turn().await;
+        assert_eq!(got(&mut ahead), [1, 2, 3]);
+        for _ in 0..turns {
+            s.turn().await;
+        }
+        let _two = [2, 3].map(|conn| s.subscribe(conn, 2, 8));
+        let (tx, _full) = channel(1);
+        tx.try_send(Bytes::new()).unwrap();
+        s.subscribe_over(&tx, vec![], 4, 3);
+        let mut open = s.subscribe(5, 3, 8);
+        s.turn().await;
+        assert_eq!(got(&mut open), [1, 2, 3]);
+    }
+}
+
+/// The same, when the last credit went to one that walked before.
+#[tokio::test]
+async fn who_is_behind_walks_also_after_one_without_credit() {
+    for turns in 0..3 {
+        let mut s = Shard::new(0);
+        s.consumer(1, 1, AckPolicy::None);
+        [2, 3].iter().for_each(|&id| s.consumer(id, 1, AckPolicy::Explicit));
+        let _ahead = s.subscribe(1, 1, 64);
+        let _two = ["s.a", "s.b"].map(|of| s.subscribe_to(only(of), 2, 2, 8));
+        let mut other = s.subscribe_to(only("s.c"), 3, 3, 8);
+        // Each stands at a chunk of its own.
+        s.publish_each(&["s.c", "s.a", "s.b", "s.b"]);
+        s.publish_to(STREAM, b"s.z", 100);
+        s.publish_each(&["s.a"]);
+        s.publish_to(STREAM, b"s.z", 100);
+        s.publish_each(&["s.c"]);
+        while s.turn().await == Next::Again {}
+        for _ in 0..turns {
+            s.turn().await;
+        }
+        assert_eq!(got(&mut other), [1]);
+        s.acks(3, 3, 1);
+        s.acks(2, 2, 2);
+        s.turn().await;
+        assert_eq!(got(&mut other), [206]);
+    }
+}
+
+/// Two left a message each. They come from two places to the same member.
+#[tokio::test]
+async fn a_member_is_given_all_that_others_left() {
+    for (window, at_once) in [(1, 1), (8, 2)] {
+        let mut s = Shard::new(0);
+        s.consumer_in(QueueId(1), 1, 8, AckPolicy::Explicit);
+        s.consumer_in(QueueId(1), 2, window, AckPolicy::Explicit);
+        let _two = [1, 2].map(|n| s.subscribe_to(only(&format!("s.{n}")), n, 1, 8));
+        s.publish_each(&["s.1", "s.2"]);
+        s.turn().await;
+        (1..=2).for_each(|conn| s.disconnect(conn));
+        let mut heir = s.subscribe(3, 2, 8);
+        let mut given = Vec::new();
+        while given.len() < 2 {
+            while s.turn().await == Next::Again {}
+            let now = got(&mut heir);
+            assert_eq!(now.len(), at_once, "after {given:?}");
+            now.iter().for_each(|&seq| s.acks(3, 2, seq));
+            given.extend(now);
+        }
+        given.sort_unstable();
+        assert_eq!(given, [1, 2]);
+    }
+}
+
+#[tokio::test]
+async fn a_late_one_is_given_what_nobody_was() {
+    for queue in [0, 1] {
+        let mut s = Shard::new(0);
+        s.consumer_in(QueueId(queue), 1, 100, AckPolicy::Explicit);
+        let mut early = s.subscribe_to(only("s.a"), 1, 1, 8);
+        s.publish_each(&["s.a", "s.b", "s.a", "s.b"]);
+        s.turn().await;
+        assert_eq!(got(&mut early), [1, 3]);
+        let mut late = s.subscribe(2, 1, 8);
+        s.turn().await;
+        assert_eq!(got(&mut late), [2, 4], "queue {queue}");
+    }
+}
+
+#[tokio::test]
+async fn two_consumers_on_one_socket_are_each_given_their_own() {
+    let mut s = Shard::new(0);
+    let (tx, mut rx) = channel(8);
+    for id in [1, 2] {
+        s.consumer_in(QueueId(id), id, 100, AckPolicy::Explicit);
+        s.subscribe_over(&tx, vec![], 1, id);
+    }
+    s.publish(1);
+    s.turn().await;
+    assert_eq!(got(&mut rx), [1, 1]);
+    (1..=2).for_each(|id| s.nacks(1, id, 1));
+    s.turn().await;
+    assert_eq!(got(&mut rx), [1, 1]);
 }
 
 #[tokio::test]

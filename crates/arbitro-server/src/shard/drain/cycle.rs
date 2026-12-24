@@ -8,10 +8,12 @@ use super::owed::Wait;
 use super::position::Walk;
 use super::scene::Scene;
 use super::writers::Writers;
+use crate::shard::accumulator::Accumulator;
 use crate::shard::drain_events::{DrainEvent, DrainEventConsumer};
 use crate::shard::place::Addressee;
 use crate::shard::router::SharedStore;
 use crate::shard::shared::DrainSnapshot;
+use crate::shard::worker::ActiveBinding;
 
 /// Entries per store walk call.
 const WALK_CHUNK: u64 = 32;
@@ -64,7 +66,8 @@ impl Cycle {
 
     pub(super) fn sync(&mut self, snap: &DrainSnapshot) {
         let readers = snap.bindings.iter();
-        let readers: Vec<_> = readers.map(|b| (b.place.slot, b.group_idx)).collect();
+        let line = |b: &ActiveBinding| (b.connection_id, b.consumer_id);
+        let readers: Vec<_> = readers.map(|b| (b.place.slot, line(b))).collect();
         self.dispatch.positions.sync(&snap.places, &readers);
         self.dispatch.writers.sync(&snap.bindings);
         self.dispatch.caches.clear();
@@ -108,16 +111,17 @@ impl Cycle {
             let store = store.lock();
             let end = store.info().last_seq + 1;
             let Dispatch {
-                positions, writers, ..
+                positions, writers, frames, ..
             } = &mut self.dispatch;
             self.owing.clear();
             self.walking.clear();
-            let has_room = |b| can_take(scene, writers, b);
+            let has_room = |b| can_take(scene, writers, frames, b);
             positions.plan(end, has_room, &mut self.owing, &mut self.walking);
             self.give_owed(scene, &**store, max_feed);
             self.catch_up(scene, &**store, end, max_feed);
             self.follow(scene, &**store, end, max_feed);
         }
+        self.cut_short |= self.dispatch.positions.take_reached_owed();
         let full = self.dispatch.writers.settle();
         if self.cut_short {
             Next::Again
@@ -190,11 +194,11 @@ impl Cycle {
 
     fn find_takers(&mut self, scene: Scene<'_>, slot: u32) {
         let Dispatch {
-            positions, writers, ..
+            positions, writers, frames, ..
         } = &mut self.dispatch;
         self.takers.clear();
         let takers = positions.takers(slot).iter().copied();
-        self.takers.extend(takers.filter(|&b| can_take(scene, writers, b)));
+        self.takers.extend(takers.filter(|&b| can_take(scene, writers, frames, b)));
     }
 
     /// `false`: there is no room left for any of them.
@@ -213,6 +217,7 @@ impl Cycle {
             Fate::Given => position.owed.settle(seq),
             Fate::Done => {
                 position.owed.settle(seq);
+                position.def.let_go(seq);
                 dispatch.notices.done(position.def.id, seq);
             }
             Fate::Waits { wait, turned_away } => {
@@ -251,14 +256,15 @@ impl Cycle {
         }
     }
 
-    /// Those that walked before this one may have used it up. What it would read
-    /// now, it would have to read again.
+    /// Those that walked before this one may have used it up. It could still
+    /// walk past what is not for it, but stops at the first that is, and reads
+    /// that again: not worth it with many places and a small window.
     fn has_room(&mut self, scene: Scene<'_>, slot: u32) -> bool {
         let Dispatch {
-            positions, writers, ..
+            positions, writers, frames, ..
         } = &mut self.dispatch;
         let mut readers = positions.readers(slot).iter();
-        readers.any(|&b| can_take(scene, writers, b))
+        readers.any(|&b| can_take(scene, writers, frames, b))
     }
 
     /// Move the places in step, as long as there are any.
@@ -318,8 +324,11 @@ impl Cycle {
     }
 }
 
-/// Could binding `b` be given anything now?
-fn can_take(scene: Scene<'_>, writers: &mut Writers, b: u32) -> bool {
-    let binding = scene.binding(b);
-    binding.is_some_and(|b| scene.has_window(b) && writers.has_room(b))
+/// Could binding `b` be given anything now? A frame that is open for its socket
+/// has room also when the writer has none for another.
+fn can_take(scene: Scene<'_>, writers: &mut Writers, frames: &Accumulator, b: u32) -> bool {
+    let Some(b) = scene.binding(b).filter(|b| scene.has_window(b)) else {
+        return false;
+    };
+    frames.find(b.connection_id, b.stream_id).is_some() || writers.has_room(b)
 }

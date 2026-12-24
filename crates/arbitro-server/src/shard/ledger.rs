@@ -13,8 +13,9 @@ use crate::shard::open_seqs::OpenSeqs;
 use crate::shard::place::{covers, Addressee, Filters, PlaceDef, PlaceId};
 use crate::shard::siblings::Siblings;
 
-/// Places without a reader one addressee may keep. Past it the one that got
-/// least far is forgotten: that filter would start over, nothing is lost.
+/// Places without a reader one addressee may keep of those that owe nothing.
+/// Past it the one that got least far is forgotten: that filter would start
+/// over, nothing is lost.
 const VACANT_CAP: usize = 64;
 
 /// Unfinished messages of one place that are put down one by one. What it was
@@ -186,8 +187,15 @@ impl Ledger {
         true
     }
 
-    /// `seq` needs no more giving here: acked, given at another place, or no
-    /// longer in the store.
+    /// `seq` was given at another place, or is no longer in the store.
+    pub(in crate::shard) fn let_go(&mut self, place: PlaceId, seq: u64) {
+        if let Some(place) = self.at(place) {
+            place.def.let_go(seq);
+        }
+        self.finish(place, seq);
+    }
+
+    /// `seq` needs no more giving here.
     pub(in crate::shard) fn finish(&mut self, place: PlaceId, seq: u64) {
         let Some(place) = self.at(place) else {
             return;
@@ -275,10 +283,13 @@ impl Ledger {
     }
 
     /// Forget the places nobody will come back for. `true` when some went.
-    pub(in crate::shard) fn sweep(&mut self) -> bool {
+    /// `oldest`: the first message the store still has.
+    ///
+    /// One that owes something stays: its siblings stepped over that.
+    pub(in crate::shard) fn sweep(&mut self, oldest: u64) -> bool {
         let mut going = Vec::new();
         for siblings in self.by_addressee.values() {
-            let mut vacant: Vec<(u64, u32)> = Vec::new();
+            let mut vacant: Vec<(bool, u64, u32)> = Vec::new();
             for &slot in siblings.slots() {
                 let place = self.slots[slot as usize].as_mut();
                 let Some(place) = place.filter(|p| p.readers == 0) else {
@@ -286,12 +297,14 @@ impl Ledger {
                 };
                 place.idle = place.idle.saturating_add(1);
                 if place.idle >= 2 {
-                    vacant.push((place.top, slot));
+                    place.open.forget_before(oldest);
+                    vacant.push((place.open.first().is_some(), place.top, slot));
                 }
             }
             vacant.sort_unstable();
-            let over = vacant.len().saturating_sub(VACANT_CAP);
-            for (n, &(_, slot)) in vacant.iter().enumerate() {
+            let settled = vacant.partition_point(|&(owes, ..)| !owes);
+            let over = settled.saturating_sub(VACANT_CAP);
+            for (n, &(.., slot)) in vacant.iter().enumerate() {
                 if n < over || self.is_spare(slot) {
                     going.push(slot);
                 }
@@ -310,9 +323,10 @@ impl Ledger {
             return false;
         };
         let first_open = left.open.first().unwrap_or(u64::MAX);
+        let last_open = left.open.iter().last().unwrap_or(0);
         self.near(left.def.addressee, &left.def.filters)
             .filter(|p| p.is_twin_of(&left.def.filters, left.def.origin))
-            .any(|p| p.readers > 0 && p.def.joined <= first_open)
+            .any(|p| p.readers > 0 && p.def.joined <= first_open && last_open <= p.top)
     }
 
     fn at(&mut self, id: PlaceId) -> Option<&mut Place> {

@@ -70,6 +70,14 @@ pub(in crate::shard) struct PlaceDef {
     pub acks: bool,
 }
 
+impl PlaceDef {
+    /// What it owed of `seq` went to another place. Up to there it is like one
+    /// that joined later: not everything was given to itself.
+    pub fn let_go(&mut self, seq: u64) {
+        self.joined = self.joined.max(seq + 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

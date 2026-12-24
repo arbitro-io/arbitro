@@ -7,7 +7,8 @@ use smallvec::SmallVec;
 use crate::types::{BindingId, ConsumerId, QueueId, StreamId};
 
 /// One message that stopped being in flight: acked, nacked, or held by a
-/// binding that was retired. The caller knows which of the three it asked for.
+/// binding that was retired. Or a second copy of one that still is. The caller
+/// knows which of them it asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Released {
     pub binding_id: BindingId,

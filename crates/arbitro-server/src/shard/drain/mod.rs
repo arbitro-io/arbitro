@@ -6,6 +6,7 @@
 //! over two rings, one each way.
 //!
 //! * `position` — where every place stands, and which can move.
+//! * `position/kin` — what the places of one addressee do for each other.
 //! * `families` — the places of one addressee, seen as one.
 //! * `owed` — what a place passed and still has to give.
 //! * `cycle` — one pass: what is owed, who is behind, who is in step.
@@ -20,6 +21,10 @@
 mod cycle;
 mod dispatch;
 mod families;
+#[cfg(test)]
+mod harness;
+#[cfg(test)]
+mod kin_tests;
 mod notices;
 mod owed;
 mod payload;

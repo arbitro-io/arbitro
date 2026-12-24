@@ -163,6 +163,12 @@ at a time.
   consumer alone, also inside a queue group.
 - A `max_subject_inflight` of `0` stopped the subject for good, and nothing said
   so. It is no limit, like every other `0`.
+- What a subscription left without an ack was not always given to the others of
+  its consumer or group. It was lost when it was handed on more than once, when
+  the one that took it was still behind, when more than 64 subscriptions were
+  gone, and when several of one socket had filters that overlap.
+- A subscription that took over the same message from two that were gone had one
+  place less in its window from then on.
 - A subscriber of one literal subject got nothing when somebody else was
   subscribed to another one with the same 32-bit hash.
 - The broker kept about 85 bytes for every connection that had ever subscribed.

@@ -33,6 +33,7 @@ it. Messages are told apart by `created_at_seq`, the stream's birth seq.
 6. **Ack / Nack**: `Ack` removes pending; `Nack` flags for redelivery.
    - *Invariant*: An entry names its subscription (`sub_id`), or is a bare seq. A bare seq means the copy of the connection that sent it; in a group, else that of another member. Independent subscribers never answer for each other.
    - *Invariant*: What was acked does not come back, whoever else reads the stream and whether the broker restarted or not.
+   - *Invariant*: What some place stepped over is finished, or open at a place that still exists. A place takes over only what it has come past itself (`drain/position/kin.rs`), and `Ledger::sweep` keeps one that owes something. The price: of what a fanout sibling left, it may be given one it had already.
 7. **Retention**: `max_age_secs`, `max_msgs`, `max_bytes`, `work_queue`. `0` is no limit.
    - *Invariant*: Delivery checks the age itself; the sweep in `shard/retention.rs` frees the space later.
    - *Invariant*: Quota check, append and eviction happen under one store lock (`shard/append.rs`).

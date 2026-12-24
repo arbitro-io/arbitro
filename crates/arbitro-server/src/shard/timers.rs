@@ -67,8 +67,9 @@ impl CommandWorker {
 
     /// What nobody will ask for again: places without readers that say nothing
     /// new, and the message ids of streams that are not written to.
-    fn sweep_memory(&mut self) {
-        if self.ledger.sweep() {
+    pub(super) fn sweep_memory(&mut self) {
+        let oldest = self.store.lock().info().first_seq;
+        if self.ledger.sweep(oldest) {
             self.outbox.snapshot_due();
         }
         let now_ms = self.clock.now_ms();
