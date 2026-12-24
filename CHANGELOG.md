@@ -221,6 +221,8 @@ at a time.
 - Requests and dials have deadlines.
 - `upsert_stream` said that every stream was new. `upsert_consumer` said "it was
   there" about one that the broker had refused to create.
+- A subscription opened right after connecting, or during a reconnect, could be
+  opened twice, and the messages that waited for it came twice.
 - The ackstore remembered every ack until the next reconnect. It now forgets
   them while it is connected.
 - The log of the ackstore grew for ever, 29 bytes for each ack. It is now

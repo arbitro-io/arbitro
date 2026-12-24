@@ -1,9 +1,10 @@
 //! The part of [`Client`] that subscribes.
 //!
 //! A subscription is registered before its frame leaves, because deliveries
-//! can outrun the reply. The frame and a later `Unsubscribe` share one ordered
-//! queue: a subscribe that was given up on never reaches the broker after the
-//! frame that undoes it.
+//! can outrun the reply, and after its reply is reserved, because a session
+//! that starts just then opens again all that nobody awaits. The frame and a
+//! later `Unsubscribe` share one ordered queue: a subscribe that was given up
+//! on never reaches the broker after the frame that undoes it.
 
 use std::future::Future;
 use std::sync::atomic::Ordering;
@@ -108,10 +109,11 @@ impl Client {
         let request = body(consumer_id, sub_id, filter);
         let frame = request.encode(seq);
         let has_slot = dedup.is_some();
+        let awaited = inner.expect_reply(seq);
         let registration = Registration { request, stream_id, dedup, opened_by: seq };
         let handle = SubscriptionHandle::open(&inner, registration);
         async move {
-            let reply = inner.request(seq, frame).await?;
+            let reply = inner.request_awaited(awaited?, frame).await?;
             // The consumer id in the low 32 bits, its mode in bit 63.
             if let Some(number) = reply.first_chunk().copied().map(u64::from_le_bytes) {
                 inner.subscriptions.set_fanout(consumer_id, number >> 63 == 1);
@@ -138,6 +140,7 @@ impl Client {
         let seq = inner.seq_alloc.next();
         let mut entries = Vec::with_capacity(filters.len());
         let mut handles = Vec::with_capacity(filters.len());
+        let awaited = inner.expect_reply(seq);
         for filter in &filters {
             let request = body(consumer_id, inner.sub_id_alloc.next(), filter);
             entries.push(request.clone());
@@ -146,7 +149,7 @@ impl Client {
         }
         let frame = SubscribeBatch { entries }.encode(seq);
         async move {
-            let reply = inner.request(seq, frame).await?;
+            let reply = inner.request_awaited(awaited?, frame).await?;
             let reply = RepSubscribeBatch::decode_body(&reply)
                 .map_err(|_| ClientError::Proto(ProtoError::InvalidLength))?;
             let fanout = reply.fanout_consumers.contains(&consumer_id);

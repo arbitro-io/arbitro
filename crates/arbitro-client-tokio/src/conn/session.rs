@@ -260,8 +260,10 @@ async fn write_side(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Client;
     use crate::config::ClientConfig;
     use crate::state::subscriptions::Registration;
+    use crate::state::Held;
     use crate::transport::frame::{WritePool, WRITE_QUEUE_CAP};
     use arbitro_proto::action::Action;
     use arbitro_proto::v2::cold::{ColdBody, Subscribe, SubscribeBatch};
@@ -316,5 +318,18 @@ mod tests {
         assert_eq!(replayed(&inner), [7]);
         drop(awaited);
         assert_eq!(replayed(&inner), [7, 8]);
+    }
+
+    /// A session that starts in the middle of the call would open it too, and
+    /// everything that waited there would come twice.
+    #[test]
+    fn a_subscription_is_never_registered_without_being_awaited() {
+        let (pool, _consumer) = WritePool::new(8, WRITE_QUEUE_CAP);
+        let (inner, _queue) = Inner::new(ClientConfig::default(), pool, None);
+        let client = Client { inner: Arc::new(Held(Arc::clone(&inner))) };
+        let one = client.subscribe(1, 7, b"");
+        let many = client.subscribe_batch(1, 8, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert!(replay_frames(&inner).is_empty());
+        drop((one, many));
     }
 }

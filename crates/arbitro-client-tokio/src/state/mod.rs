@@ -142,7 +142,11 @@ impl Inner {
 
     /// One management round-trip: send `frame`, await the reply to `seq`.
     pub(crate) async fn request(&self, seq: u64, frame: Bytes) -> RequestResult {
-        let slot = self.expect_reply(seq)?;
+        self.request_awaited(self.expect_reply(seq)?, frame).await
+    }
+
+    /// [`Inner::request`] whose reply is reserved.
+    pub(crate) async fn request_awaited(&self, slot: ReplySlot, frame: Bytes) -> RequestResult {
         self.send_control(frame)?;
         self.metrics
             .manage_requests_sent
