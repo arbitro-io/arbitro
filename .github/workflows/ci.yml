@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: arbitro }
       - uses: ./arbitro/.github/actions/workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -52,7 +52,7 @@ jobs:
           - build: all features
             features: --all-features
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: arbitro }
       - uses: ./arbitro/.github/actions/workspace
       - run: cargo test --locked --workspace --no-fail-fast ${{ matrix.features }}
@@ -62,7 +62,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: arbitro }
       - uses: ./arbitro/.github/actions/workspace
       - run: cargo bench --workspace --no-run
@@ -72,7 +72,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: arbitro }
       - uses: ./arbitro/.github/actions/workspace
         with: { cache: "false" }
@@ -85,7 +85,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: arbitro }
       - uses: ./arbitro/.github/actions/workspace
       - uses: taiki-e/install-action@v2
@@ -100,7 +100,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: arbitro }
       - run: |
           kubectl kustomize deploy/k8s |
@@ -118,7 +118,7 @@ jobs:
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/arbitro-server
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { path: arbitro }
       - uses: ./arbitro/.github/actions/workspace
         with: { cache: "false" }
