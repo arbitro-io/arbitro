@@ -3,7 +3,7 @@
 use arbitro_engine_v2::catalog::ConsumerConfig;
 use arbitro_engine_v2::types::{AckPolicy, ConsumerId, QueueId, StreamId};
 use arbitro_proto::error::ErrorCode;
-use arbitro_proto::v2::cold::{CreateConsumer, MAX_SUBJECT_LIMITS};
+use arbitro_proto::v2::cold::{CreateConsumer, SubjectLimit, MAX_SUBJECT_LIMITS};
 use arbitro_proto::validate::{validate_name, validate_subject};
 
 use super::records::Record;
@@ -217,9 +217,9 @@ fn limits(asked: &CreateConsumer) -> Vec<(Vec<u8>, u32)> {
     if ack_policy(asked) == AckPolicy::None {
         return Vec::new();
     }
-    // `0` is no limit, as for `max_inflight`.
-    let limits = asked.subject_limits.iter().filter(|s| s.limit != 0);
-    limits.map(|s| (s.pattern.clone(), s.limit)).collect()
+    // Kept, so that a subject can be free of the limit of a pattern.
+    let limit = |s: &SubjectLimit| if s.limit == 0 { u32::MAX } else { s.limit };
+    asked.subject_limits.iter().map(|s| (s.pattern.clone(), limit(s))).collect()
 }
 
 /// After a refusal: back to what is written down.

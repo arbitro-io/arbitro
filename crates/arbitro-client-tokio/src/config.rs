@@ -66,7 +66,9 @@ pub struct ClientConfig {
     ///
     /// It stops at half of it, or when every subscription has 4096 messages
     /// waiting, unless a reply is awaited. At the limit it stops all the same:
-    /// a request then times out unless messages are taken meanwhile.
+    /// a request then times out unless messages are taken meanwhile. So where a
+    /// handler makes requests, give its consumer a `max_inflight` whose
+    /// messages fit in here: without one all that is in the stream comes.
     pub max_buffered_bytes: usize,
 
     /// Durable redelivery-dedup store (WAL), including **where it lives**.

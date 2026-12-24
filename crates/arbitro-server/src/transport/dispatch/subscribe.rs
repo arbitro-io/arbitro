@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use arbitro_common::name_registry::SubscriptionRefused;
 use arbitro_engine_v2::catalog::SubscriptionConfig;
-use arbitro_engine_v2::types::{ConnectionId, ConsumerId, QueueId};
+use arbitro_engine_v2::types::{ConnectionId, QueueId};
 use arbitro_proto::action::Action;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::cold::{
@@ -179,15 +179,8 @@ fn prepare<'a>(request: &Request<'a>, asked: Subscribe) -> Result<Ready<'a>, Err
 pub(super) async fn unsubscribe(request: &Request<'_>) -> Answer {
     let asked: Unsubscribe = request.cold(ErrorCode::BufferTooShort)?;
     let (names, conn_id) = (request.names(), request.session.id);
-    let consumer_id = ConsumerId(asked.consumer_id);
-    let open = |asked| names.subscription_for(conn_id, asked, consumer_id);
-    let Some(Consumer { shard, .. }) = request.consumer(asked.consumer_id) else {
-        // It took all its subscriptions along: they no longer count.
-        if asked.subscription_id.is_none_or(|asked| open(asked).is_some()) {
-            names.drop_consumer_subscriptions(conn_id, consumer_id);
-        }
-        return Err(ErrorCode::ConsumerNotFound);
-    };
+    let Consumer { id: consumer_id, shard, .. } =
+        request.consumer(asked.consumer_id).ok_or(ErrorCode::ConsumerNotFound)?;
     let Some(asked) = asked.subscription_id else {
         let all = vec![Ending { consumer_id, only: None }];
         shard.unsubscribe(ConnectionId(conn_id), all).await.map_err(shard_down)?;
@@ -195,7 +188,7 @@ pub(super) async fn unsubscribe(request: &Request<'_>) -> Answer {
         return Ok(Reply::Done(request.seq));
     };
     // It never opened that one, or one ahead of it took it along.
-    let Some(id) = open(asked) else {
+    let Some(id) = names.subscription_for(conn_id, asked, consumer_id) else {
         return Ok(Reply::Done(request.seq));
     };
     let mut closed = vec![asked];
@@ -203,10 +196,10 @@ pub(super) async fn unsubscribe(request: &Request<'_>) -> Answer {
     // The shard copies its match tables for each command, not for each of them.
     for (consumer, asked) in closed_next(request.behind) {
         let next = request.consumer(consumer).filter(|c| c.shard.shard_id() == shard.shard_id());
-        let open = next.and_then(|c| names.subscription_for(conn_id, asked, c.id));
-        if let Some(id) = open {
+        let Some(Consumer { id: consumer_id, .. }) = next else { continue };
+        if let Some(id) = names.subscription_for(conn_id, asked, consumer_id) {
             closed.push(asked);
-            ending.push(Ending { consumer_id: ConsumerId(consumer), only: Some(id) });
+            ending.push(Ending { consumer_id, only: Some(id) });
         }
     }
     shard.unsubscribe(ConnectionId(conn_id), ending).await.map_err(shard_down)?;

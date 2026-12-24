@@ -333,6 +333,7 @@ async fn a_row_for_two_shards_closes_each_where_it_is() {
 #[tokio::test(flavor = "multi_thread")]
 async fn only_what_is_closed_is_no_longer_counted() {
     use arbitro_proto::action::Action;
+    use arbitro_proto::error::ErrorCode;
     use arbitro_proto::v2::cold::{ColdBody, Subscribe, Unsubscribe};
     use tokio::io::AsyncWriteExt;
     let mut server = TestServerBuilder::new().max_subscriptions_per_conn(2).spawn().await;
@@ -348,27 +349,37 @@ async fn only_what_is_closed_is_no_longer_counted() {
         Unsubscribe { consumer_id, subscription_id: Some(subscription_id) }.encode(1)
     };
     let mut raw = raw_connection(&server.addr).await;
-    for (what, frame, ok) in [
-        ("the first", open(1, one), true),
-        ("the second", open(2, one), true),
-        ("closed for another consumer", close(2, two), true),
-        ("so it is still open", open(3, one), false),
-        ("its id is taken", open(2, two), false),
-        ("closed", close(2, one), true),
-        ("there is room", open(3, one), true),
-        ("for one", open(4, one), false),
-    ] {
-        raw.write_all(&frame).await.unwrap();
-        let action = read_frame(&mut raw).await.expect("an answer").0;
-        assert_eq!(action == Action::RepOk.as_u16(), ok, "{what}");
-    }
+    let mut answers = async |all: &[(&str, Bytes, Option<ErrorCode>)]| {
+        for (what, frame, refused) in all {
+            raw.write_all(frame).await.unwrap();
+            let (action, body) = read_frame(&mut raw).await.expect("an answer");
+            let code = body.get(8..10).map(|code| u16::from_le_bytes([code[0], code[1]]));
+            assert_eq!(code.and_then(ErrorCode::from_u16), *refused, "{what}");
+            assert_eq!(action == Action::RepOk.as_u16(), refused.is_none(), "{what}");
+        }
+    };
+    let (full, taken) =
+        (Some(ErrorCode::InvalidEntryCount), Some(ErrorCode::InvalidSubscriptionFilter));
+    answers(&[
+        ("the first", open(1, one), None),
+        ("the second", open(2, one), None),
+        ("closed for another consumer", close(2, two), None),
+        ("so it is still open", open(3, one), full),
+        ("its id is taken", open(2, two), taken),
+        ("closed", close(2, one), None),
+        ("there is room", open(3, one), None),
+        ("for one", open(4, one), full),
+    ])
+    .await;
 
-    // The consumer goes first, then the handle.
-    for name in [b"a", b"b", b"c"] {
-        let consumer = make_consumer(&client, stream, name, b"").await;
-        let opened = client.subscribe(stream, consumer, b"").await.expect("room for one");
-        client.delete_consumer(consumer).await.expect("delete consumer");
-        drop(opened);
-    }
+    // Nobody closes those of a consumer that is gone.
+    client.delete_consumer(one).await.expect("delete consumer");
+    answers(&[
+        ("its id is free", open(1, two), None),
+        ("room for both", open(5, two), None),
+        ("not for three", open(6, two), full),
+        ("no consumer to close it for", close(3, one), Some(ErrorCode::ConsumerNotFound)),
+    ])
+    .await;
     server.shutdown().await;
 }

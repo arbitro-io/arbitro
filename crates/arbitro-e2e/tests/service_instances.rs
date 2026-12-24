@@ -241,6 +241,31 @@ async fn closing_ends_the_requests_that_wait() {
     server.shutdown().await;
 }
 
+/// The reply is a message, and comes behind those that nobody reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_answered_with_half_the_limit_unread() {
+    let mut server = TestServerBuilder::new().spawn().await;
+    let other = server.connect().await;
+    let slow = other.service("slow").build().await.unwrap();
+    slow.handle(b"work", |_| async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        Ok(b"done".to_vec())
+    });
+    let stream = StreamBuilder::new(b"half").filter(b"half.>").create(&other).await.unwrap();
+    for _ in 0..400 {
+        other.publish_wait(stream, b"half.a", Bytes::from(vec![7; 8 << 10])).await.unwrap();
+    }
+    let config = ClientConfig { max_buffered_bytes: 4 << 20, ..Default::default() };
+    let client = server.connect_with_config(config).await;
+    let caller = client.service("caller").build().await.unwrap();
+    let consumer = ConsumerBuilder::new(b"half").ack_policy(AckPolicy::None);
+    let consumer = consumer.create(&client, stream).await.unwrap();
+    let asked = caller.request("slow", b"work", Bytes::new(), BUDGET_MS);
+    let (heard, _unread) = tokio::join!(asked, client.subscribe(stream, consumer, b""));
+    assert_eq!(&heard.unwrap()[..], b"done");
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_that_runs_when_the_service_closes_is_answered() {
     let mut server = TestServerBuilder::new().spawn().await;

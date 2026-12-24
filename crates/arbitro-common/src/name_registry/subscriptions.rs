@@ -3,16 +3,28 @@
 
 use arbitro_engine_v2::types::{ConsumerId, SubscriptionId};
 
-use super::{Inner, NameRegistry};
+use super::{Inner, Map, NameRegistry};
 
 impl Inner {
-    fn uncount_subscriptions(&mut self, connection_id: u64, n: u32) {
-        if let Some(held) = self.subscription_counts.get_mut(&connection_id) {
-            *held = held.saturating_sub(n);
+    fn uncount_subscription(counts: &mut Map<u64, u32>, connection_id: u64) {
+        if let Some(held) = counts.get_mut(&connection_id) {
+            *held = held.saturating_sub(1);
             if *held == 0 {
-                self.subscription_counts.remove(&connection_id);
+                counts.remove(&connection_id);
             }
         }
+    }
+
+    /// Cold: looks at every subscription.
+    pub(super) fn drop_subscriptions(&mut self, gone: impl Fn(u64, ConsumerId) -> bool) {
+        let counts = &mut self.subscription_counts;
+        self.subscriptions.retain(|&(conn, _), &mut (_, consumer)| {
+            let gone = gone(conn, consumer);
+            if gone {
+                Self::uncount_subscription(counts, conn);
+            }
+            !gone
+        });
     }
 }
 
@@ -73,23 +85,17 @@ impl NameRegistry {
     pub fn forget_subscription(&self, connection_id: u64, client_id: u32) {
         let mut g = self.inner.lock();
         if g.subscriptions.remove(&(connection_id, client_id)).is_some() {
-            g.uncount_subscriptions(connection_id, 1);
+            Inner::uncount_subscription(&mut g.subscription_counts, connection_id);
         }
     }
 
     /// An Unsubscribe that names only the consumer ends all of them.
     pub fn drop_consumer_subscriptions(&self, connection_id: u64, consumer: ConsumerId) {
-        let mut g = self.inner.lock();
-        let before = g.subscriptions.len();
-        g.subscriptions.retain(|&(conn, _), &mut (_, c)| conn != connection_id || c != consumer);
-        let dropped = (before - g.subscriptions.len()) as u32;
-        g.uncount_subscriptions(connection_id, dropped);
+        self.inner.lock().drop_subscriptions(|conn, of| conn == connection_id && of == consumer);
     }
 
     /// The connection is gone.
     pub fn drop_connection_subscriptions(&self, connection_id: u64) {
-        let mut g = self.inner.lock();
-        g.subscriptions.retain(|&(conn, _), _| conn != connection_id);
-        g.subscription_counts.remove(&connection_id);
+        self.inner.lock().drop_subscriptions(|conn, _| conn == connection_id);
     }
 }

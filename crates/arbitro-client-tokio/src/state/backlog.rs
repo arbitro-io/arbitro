@@ -40,6 +40,8 @@ pub(crate) struct Backlog {
     limit_bytes: i64,
     /// Signed: a message can be taken before the reader has counted it.
     held_bytes: AtomicI64,
+    /// How many wait for a reply that comes as a message.
+    awaited: AtomicUsize,
     paused: AtomicBool,
     wake: Notify,
 }
@@ -49,6 +51,7 @@ impl Backlog {
         Self {
             limit_bytes: i64::try_from(limit_bytes).unwrap_or(i64::MAX),
             held_bytes: AtomicI64::new(0),
+            awaited: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             wake: Notify::new(),
         }
@@ -61,15 +64,27 @@ impl Backlog {
         self.held_bytes.fetch_add(bytes as i64, SeqCst);
     }
 
-    /// Uncount what the application took. `true` when that crossed one of the
-    /// two low marks, half and a quarter of the limit.
+    /// Uncount what the application took. `true` when that crossed a mark below
+    /// which a stopped reader may go on: the limit, or a quarter of it.
     #[inline]
     fn take(&self, bytes: usize) -> bool {
         let before = self.held_bytes.fetch_sub(bytes as i64, SeqCst);
         let after = before - bytes as i64;
-        [self.limit_bytes / 2, self.limit_bytes / 4]
+        [self.limit_bytes, self.limit_bytes / 4]
             .iter()
             .any(|&mark| before >= mark && after < mark)
+    }
+
+    /// The reader goes on for a reply that comes as a message, as it does for
+    /// any other, until this is dropped.
+    pub fn await_message(&self) -> Awaited<'_> {
+        self.awaited.fetch_add(1, SeqCst);
+        self.nudge();
+        Awaited(self)
+    }
+
+    pub fn awaited(&self) -> usize {
+        self.awaited.load(SeqCst)
     }
 
     /// No low mark: whoever stopped at half the limit has to read for a reply.
@@ -118,6 +133,15 @@ struct Resume<'a>(&'a AtomicBool);
 impl Drop for Resume<'_> {
     fn drop(&mut self) {
         self.0.store(false, SeqCst);
+    }
+}
+
+/// Somebody waits for a reply that comes as a message.
+pub(crate) struct Awaited<'a>(&'a Backlog);
+
+impl Drop for Awaited<'_> {
+    fn drop(&mut self) {
+        self.0.awaited.fetch_sub(1, SeqCst);
     }
 }
 
@@ -193,7 +217,7 @@ impl DeliveryRx {
         n
     }
 
-    /// Only the reader adds, and not while it is stopped, so each low mark is
+    /// Only the reader adds, and not while it is stopped, so each mark is
     /// crossed once per stop: that crossing is the only wakeup it needs.
     #[inline]
     fn took(&self, messages: usize, bytes: usize) {
@@ -218,5 +242,22 @@ impl Drop for DeliveryRx {
             self.took(1, msg.held_bytes());
         }
         self.backlog.nudge();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn whoever_stopped_at_the_limit_goes_on_below_it() {
+        let backlog = Arc::new(Backlog::new(100));
+        let (_tx, rx) = delivery_queue(Arc::clone(&backlog));
+        backlog.add(120);
+        let stopped = backlog.hold_while(|_| backlog.over_limit());
+        let taken = async { rx.took(0, 30) };
+        let both = async { tokio::join!(stopped, taken) };
+        tokio::time::timeout(Duration::from_secs(1), both).await.expect("nobody woke it");
     }
 }

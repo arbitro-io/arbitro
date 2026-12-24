@@ -162,7 +162,8 @@ at a time.
   one that asked for it, and stayed when that one was deleted. It is now of its
   consumer alone, also inside a queue group.
 - A `max_subject_inflight` of `0` stopped the subject for good, and nothing said
-  so. It is no limit, like every other `0`.
+  so. It is no limit, like every other `0`, also for one subject beside a limit
+  for a pattern.
 - What a subscription left without an ack was not always given to the others of
   its consumer or group. It was lost when it was handed on more than once, when
   the one that took it was still behind, when more than 64 subscriptions were

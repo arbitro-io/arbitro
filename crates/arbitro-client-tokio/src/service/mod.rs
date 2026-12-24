@@ -167,6 +167,7 @@ impl Service {
         timeout_ms: u64,
     ) -> Result<Bytes, ClientError> {
         let expected = self.replies.expect_one()?;
+        let _awaited = self.client.inner.backlog.await_message();
         let asked = async {
             let stream = self.stream_of(target).await?;
             let reply_to = encode_reply_to(self.stream_id, expected.subject().as_bytes());

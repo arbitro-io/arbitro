@@ -263,8 +263,8 @@ impl Subscriptions {
     // ── Reconnect ───────────────────────────────────────────────────────
 
     /// The frames that open every subscription again. One whose request is
-    /// still `awaited` is not open yet: its own frame is on the way, and a
-    /// second one would be answered with an error.
+    /// still `awaited` is not open yet: its own frame is on the way, and with a
+    /// second one all that waits there would come twice.
     pub fn replay_frames(
         &self,
         next_seq: impl Fn() -> u64,

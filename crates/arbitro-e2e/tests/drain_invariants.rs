@@ -769,19 +769,20 @@ async fn a_subject_limit_of_zero_is_no_limit() {
     let stream_id = create_stream(&client, b"zero", b"zero.>").await;
     let consumer_id = ConsumerBuilder::new(b"zero")
         .ack_policy(AckPolicy::Explicit)
-        .max_subject_inflight(b"zero.>", 0)
-        .max_subject_inflight(b"zero.few", 1)
+        .max_subject_inflight(b"zero.*", 1)
+        .max_subject_inflight(b"zero.free", 0)
+        .max_subject_inflight(b"zero.a.>", 0)
         .create(&client, stream_id)
         .await
         .unwrap();
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
-    for subject in [b"zero.few".as_slice(), b"zero.few", b"zero.all", b"zero.all"] {
+    for subject in [b"zero.few".as_slice(), b"zero.free", b"zero.a.b"].repeat(2) {
         client.publish_wait(stream_id, subject, Bytes::from_static(b"x")).await.unwrap();
     }
-    let got = drain_n(&mut handle, 4, Duration::from_secs(1)).await;
+    let got = drain_n(&mut handle, 6, Duration::from_secs(1)).await;
     let mut got: Vec<_> = got.iter().map(|m| m.seq).collect();
     got.sort();
-    assert_eq!(got, [1, 3, 4], "nothing was acked, and only `few` has a limit");
+    assert_eq!(got, [1, 2, 3, 5, 6], "nothing was acked, and only `few` has a limit");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

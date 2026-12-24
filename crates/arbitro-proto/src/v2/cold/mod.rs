@@ -296,8 +296,9 @@ cold_body! {
 
 /// Per-entry rejection inside [`RepSubscribeBatch`]. `code` is an
 /// `ErrorCode` as u16 — `InvalidSubscriptionFilter` when the filter
-/// escapes the consumer's slice, `ConsumerNotFound` when the entry names
-/// a consumer that does not exist.
+/// escapes the consumer's slice or the id is taken, `ConsumerNotFound` when
+/// the entry names a consumer that does not exist, `InvalidEntryCount` when
+/// the connection has as many as it may.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SubscribeReject {
     pub subscription_id: u32,

@@ -50,8 +50,9 @@ pub enum ErrorCode {
     /// The consumer's filter reaches outside its stream's slice, or nests
     /// strictly inside a sibling consumer's. The consumer was NOT created.
     InvalidConsumerFilter = 0x0305,
-    /// The subscription's filter reaches outside its consumer's, or the
-    /// subscription arrived without an id of its own. Nothing was created.
+    /// The subscription's filter reaches outside its consumer's, or it arrived
+    /// without an id of its own: `0`, or that of one that is open for another
+    /// consumer. Nothing was created.
     InvalidSubscriptionFilter = 0x0306,
 
     // 0x04xx — Delivery

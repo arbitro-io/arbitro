@@ -21,6 +21,8 @@ impl Inner {
         slot(&mut self.consumer_filters, id.0).clear();
         self.consumer_deliver.remove(&id);
         self.consumer_progress.remove(&id);
+        // Nobody has to close them, and the next consumer gets this id.
+        self.drop_subscriptions(|_, of| of == id);
         let _ = self.consumer_pool.free(id.0);
         Some(id)
     }
