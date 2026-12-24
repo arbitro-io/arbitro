@@ -157,7 +157,7 @@ jobs:
             [ "${version%%.*}" -gt 0 ] && tags="$tags,$IMAGE:${version%%.*}"
           fi
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         if: github.event_name == 'push'
         with:
           registry: ghcr.io
