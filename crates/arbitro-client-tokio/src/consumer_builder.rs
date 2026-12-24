@@ -81,7 +81,7 @@ impl<'a> ConsumerBuilder<'a> {
     }
 
     /// How many messages may be delivered and not acked. Only with
-    /// [`AckPolicy::Explicit`].
+    /// [`AckPolicy::Explicit`]. `0`, the default, is 1000.
     pub fn max_inflight(mut self, v: u16) -> Self {
         self.max_inflight = v;
         self

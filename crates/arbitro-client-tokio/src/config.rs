@@ -68,7 +68,7 @@ pub struct ClientConfig {
     /// waiting, unless a reply is awaited. At the limit it stops all the same:
     /// a request then times out unless messages are taken meanwhile. So where a
     /// handler makes requests, give its consumer a `max_inflight` whose
-    /// messages fit in here: without one all that is in the stream comes.
+    /// messages fit in here: the default, 1000, does up to 64 KB each.
     pub max_buffered_bytes: usize,
 
     /// Durable redelivery-dedup store (WAL), including **where it lives**.

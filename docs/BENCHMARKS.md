@@ -28,7 +28,7 @@ its own. The clock stops when the broker has confirmed the last message.
 |---|---|
 | Reading 300,000 stored messages, one consumer | 3.18M (3.13–3.55) |
 | Receive and ack each, at most 256 in flight | 0.65M (0.62–0.66) |
-| Receive and ack each, no limit in flight | 3.60M (3.10–3.73) |
+| Receive and ack each, at most 65,535 in flight | 3.60M (3.10–3.73) |
 | The same with 4 clients | 4.14M (4.12–4.14) |
 
 For the acks the broker runs inside the bench.

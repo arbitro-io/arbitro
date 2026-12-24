@@ -27,7 +27,7 @@ it. Messages are told apart by `created_at_seq`, the stream's birth seq.
    - *Invariant*: Only with `AckPolicy::Explicit`. With `None` nothing would free a full subject, so `catalog/consumers.rs` drops the limits. It drops one of `0` too: that is no limit.
    - *Invariant*: Set at creation. Creating the consumer again with another configuration is `InvalidConsumerConfig`, and the old one stays.
 4. **`max_inflight`**: Total outstanding pendings per `ConsumerId`.
-   - *Invariant*: Only with `AckPolicy::Explicit`. `0` on the wire is no limit, `u32::MAX` in the engine.
+   - *Invariant*: Only with `AckPolicy::Explicit`. `0` on the wire is `DEFAULT_MAX_INFLIGHT`, 1000: a reply waits behind what the client has not taken yet, so a whole backlog must not go out at once. With `None` there is no limit, `u32::MAX` in the engine.
 5. **Pause / Resume**: Sets `paused = true` on bindings.
    - *Invariant*: Cached on `ActiveBinding`. Paused consumers still accumulate pendings already in-flight.
 6. **Ack / Nack**: `Ack` removes pending; `Nack` flags for redelivery.

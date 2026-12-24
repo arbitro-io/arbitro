@@ -23,7 +23,7 @@
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder};
+use arbitro_client_tokio::{AckPolicy, BatchEntry, Client, ConsumerBuilder};
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -695,6 +695,37 @@ async fn ack_policy_explicit_does_enforce_max_inflight() {
     assert_eq!(got.len(), 2, "the first two need no ack");
     let third = recv_within(&mut handle, Duration::from_millis(300)).await;
     assert!(third.is_none(), "max_inflight is 2, and nothing was acked");
+}
+
+/// Without a limit the whole backlog went out at once, and every reply of the
+/// connection had to wait behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_consumer_that_sets_no_max_inflight_gets_1_000() {
+    const DEFAULT: usize = 1_000;
+    let server = TestServerBuilder::new().spawn().await;
+    let client = server.connect().await;
+    let stream_id = create_stream(&client, b"unset", b"unset.>").await;
+    let batch: Vec<_> = (0..DEFAULT)
+        .map(|_| BatchEntry::new(b"unset.a", Bytes::from_static(b"x")))
+        .collect();
+    for _ in 0..2 {
+        client.publish_batch_wait(stream_id, &batch).await.unwrap();
+    }
+    let consumer_id = ConsumerBuilder::new(b"unset")
+        .ack_policy(AckPolicy::Explicit)
+        .create(&client, stream_id)
+        .await
+        .unwrap();
+    let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
+
+    let got = drain_n(&mut handle, DEFAULT, Duration::from_secs(20)).await;
+    assert_eq!(got.len(), DEFAULT, "these need no ack");
+    let more = recv_within(&mut handle, Duration::from_millis(300)).await;
+    assert!(more.is_none(), "nothing was acked");
+
+    got[0].ack();
+    let next = recv_within(&mut handle, Duration::from_secs(5)).await;
+    assert_eq!(next.map(|m| m.seq), Some(DEFAULT as u64 + 1), "an ack makes room for one");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

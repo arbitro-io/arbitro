@@ -17,6 +17,9 @@ use crate::shard::ShardRouter;
 const DELIVER_NEW: u8 = 1;
 /// `DeliverMode::Fanout`.
 const FANOUT: u8 = 0;
+/// For a consumer that sets none. Replies wait behind what a client has not
+/// taken yet, so a whole backlog must not go out at once.
+const DEFAULT_MAX_INFLIGHT: u32 = 1_000;
 
 pub(super) async fn create(
     router: &ShardRouter,
@@ -194,9 +197,9 @@ fn config(
         durable: true,
         ack_policy,
         max_inflight: match asked.max_inflight {
-            0 => u32::MAX,
             // GAP-2: what is not acked is never in flight.
             _ if ack_policy == AckPolicy::None => u32::MAX,
+            0 => DEFAULT_MAX_INFLIGHT,
             max => u32::from(max),
         },
         ack_wait_ms: asked.ack_wait_ms,

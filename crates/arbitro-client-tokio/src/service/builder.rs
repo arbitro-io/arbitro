@@ -38,7 +38,7 @@ impl ServiceBuilder {
     }
 
     /// How many requests are handled at once, by all instances of the service
-    /// together (default: 1024). At most 65535; `0` is no limit.
+    /// together (default: 1024). At most 65535; `0` is 1000.
     pub fn max_inflight(mut self, n: u32) -> Self {
         self.max_inflight = n;
         self

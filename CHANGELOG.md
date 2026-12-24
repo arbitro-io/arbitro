@@ -24,6 +24,17 @@ oldest messages. Check the limits of your streams before you upgrade.
 - A setting without effect is named in the log: more than one replica, the
   retention `interest`, and a retention or discard that does not exist.
 
+### Behaviour change — a consumer has a `max_inflight` by default
+
+**A consumer with acks that sets no `max_inflight` gets 1000.** It had no limit,
+also one created before the upgrade. The broker sent all that was in the stream
+at once, and the reply to a publish made by the handler had to wait behind it: with
+more than 64 MiB on its way every such publish timed out.
+
+- A consumer that holds more than 1000 messages before it acks them has to ask for
+  more, 65,535 at most. There is no "no limit" any more.
+- Nothing changes without acks (`AckPolicy::None`).
+
 ### Behaviour change — settings and permissions count
 
 - **A setting that cannot be understood stops the start.** A typo in

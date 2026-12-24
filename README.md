@@ -244,7 +244,7 @@ Headers use a zero-copy TLV wire format -- no serialization overhead on the brok
 ### Consume at your own speed
 
 The broker delivers up to `max_inflight` messages, then waits for an ack before
-it sends another. `0` is no limit.
+it sends another. The default is 1000, the most is 65535.
 
 ```rust,no_run
 use arbitro_client_tokio::{AckPolicy, Client, ClientError, ConsumerBuilder};

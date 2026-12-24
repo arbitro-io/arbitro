@@ -99,7 +99,7 @@ impl Default for QueueOptions {
             filter: Vec::new(),
             // 0 = broker default redelivery deadline.
             ack_wait_ms: 0,
-            // 0 = unlimited in-flight.
+            // 0 = broker default, 1000.
             max_inflight: 0,
             deliver_policy: DeliverPolicy::All,
             start_seq: 0,
@@ -134,8 +134,8 @@ impl QueueOptions {
         self
     }
 
-    /// Cap on delivered-but-unacked messages for the whole queue. `0` is
-    /// unlimited. This is the queue's backpressure valve.
+    /// Cap on delivered-but-unacked messages for the whole queue. `0`, the
+    /// default, is 1000. This is the queue's backpressure valve.
     pub fn max_inflight(mut self, n: u16) -> Self {
         self.max_inflight = n;
         self
@@ -171,7 +171,7 @@ mod tests {
         let o = QueueOptions::new();
         assert!(o.filter.is_empty(), "no filter — the queue sees everything");
         assert_eq!(o.ack_wait_ms, 0, "0 defers to the broker default");
-        assert_eq!(o.max_inflight, 0, "0 means unlimited in-flight");
+        assert_eq!(o.max_inflight, 0, "0 defers to the broker default");
         assert_eq!(o.deliver_policy, DeliverPolicy::All);
         assert_eq!(o.start_seq, 0);
         assert!(o.subject_limits.is_empty());
