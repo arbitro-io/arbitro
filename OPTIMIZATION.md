@@ -36,7 +36,7 @@ loopback are not a network. The difference counts, not the number.
 | After a reconnect a client asks for its subscriptions in batches | 5,000 are back after 2.2 s in Rust, 2.3 s in Go, 2.7 s in TypeScript | 0.03, 0.02, 0.04 s |
 | What the drain wants to know of all the subscriptions of a consumer it asks once, and one that finds the window used up reads nothing | A backlog of 200,000 for one consumer: 0.18M msg/s with 1,000 subscriptions, 0.03M with 5,000 | 2.4 to 2.9M, 0.27 to 0.31M |
 | | The same with acks and a window of 1,000: 0.15M, 0.04 to 0.07M | 0.6 to 0.7M, 0.27M |
-| An `Unsubscribe` takes those right behind it along, with one copy for the drain | 5,000 closed one by one: 1.9 s, two cores busy, and the others waited up to 79 ms for the shard | 11 ms, 8 ms |
+| An `Unsubscribe` takes along those of its shard that arrived with it, with one copy for the drain | 5,000 closed one by one: 1.9 s, two cores busy, and the others waited up to 79 ms for the shard | 11 ms, 8 ms |
 
 ## Tried and left out
 

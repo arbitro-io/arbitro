@@ -283,3 +283,92 @@ async fn those_that_wait_to_be_closed_are_closed_with_the_first() {
     server.shutdown().await;
     assert!(!has(&got, b"s.7"), "it waited for its turn");
 }
+
+/// The row is for two shards, and one of its frames names the consumer of
+/// another: that one closes nothing, also when it is read ahead of its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_for_two_shards_closes_each_where_it_is() {
+    use arbitro_proto::action::Action;
+    use arbitro_proto::v2::cold::{ColdBody, Subscribe, Unsubscribe};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut server = TestServerBuilder::new().shard_count(2).spawn().await;
+    let client = server.connect().await;
+    let left = make_stream(&client, b"left", b"left.>").await;
+    let right = make_stream(&client, b"right", b"right.>").await;
+    let on_left = make_consumer(&client, left, b"left", b"").await;
+    let on_right = make_consumer(&client, right, b"right", b"").await;
+
+    let mut row = Vec::new();
+    for (id, consumer_id) in [(1, on_left), (2, on_right), (3, on_right), (4, on_right)] {
+        let filters = if id == 1 { vec![] } else { vec![format!("right.{id}").into_bytes()] };
+        row.extend_from_slice(&Subscribe { consumer_id, subscription_id: id, filters }.encode(1));
+    }
+    for (id, consumer_id) in [(1, on_left), (3, on_right), (2, on_left), (2, on_right)] {
+        let close = Unsubscribe { consumer_id, subscription_id: Some(id) };
+        row.extend_from_slice(&close.encode(1));
+    }
+    let mut raw = raw_connection(&server.addr).await;
+    raw.write_all(&row).await.unwrap();
+    for frame in 0..8 {
+        let action = read_frame(&mut raw).await.expect("an answer").0;
+        assert_eq!(action, Action::RepOk.as_u16(), "frame {frame}");
+    }
+    for subject in [b"right.2", b"right.3", b"right.4"] {
+        client.publish_wait(right, subject, Bytes::from_static(b"x")).await.expect("publish");
+    }
+    let mut got = Vec::new();
+    let has = |got: &[u8], what: &[u8]| got.windows(what.len()).any(|of| of == what);
+    let what_is_open = async {
+        while !has(&got, b"right.4") {
+            assert_ne!(raw.read_buf(&mut got).await.unwrap(), 0, "hung up on");
+        }
+    };
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(5), what_is_open).await;
+    waited.expect("what nobody closed");
+    server.shutdown().await;
+    assert_eq!((has(&got, b"right.2"), has(&got, b"right.3")), (false, false));
+}
+
+/// A connection has as many subscriptions open as it is counted for.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_is_closed_is_no_longer_counted() {
+    use arbitro_proto::action::Action;
+    use arbitro_proto::v2::cold::{ColdBody, Subscribe, Unsubscribe};
+    use tokio::io::AsyncWriteExt;
+    let mut server = TestServerBuilder::new().max_subscriptions_per_conn(2).spawn().await;
+    let client = server.connect().await;
+    let stream = make_stream(&client, b"s", b"s.>").await;
+    let one = make_consumer(&client, stream, b"one", b"").await;
+    let two = make_consumer(&client, stream, b"two", b"").await;
+
+    let open = |subscription_id, consumer_id| {
+        Subscribe { consumer_id, subscription_id, filters: vec![] }.encode(1)
+    };
+    let close = |subscription_id, consumer_id| {
+        Unsubscribe { consumer_id, subscription_id: Some(subscription_id) }.encode(1)
+    };
+    let mut raw = raw_connection(&server.addr).await;
+    for (what, frame, ok) in [
+        ("the first", open(1, one), true),
+        ("the second", open(2, one), true),
+        ("closed for another consumer", close(2, two), true),
+        ("so it is still open", open(3, one), false),
+        ("its id is taken", open(2, two), false),
+        ("closed", close(2, one), true),
+        ("there is room", open(3, one), true),
+        ("for one", open(4, one), false),
+    ] {
+        raw.write_all(&frame).await.unwrap();
+        let action = read_frame(&mut raw).await.expect("an answer").0;
+        assert_eq!(action == Action::RepOk.as_u16(), ok, "{what}");
+    }
+
+    // The consumer goes first, then the handle.
+    for name in [b"a", b"b", b"c"] {
+        let consumer = make_consumer(&client, stream, name, b"").await;
+        let opened = client.subscribe(stream, consumer, b"").await.expect("room for one");
+        client.delete_consumer(consumer).await.expect("delete consumer");
+        drop(opened);
+    }
+    server.shutdown().await;
+}

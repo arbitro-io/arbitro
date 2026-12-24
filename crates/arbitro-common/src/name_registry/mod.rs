@@ -25,6 +25,7 @@ use arbitro_engine_v2::types::{ConsumerId, QueueId, StreamId, SubscriptionId};
 // panicking.
 use parking_lot::Mutex;
 
+pub use self::subscriptions::SubscriptionRefused;
 use crate::id_pool::{IdPool, PoolSnapshot};
 use crate::progress::Progress;
 

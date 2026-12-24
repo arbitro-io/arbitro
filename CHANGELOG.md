@@ -169,6 +169,12 @@ at a time.
   gone, and when several of one socket had filters that overlap.
 - A subscription that took over the same message from two that were gone had one
   place less in its window from then on.
+- An `Unsubscribe` with the wrong consumer was answered "ok", and the
+  subscription went on without counting. It still leaves it open, and counts it.
+  A subscription with the id of one that is open for another consumer is refused
+  with `InvalidSubscriptionFilter`.
+- The subscriptions of a deleted consumer counted until their connection ended:
+  one that made and deleted consumers could not subscribe any more after 10,000.
 - A subscriber of one literal subject got nothing when somebody else was
   subscribed to another one with the same 32-bit hash.
 - The broker kept about 85 bytes for every connection that had ever subscribed.

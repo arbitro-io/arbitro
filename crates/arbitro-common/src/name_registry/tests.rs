@@ -190,17 +190,20 @@ fn a_connection_has_the_subscriptions_it_may_have() {
     let (one, other) = (ConsumerId(1), ConsumerId(2));
     let (a, new) = r.resolve_subscription(10, 1, one).unwrap();
     assert!(new);
-    assert_eq!(r.resolve_subscription(10, 1, one), Some((a, false)));
+    assert_eq!(r.resolve_subscription(10, 1, one), Ok((a, false)));
+    assert_eq!(r.resolve_subscription(10, 1, other), Err(SubscriptionRefused::Taken));
     let (b, _) = r.resolve_subscription(10, 2, other).unwrap();
-    assert_eq!(r.resolve_subscription(10, 3, one), None);
+    assert_eq!(r.resolve_subscription(10, 3, one), Err(SubscriptionRefused::TooMany));
     let (elsewhere, _) = r.resolve_subscription(11, 1, one).unwrap();
     assert!(a != b && a != elsewhere && b != elsewhere);
+    assert_eq!((r.subscription_for(10, 1, one), r.subscription_for(10, 1, other)), (Some(a), None));
 
     r.drop_consumer_subscriptions(10, one);
-    assert_eq!((r.subscription_for(10, 1), r.subscription_for(10, 2)), (None, Some(b)));
-    assert!(r.resolve_subscription(10, 3, one).is_some(), "there is room again");
+    let left = |conn, id, of| r.subscription_for(conn, id, of);
+    assert_eq!((left(10, 1, one), left(10, 2, other)), (None, Some(b)));
+    assert!(r.resolve_subscription(10, 3, one).is_ok(), "there is room again");
     r.drop_connection_subscriptions(10);
-    assert_eq!((r.subscription_for(10, 2), r.subscription_for(11, 1)), (None, Some(elsewhere)));
+    assert_eq!((left(10, 2, other), left(11, 1, one)), (None, Some(elsewhere)));
 }
 
 fn progress(of: &[(&str, u64, &[u64])]) -> Progress {

@@ -16,37 +16,53 @@ impl Inner {
     }
 }
 
+/// Why a subscription gets no id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionRefused {
+    /// The connection has one of another consumer under that number.
+    Taken,
+    /// The connection has as many as it may.
+    TooMany,
+}
+
 impl NameRegistry {
     /// The broker's id for a subscription, and whether it is new. The same one
     /// is the same id again.
     ///
-    /// `None`: the connection has as many as it may. One whose subscribe then
-    /// fails is taken back with [`Self::forget_subscription`].
+    /// One whose subscribe then fails is taken back with
+    /// [`Self::forget_subscription`].
     pub fn resolve_subscription(
         &self,
         connection_id: u64,
         client_id: u32,
         consumer: ConsumerId,
-    ) -> Option<(SubscriptionId, bool)> {
+    ) -> Result<(SubscriptionId, bool), SubscriptionRefused> {
         let mut g = self.inner.lock();
         let key = (connection_id, client_id);
-        if let Some(entry) = g.subscriptions.get_mut(&key) {
-            entry.1 = consumer;
-            return Some((entry.0, false));
+        if let Some(&(id, of)) = g.subscriptions.get(&key) {
+            return if of == consumer { Ok((id, false)) } else { Err(SubscriptionRefused::Taken) };
         }
         let held = g.subscription_counts.get(&connection_id).copied().unwrap_or(0);
         if g.max_subscriptions_per_conn > 0 && held >= g.max_subscriptions_per_conn {
-            return None;
+            return Err(SubscriptionRefused::TooMany);
         }
         let id = SubscriptionId(g.next_subscription);
         g.next_subscription += 1;
         g.subscriptions.insert(key, (id, consumer));
         g.subscription_counts.insert(connection_id, held + 1);
-        Some((id, true))
+        Ok((id, true))
     }
 
-    pub fn subscription_for(&self, connection_id: u64, client_id: u32) -> Option<SubscriptionId> {
-        self.inner.lock().subscriptions.get(&(connection_id, client_id)).map(|e| e.0)
+    /// `None` also for one of another consumer.
+    pub fn subscription_for(
+        &self,
+        connection_id: u64,
+        client_id: u32,
+        consumer: ConsumerId,
+    ) -> Option<SubscriptionId> {
+        let g = self.inner.lock();
+        let &(id, of) = g.subscriptions.get(&(connection_id, client_id))?;
+        (of == consumer).then_some(id)
     }
 
     /// 0 = as many as it wants.
