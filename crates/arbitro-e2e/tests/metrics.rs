@@ -49,12 +49,13 @@ async fn everything_that_goes_through_is_counted() {
 
     let mut body = String::new();
     let mut counted = [0; 4];
-    // Nothing says when an ack has arrived.
+    // Nothing says when an ack has arrived. It may do so while a page is written,
+    // between what is pending and what was acked.
     for _ in 0..50 {
         body = http_get(&addr, "/metrics", "").await;
         counted = ["publish", "deliver", "ack", "nack"]
             .map(|what| total(&body, &format!("arbitro_{what}_total")));
-        if counted[2] == 5 {
+        if counted[2] == 5 && total(&body, "arbitro_ack_pending") == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
