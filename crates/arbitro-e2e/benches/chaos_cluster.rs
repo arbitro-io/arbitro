@@ -2,19 +2,24 @@
 //!
 //! ## Scenario
 //!
+//! A 3-node cluster elects a leader, then:
+//!
 //! | t   | Event |
 //! |-----|-------|
-//! | 0s  | 3-node cluster boots, waits for leader election (~8s) |
-//! | 8s  | Client connects to leader, publishers start |
-//! | 14s | Leader killed (shutdown) |
-//! | 16s | Re-election completes, client reconnects to surviving node |
-//! | 26s | Run ends, verify zero loss |
+//! | 0s  | Publishers and consumer start on the leader |
+//! | 5s  | Consumer goes away, publishers go on: messages wait unread |
+//! | 6s  | Leader killed (shutdown) |
+//! | 8s  | Publishers and consumer reconnect to the new leader |
+//! | 18s | Run ends, verify zero loss |
 //!
 //! ## Loss invariant
 //!
-//! `acked_seqs <= received_seqs` — every server-confirmed message eventually
-//! delivered. Duplicates (redelivery after reconnect) are expected and handled
-//! by the `HashSet` deduplication.
+//! `acked_ids <= received_ids` — every server-confirmed message eventually
+//! delivered. A message is known by the id in its payload, not by its seq: a
+//! node that lacks the messages of the old leader starts again at seq 1.
+//!
+//! **It fails today**, by the messages that were unread at 6s: a cluster does
+//! not copy messages between nodes yet (README, "Clustering").
 
 #![cfg(feature = "cluster")]
 
@@ -195,7 +200,8 @@ async fn producer(
     err_cnt: Arc<AtomicU64>,
 ) {
     let subj = format!("prod.{id}");
-    let payload = vec![id as u8; 32];
+    let mut payload = [0; 32];
+    let mut msg_id = id << 32;
     let interval = Duration::from_nanos(1_000_000_000 / RATE.max(1));
 
     let mut client: Option<Client> = None;
@@ -220,6 +226,8 @@ async fn producer(
             tick = Instant::now();
         }
 
+        msg_id += 1;
+        payload[..8].copy_from_slice(&msg_id.to_le_bytes());
         let fut = client.as_ref().unwrap().publish_wait(
             sid,
             subj.as_bytes(),
@@ -228,9 +236,8 @@ async fn producer(
         let result = tokio::time::timeout(PUBLISH_TIMEOUT, fut).await;
 
         match result {
-            Ok(Ok(b)) => {
-                let seq = u64::from_le_bytes(b[..8].try_into().unwrap());
-                acked.lock().unwrap().insert(seq);
+            Ok(Ok(_)) => {
+                acked.lock().unwrap().insert(msg_id);
                 ok_cnt.fetch_add(1, Relaxed);
             }
             _ => {
@@ -259,7 +266,7 @@ async fn consumer_loop(
     cur_sid: Arc<AtomicU32>,
     cur_cid: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
-    recv_seqs: Arc<std::sync::Mutex<HashSet<u64>>>,
+    recv_ids: Arc<std::sync::Mutex<HashSet<u64>>>,
     recv_total: Arc<AtomicU64>,
     reconnect_cnt: Arc<AtomicU64>,
 ) {
@@ -283,30 +290,20 @@ async fn consumer_loop(
             }
         };
 
-        loop {
+        while cur_cid.load(Relaxed) == cid {
             match tokio::time::timeout(Duration::from_millis(400), sub.recv()).await {
                 Ok(Some(msg)) => {
-                    recv_seqs.lock().unwrap().insert(msg.seq);
+                    let id = u64::from_le_bytes(msg.data()[..8].try_into().unwrap());
+                    recv_ids.lock().unwrap().insert(id);
                     recv_total.fetch_add(1, Relaxed);
                     msg.ack();
                 }
-                Ok(None) => {
-                    reconnect_cnt.fetch_add(1, Relaxed);
-                    break;
-                }
-                Err(_timeout) => {
-                    if stop.load(Relaxed) {
-                        return;
-                    }
-                    // addr changed? reconnect.
-                    let new_addr = cur_addr.read().unwrap().clone();
-                    if new_addr != addr {
-                        reconnect_cnt.fetch_add(1, Relaxed);
-                        break;
-                    }
-                }
+                Ok(None) => break,
+                Err(_timeout) if stop.load(Relaxed) => return,
+                Err(_timeout) => {}
             }
         }
+        reconnect_cnt.fetch_add(1, Relaxed);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -349,6 +346,7 @@ async fn main() {
     println!("  producers={N_PRODUCERS}   rate~{RATE} msg/s each   run={RUN_SECS}s");
     println!("  journal=Disk");
     println!("  chaos events:");
+    println!("    t= 5s — consumer away, messages wait unread");
     println!("    t= 6s — leader kill");
     println!("    t= 8s — re-election expected, reconnect to survivor");
     println!();
@@ -419,10 +417,10 @@ async fn main() {
     let prod_stop = Arc::new(AtomicBool::new(false));
     let cons_stop = Arc::new(AtomicBool::new(false));
 
-    let acked_seqs = Arc::new(std::sync::Mutex::new(HashSet::<u64>::new()));
+    let acked_ids = Arc::new(std::sync::Mutex::new(HashSet::<u64>::new()));
     let ok_cnt = Arc::new(AtomicU64::new(0));
     let err_cnt = Arc::new(AtomicU64::new(0));
-    let recv_seqs = Arc::new(std::sync::Mutex::new(HashSet::<u64>::new()));
+    let recv_ids = Arc::new(std::sync::Mutex::new(HashSet::<u64>::new()));
     let recv_total = Arc::new(AtomicU64::new(0));
     let reconnect_cnt = Arc::new(AtomicU64::new(0));
 
@@ -432,7 +430,7 @@ async fn main() {
         Arc::clone(&cur_sid),
         Arc::clone(&cur_cid),
         Arc::clone(&cons_stop),
-        Arc::clone(&recv_seqs),
+        Arc::clone(&recv_ids),
         Arc::clone(&recv_total),
         Arc::clone(&reconnect_cnt),
     ));
@@ -446,7 +444,7 @@ async fn main() {
                 Arc::clone(&cur_addr),
                 Arc::clone(&cur_sid),
                 Arc::clone(&prod_stop),
-                Arc::clone(&acked_seqs),
+                Arc::clone(&acked_ids),
                 Arc::clone(&ok_cnt),
                 Arc::clone(&err_cnt),
             ))
@@ -455,20 +453,27 @@ async fn main() {
 
     // ── Main ticker + chaos events ───────────────────────────────────────
     let run_start = Instant::now();
+    let mut unread = 0;
 
     for t in 1u64..=RUN_SECS {
         tokio::time::sleep(Duration::from_secs(1)).await;
 
+        // ── Chaos: consumer away at t=5 ──────────────────────────────
+        if t == 5 {
+            println!("\n  [chaos] t=5s: consumer goes away, publishers go on ...");
+            cur_cid.store(0, Relaxed);
+        }
+
         // ── Chaos: kill leader at t=6 ────────────────────────────────
         if t == 6 {
+            unread = ok_cnt.load(Relaxed) as usize - recv_ids.lock().unwrap().len();
             println!(
-                "\n  [chaos] t=6s: killing leader (node {}) ...",
+                "\n  [chaos] t=6s: killing leader (node {}) with {unread} messages unread ...",
                 nodes[leader_idx].node_id
             );
             nodes[leader_idx].kill();
             // Signal producers to pause.
             cur_sid.store(0, Relaxed);
-            cur_cid.store(0, Relaxed);
         }
 
         // ── Chaos: reconnect to a surviving node at t=8 ──────────────
@@ -523,7 +528,7 @@ async fn main() {
         let pub_n = ok_cnt.load(Relaxed);
         let err_n = err_cnt.load(Relaxed);
         let recv_n = recv_total.load(Relaxed);
-        let uniq_n = recv_seqs.lock().unwrap().len();
+        let uniq_n = recv_ids.lock().unwrap().len();
         let rc_n = reconnect_cnt.load(Relaxed);
         println!(
             "  [t={t:>2}s] published={pub_n:>5}  received={recv_n:>5} (uniq={uniq_n:>5})  \
@@ -546,15 +551,15 @@ async fn main() {
     );
 
     // ── Drain consumer ───────────────────────────────────────────────────
-    println!("  draining consumer (target={pub_total} unique seqs) ...");
+    println!("  draining consumer (target={pub_total} unique messages) ...");
     let drain_start = Instant::now();
     let drain_deadline = drain_start + Duration::from_secs(30);
-    let mut last_uniq = recv_seqs.lock().unwrap().len();
+    let mut last_uniq = recv_ids.lock().unwrap().len();
     let mut stall_at = Instant::now();
 
     loop {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let uniq = recv_seqs.lock().unwrap().len();
+        let uniq = recv_ids.lock().unwrap().len();
 
         if uniq >= pub_total as usize {
             println!("  drain complete in {:.2?}", drain_start.elapsed());
@@ -583,14 +588,13 @@ async fn main() {
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // ── Results ──────────────────────────────────────────────────────────
-    let acked = acked_seqs.lock().unwrap().clone();
-    let recvd = recv_seqs.lock().unwrap().clone();
+    let acked = acked_ids.lock().unwrap().clone();
+    let recvd = recv_ids.lock().unwrap().clone();
     let recv_tot = recv_total.load(Relaxed);
     let uniq_tot = recvd.len() as u64;
     let dups = recv_tot.saturating_sub(uniq_tot);
     let rc_tot = reconnect_cnt.load(Relaxed);
 
-    let missing_seqs: Vec<u64> = acked.difference(&recvd).copied().take(20).collect();
     let missing_cnt = acked.difference(&recvd).count();
 
     println!();
@@ -598,6 +602,7 @@ async fn main() {
     println!("                    Results                           ");
     println!("=====================================================");
     println!("  published (acked)     : {pub_total}");
+    println!("  unread at the kill    : {unread}");
     println!("  errors (transient)    : {err_total}  (during leader-down window)");
     println!("  received (total)      : {recv_tot}");
     println!("  received (unique)     : {uniq_tot}");
@@ -607,10 +612,9 @@ async fn main() {
     println!();
 
     if missing_cnt == 0 {
-        println!("  LOSS CHECK : PASS — all {pub_total} acked seqs received");
+        println!("  LOSS CHECK : PASS — all {pub_total} acked messages received");
     } else {
-        println!("  LOSS CHECK : FAIL — {missing_cnt} seqs missing");
-        println!("               first 20: {missing_seqs:?}");
+        println!("  LOSS CHECK : FAIL — {missing_cnt} acked messages missing");
     }
     println!();
 
@@ -618,10 +622,11 @@ async fn main() {
         pub_total > 0,
         "no messages published — check cluster/leader logic"
     );
-    assert_eq!(
-        missing_cnt, 0,
-        "LOSS: {missing_cnt} acked seqs never received.\nFirst missing: {missing_seqs:?}"
+    assert!(
+        unread > 0,
+        "nothing was unread at the kill, so nothing could be lost"
     );
+    assert_eq!(missing_cnt, 0, "LOSS: acked messages never received");
 
     println!("  RESULT: OK — {pub_total} msgs, zero loss, leader failover survived");
     println!();
