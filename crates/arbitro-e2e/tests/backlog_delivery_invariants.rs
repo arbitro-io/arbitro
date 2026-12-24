@@ -70,15 +70,14 @@ async fn prefill(client: &Client, stream_id: u32, subject: &[u8], total: u32) {
     for b in 0..batches {
         let size = BATCH.min(total - b * BATCH);
         let slice = &entries[..size];
-        // `ChannelClosed` is this client's "outbound queue is full" signal,
-        // not a dead connection — it is transient on BOTH publish paths, so
-        // both retry. Only the tail batch is awaited: its reply proves every
-        // earlier entry of this stream is already in the store.
+        // `QueueFull` passes, so both paths retry. Only the tail batch is
+        // awaited: its reply proves every earlier entry of this stream is
+        // already in the store.
         if b + 1 == batches {
             loop {
                 match client.publish_batch_wait(stream_id, slice).await {
                     Ok(_) => break,
-                    Err(arbitro_client_tokio::ClientError::ChannelClosed) => {
+                    Err(arbitro_client_tokio::ClientError::QueueFull) => {
                         tokio::task::yield_now().await
                     }
                     Err(e) => panic!("prefill tail batch: {e:?}"),
@@ -88,7 +87,7 @@ async fn prefill(client: &Client, stream_id: u32, subject: &[u8], total: u32) {
             loop {
                 match client.publish_batch(stream_id, slice) {
                     Ok(()) => break,
-                    Err(arbitro_client_tokio::ClientError::ChannelClosed) => {
+                    Err(arbitro_client_tokio::ClientError::QueueFull) => {
                         tokio::task::yield_now().await
                     }
                     Err(e) => panic!("prefill: {e:?}"),

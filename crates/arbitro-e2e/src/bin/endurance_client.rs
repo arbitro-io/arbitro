@@ -110,7 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 counter.fetch_add(batch_size as u64, Ordering::Relaxed);
                                 break;
                             }
-                            Err(arbitro_client_tokio::ClientError::ChannelClosed) => {
+                            Err(arbitro_client_tokio::ClientError::QueueFull) => {
                                 tokio::task::yield_now().await;
                             }
                             Err(_) => {
