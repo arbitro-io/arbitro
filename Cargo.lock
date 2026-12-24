@@ -31,7 +31,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "arbitro-client-tokio"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "arbitro-kit",
  "arbitro-proto",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "arbitro-e2e"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "arbitro-client-tokio",
  "arbitro-proto",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "arbitro-proto"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "foldhash",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "arbitro-server"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "arbitro-client-tokio",
  "arbitro-common",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "arbitro-store"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "arbitro-engine",
  "crc32fast",

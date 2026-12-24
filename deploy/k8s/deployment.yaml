@@ -40,7 +40,7 @@ spec:
       containers:
         - name: arbitro-server
           # A version and not `latest`: a restart must not be an upgrade.
-          image: ghcr.io/arbitro-io/arbitro-server:0.8.0
+          image: ghcr.io/arbitro-io/arbitro-server:0.9.0
           ports:
             - name: broker
               containerPort: 9898
