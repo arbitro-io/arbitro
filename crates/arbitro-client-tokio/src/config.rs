@@ -60,12 +60,13 @@ pub struct ClientConfig {
     /// [`ClientError::Timeout`](crate::ClientError::Timeout).
     pub connect_timeout: Duration,
 
-    /// Payload bytes the subscriptions may hold between them before the
-    /// client stops reading from the socket, which pushes back on the broker.
+    /// Bytes of delivered messages that nobody has taken yet, about 150 more
+    /// than the payload for each, before the client stops reading from the
+    /// socket, which pushes back on the broker.
     ///
-    /// A subscription on its own counts as full at 4096 messages. The client
-    /// goes on reading past that while another one has room, so that a slow
-    /// one does not starve its siblings; this is where that ends.
+    /// It stops at half of it, or when every subscription has 4096 messages
+    /// waiting, unless a reply is awaited. At the limit it stops all the same:
+    /// a request then times out unless messages are taken meanwhile.
     pub max_buffered_bytes: usize,
 
     /// Durable redelivery-dedup store (WAL), including **where it lives**.

@@ -186,6 +186,25 @@ async fn an_unread_subscription_holds_a_bounded_backlog() {
     }
 }
 
+/// What is held is over half the limit, where the client stops reading, and
+/// under the limit, up to where it reads for a reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_answered_with_half_the_limit_unread() {
+    let server = TestServerBuilder::new().spawn().await;
+    let config = ClientConfig { max_buffered_bytes: 4 << 20, ..ClientConfig::default() };
+    let c = server.connect_with_config(config).await;
+    let stream = create_stream(&c, b"half", b"half.>").await;
+    let consumer = create_consumer(&c, stream, b"half_c", AckPolicy::None).await;
+    let large = Bytes::from(vec![7u8; 8 << 10]);
+    for _ in 0..400 {
+        c.publish_wait(stream, b"half.a", large.clone()).await.expect("fill");
+    }
+    let _unread = c.subscribe(stream, consumer, b"").await.expect("subscribe");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = timeout(Duration::from_secs(5), c.list_streams(0, 1)).await;
+    asked.expect("the reply is stuck behind the unread backlog").expect("list");
+}
+
 /// A cron handler is user code: while it runs, everything else must go on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_cron_handler_does_not_block_the_connection() {

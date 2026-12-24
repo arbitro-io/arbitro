@@ -67,7 +67,7 @@ loopback are not a network. The difference counts, not the number.
 | What | What is known |
 |---|---|
 | Every change of the catalog copies the match tables of its shard | A subscribe takes 0.5 ms with 900 streams, 0.7 ms with 1,000 subscriptions on one. It is not on the way of a message, and many opened or closed at once make one copy. A client that waits for each answer pays for each |
-| A backlog for one consumer with many subscriptions | 5M msg/s with one, 0.3M with 5,000: the broker takes 4 µs for each message. What of, nobody has looked at |
+| A backlog for one consumer with many subscriptions | 5M msg/s with one, 0.3M to 0.7M with 5,000. The drain on its own takes 0.17 µs for each message. Part of the rest is that every batch of subscriptions starts at the beginning of the backlog: 0.65M when they are opened 1,000 at a time, 0.33M with 250 at a time |
 | `fsync = every` with single publishes | Each waits for a sync of its own, about 1.3 ms. Those of several connections could share one |
 | A page of the journal the first time it is written | About 1.5 µs of the kernel's for each 4 KB: most of the 1.65 µs that a message of 4 KB takes. Pages made ready by another thread would be written to the disk twice; `write` instead of a mapping was not tried |
 | The lists of a store grow by doubling | One append in two million takes about 10 ms |

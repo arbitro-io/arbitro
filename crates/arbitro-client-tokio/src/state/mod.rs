@@ -173,9 +173,10 @@ impl Inner {
     /// Whether the reader should leave the rest on the socket. See
     /// [`backlog`] for the table.
     pub(crate) fn must_stop_reading(&self, mark: Mark) -> bool {
-        self.backlog.over_limit(mark)
-            || (self.pending.len() == 0
-                && (self.backlog.over_half(mark) || !self.subscriptions.any_hungry(mark)))
+        match self.pending.len() {
+            0 => self.backlog.over_half(mark) || !self.subscriptions.any_hungry(mark),
+            _ => self.backlog.over_limit(),
+        }
     }
 
     /// Start closing: every caller and every reader learns it now, while the

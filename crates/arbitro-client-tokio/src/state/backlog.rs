@@ -72,12 +72,9 @@ impl Backlog {
             .any(|&mark| before >= mark && after < mark)
     }
 
-    pub fn over_limit(&self, mark: Mark) -> bool {
-        let bytes = match mark {
-            Mark::High => self.limit_bytes,
-            Mark::Low => self.limit_bytes / 2,
-        };
-        self.held_bytes.load(SeqCst) >= bytes
+    /// No low mark: whoever stopped at half the limit has to read for a reply.
+    pub fn over_limit(&self) -> bool {
+        self.held_bytes.load(SeqCst) >= self.limit_bytes
     }
 
     pub fn over_half(&self, mark: Mark) -> bool {
