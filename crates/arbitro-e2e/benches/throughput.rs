@@ -470,23 +470,12 @@ async fn run_replay(
     for i in 0..n {
         let stream_id = stream_ids[i % stream_ids.len()];
         let name = format!("replay_{}_{i}", iter);
-        // AckPolicy::None = 0, DeliverPolicy::All = 0
-        let resp = setup_client
-            .create_consumer(
-                stream_id,
-                name.as_bytes(),
-                name.as_bytes(),
-                b"",
-                u16::MAX,
-                0, // ack_policy = None
-                0, // deliver_policy = All
-                0, // deliver_mode = Push/Fanout
-                30_000,
-                0,
-            )
+        let consumer_id = ConsumerBuilder::new(name.as_bytes())
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(setup_client, stream_id)
             .await
             .expect("create consumer");
-        let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
         consumer_pairs.push((stream_id, consumer_id));
     }
 

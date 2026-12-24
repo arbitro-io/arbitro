@@ -13,9 +13,9 @@
 //! the same consumer, and require EVERY message to be redelivered.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::TestServerBuilder;
 
-use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder, DeliverMode};
+use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder, DeliverMode, StreamBuilder};
 use bytes::Bytes;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -27,11 +27,11 @@ const STREAM: &[u8] = b"ring_overflow";
 const N: usize = 2600;
 
 async fn create_stream(client: &Client) -> u32 {
-    let resp = client
-        .create_stream(STREAM, b"ev.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(STREAM)
+        .filter(b"ev.>")
+        .create(client)
         .await
-        .expect("create_stream");
-    TestServer::parse_id(&resp)
+        .expect("create_stream")
 }
 
 async fn drain_payloads(

@@ -9,7 +9,9 @@
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::ClientConfig;
+use arbitro_client_tokio::{
+    AckPolicy, ClientConfig, ConsumerBuilder, DeliverMode, JournalKind, StreamBuilder,
+};
 use arbitro_proto::v2::ingress::pub_frame::PUB_BODY_FIXED;
 use bytes::Bytes;
 use std::time::Duration;
@@ -36,13 +38,11 @@ async fn publish_at_exact_max_frame_size_succeeds() {
         .await;
     let client = server.connect().await;
 
-    let stream_id = {
-        let resp = client
-            .create_stream(b"exact_limit", b"exact_limit.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        TestServer::parse_id(&resp)
-    };
+    let stream_id = StreamBuilder::new(b"exact_limit")
+        .filter(b"exact_limit.>")
+        .create(&client)
+        .await
+        .unwrap();
 
     let payload_len = payload_len_for_msg_len(MAX_FRAME_SIZE);
     let payload = vec![0xABu8; payload_len];
@@ -82,13 +82,11 @@ async fn publish_one_byte_over_max_frame_size_disconnects() {
         })
         .await;
 
-    let stream_id = {
-        let resp = client
-            .create_stream(b"over_limit", b"over_limit.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        TestServer::parse_id(&resp)
-    };
+    let stream_id = StreamBuilder::new(b"over_limit")
+        .filter(b"over_limit.>")
+        .create(&client)
+        .await
+        .unwrap();
 
     let payload_len = payload_len_for_msg_len(MAX_FRAME_SIZE + 1);
     let payload = vec![0xCDu8; payload_len];
@@ -123,28 +121,19 @@ async fn multi_mb_payload_round_trips() {
         .await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"big_payload", b"big.data", 0, 0, 0, 1, 1, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"big_payload")
+        .filter(b"big.data")
+        .journal_kind(JournalKind::Disk)
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let consumer_resp = client
-        .create_consumer(
-            stream_id,
-            b"reader",
-            b"reader",
-            b"",
-            u16::MAX,
-            0,
-            0,
-            0,
-            0,
-            0,
-        )
+    let consumer_id = ConsumerBuilder::new(b"reader")
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&consumer_resp);
     let mut sub = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     // Deterministic, non-zero pattern so a partial/garbled round-trip is

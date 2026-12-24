@@ -17,16 +17,16 @@
 mod test_helper;
 use test_helper::{receive, receive_each, TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{Client, Message};
+use arbitro_client_tokio::{Client, Message, StreamBuilder};
 use bytes::Bytes;
 use std::time::Duration;
 
 async fn create_stream(client: &Client, name: &[u8], filter: &[u8]) -> u32 {
-    let resp = client
-        .create_stream(name, filter, 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(name)
+        .filter(filter)
+        .create(client)
         .await
-        .expect("create_stream");
-    TestServer::parse_id(&resp)
+        .expect("create_stream")
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

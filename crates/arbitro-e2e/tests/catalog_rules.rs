@@ -6,30 +6,34 @@
 //! consumer cannot nest under another consumer on the same stream.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::TestServerBuilder;
 
-use arbitro_client_tokio::{Client, ClientError, StreamBuilder};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ClientError, ConsumerBuilder, DeliverMode, StreamBuilder,
+};
 use bytes::Bytes;
 use std::time::Duration;
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 async fn make_stream(client: &Client, name: &[u8], filter: &[u8]) -> u32 {
-    let resp = client
-        .create_stream(name, filter, 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(name)
+        .filter(filter)
+        .create(client)
         .await
-        .expect("create_stream must succeed");
-    TestServer::parse_id(&resp)
+        .expect("create_stream must succeed")
 }
 
 async fn make_consumer(client: &Client, stream_id: u32, name: &[u8], filter: &[u8]) -> u32 {
-    let resp = client
-        .create_consumer(
-            stream_id, name, name, filter, 100u16, 1u8, 0u8, 0u8, 30_000u32, 0u64,
-        )
+    ConsumerBuilder::new(name)
+        .filter(filter)
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(client, stream_id)
         .await
-        .expect("create_consumer must succeed");
-    TestServer::parse_id(&resp)
+        .expect("create_consumer must succeed")
 }
 
 /// Every subject a subscription hands over before it goes quiet.
@@ -54,8 +58,9 @@ async fn recreating_a_stream_with_a_different_filter_is_rejected() {
     let client = server.connect().await;
 
     make_stream(&client, b"orders", b"orders.>").await;
-    let second = client
-        .create_stream(b"orders", b"payments.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let second = StreamBuilder::new(b"orders")
+        .filter(b"payments.>")
+        .create(&client)
         .await;
 
     server.shutdown().await;
@@ -91,8 +96,9 @@ async fn a_stream_filter_may_not_be_global() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let created = client
-        .create_stream(b"global", b">", 0, 0, 0, 1, 0, 0, 0, 0)
+    let created = StreamBuilder::new(b"global")
+        .filter(b">")
+        .create(&client)
         .await;
 
     server.shutdown().await;
@@ -111,8 +117,9 @@ async fn two_streams_may_not_claim_the_same_filter() {
     let client = server.connect().await;
 
     make_stream(&client, b"orders_a", b"orders.>").await;
-    let second = client
-        .create_stream(b"orders_b", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let second = StreamBuilder::new(b"orders_b")
+        .filter(b"orders.>")
+        .create(&client)
         .await;
 
     server.shutdown().await;
@@ -130,8 +137,9 @@ async fn two_streams_may_not_claim_overlapping_filters() {
     let client = server.connect().await;
 
     make_stream(&client, b"wide", b"orders.>").await;
-    let nested = client
-        .create_stream(b"nested", b"orders.premium.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let nested = StreamBuilder::new(b"nested")
+        .filter(b"orders.premium.>")
+        .create(&client)
         .await;
 
     server.shutdown().await;
@@ -159,19 +167,13 @@ async fn a_consumer_may_not_nest_under_another() {
     let stream_id = make_stream(&client, b"nesting", b"orders.>").await;
 
     make_consumer(&client, stream_id, b"wide", b"orders.>").await;
-    let nested = client
-        .create_consumer(
-            stream_id,
-            b"nested",
-            b"nested",
-            b"orders.premium.>",
-            100u16,
-            1u8,
-            0u8,
-            0u8,
-            30_000u32,
-            0u64,
-        )
+    let nested = ConsumerBuilder::new(b"nested")
+        .filter(b"orders.premium.>")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&client, stream_id)
         .await;
 
     server.shutdown().await;
@@ -189,19 +191,13 @@ async fn a_consumer_filter_must_stay_inside_its_stream() {
     let client = server.connect().await;
     let stream_id = make_stream(&client, b"scoped", b"orders.>").await;
 
-    let outside = client
-        .create_consumer(
-            stream_id,
-            b"stray",
-            b"stray",
-            b"telemetry.cpu.>",
-            100u16,
-            1u8,
-            0u8,
-            0u8,
-            30_000u32,
-            0u64,
-        )
+    let outside = ConsumerBuilder::new(b"stray")
+        .filter(b"telemetry.cpu.>")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&client, stream_id)
         .await;
 
     server.shutdown().await;
@@ -342,7 +338,7 @@ async fn an_upsert_that_is_refused_is_not_taken_for_one_that_exists() {
 //
 // These pin the code itself, so the mapping cannot collapse again.
 
-async fn rejection_code(result: Result<Bytes, ClientError>) -> u16 {
+async fn rejection_code<T: std::fmt::Debug>(result: Result<T, ClientError>) -> u16 {
     match result {
         Err(ClientError::Broker { code }) => code.as_u16(),
         other => panic!("expected a broker rejection, got {other:?}"),
@@ -356,8 +352,9 @@ async fn a_global_stream_filter_is_named_as_a_filter_problem() {
     let client = server.connect().await;
 
     let code = rejection_code(
-        client
-            .create_stream(b"global_code", b">", 0, 0, 0, 1, 0, 0, 0, 0)
+        StreamBuilder::new(b"global_code")
+            .filter(b">")
+            .create(&client)
             .await,
     )
     .await;
@@ -379,8 +376,9 @@ async fn an_overlapping_stream_filter_is_named_as_a_conflict() {
 
     make_stream(&client, b"orders_a", b"orders.>").await;
     let code = rejection_code(
-        client
-            .create_stream(b"orders_b", b"orders.premium.>", 0, 0, 0, 1, 0, 0, 0, 0)
+        StreamBuilder::new(b"orders_b")
+            .filter(b"orders.premium.>")
+            .create(&client)
             .await,
     )
     .await;
@@ -402,10 +400,13 @@ async fn a_consumer_reaching_outside_its_stream_is_named_as_a_filter_problem() {
 
     let sid = make_stream(&client, b"orders_c", b"orders.>").await;
     let code = rejection_code(
-        client
-            .create_consumer(
-                sid, b"wide", b"wide", b"payments.>", 100u16, 1u8, 0u8, 0u8, 30_000u32, 0u64,
-            )
+        ConsumerBuilder::new(b"wide")
+            .filter(b"payments.>")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .ack_wait_ms(30_000)
+            .create(&client, sid)
             .await,
     )
     .await;

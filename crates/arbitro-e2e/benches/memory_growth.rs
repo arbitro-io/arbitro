@@ -41,7 +41,9 @@ extern crate libc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arbitro_client_tokio::{Client, ClientConfig};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ClientConfig, ConsumerBuilder, DeliverMode, StreamBuilder,
+};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 use tokio::runtime::Runtime;
@@ -237,30 +239,21 @@ fn main() {
         // working set so the MemoryStore backlog stops being a source
         // of RSS growth — only per-consumer bookkeeping can still
         // climb if the refactor's invariant is broken.
-        // (name, filter, max_msgs, max_bytes, max_age_secs, replicas,
-        //  journal_kind=Memory, retention=Limits, discard=Old)
-        let resp = publisher
-            .create_stream(b"mem_bench", b"bench.subj.>", msgs as u64, 0, 0, 1, 0, 0, 0, 0)
+        let stream_id = StreamBuilder::new(b"mem_bench")
+            .filter(b"bench.subj.>")
+            .max_msgs(msgs as u64)
+            .create(&publisher)
             .await
             .expect("create_stream");
-        let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
-        let resp = subscriber
-            .create_consumer(
-                stream_id,
-                b"mem_consumer",
-                b"mem_consumer", // queue group (mandatory — defaults to the consumer name)
-                b"",             // no filter override
-                u16::MAX,        // max_inflight
-                1u8,             // AckPolicy::Explicit
-                0u8,             // DeliverPolicy::All
-                0u8,             // DeliverMode::Push
-                30_000,          // ack_wait_ms
-                0,               // start_seq
-            )
+        let consumer_id = ConsumerBuilder::new(b"mem_consumer")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(u16::MAX)
+            .deliver_mode(DeliverMode::Fanout)
+            .ack_wait_ms(30_000)
+            .create(&subscriber, stream_id)
             .await
             .expect("create_consumer");
-        let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
         let mut handle = subscriber
             .subscribe(stream_id, consumer_id, b"")

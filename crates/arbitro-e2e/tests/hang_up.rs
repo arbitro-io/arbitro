@@ -4,12 +4,13 @@
 mod test_helper;
 use std::time::{Duration, Instant};
 
+use arbitro_client_tokio::{AckPolicy, ConsumerBuilder, DeliverMode, StreamBuilder};
 use arbitro_proto::action::Action;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::cold::{ColdBody, Subscribe};
 use arbitro_proto::v2::header::{Header, HEADER_SIZE};
 use bytes::Bytes;
-use test_helper::{raw_connection, read_frame, TestServer, TestServerBuilder};
+use test_helper::{raw_connection, read_frame, TestServerBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use zerocopy::IntoBytes;
@@ -121,10 +122,13 @@ async fn a_subscriber_given_up_on_is_hung_up_on() {
         .spawn()
         .await;
     let client = server.connect().await;
-    let resp = client.create_stream(b"slow", b"slow.>", 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
-    let stream = TestServer::parse_id(&resp);
-    let resp = client.create_consumer(stream, b"c", b"c", b"", 100, 0, 0, 0, 0, 0).await;
-    let consumer_id = TestServer::parse_id(&resp.unwrap());
+    let stream = StreamBuilder::new(b"slow").filter(b"slow.>").create(&client).await.unwrap();
+    let consumer_id = ConsumerBuilder::new(b"c")
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream)
+        .await
+        .unwrap();
 
     let mut slow = raw_connection(&server.addr).await;
     let subscribe = Subscribe {

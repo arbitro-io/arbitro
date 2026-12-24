@@ -7,12 +7,11 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use arbitro_client_tokio::client::BatchEntry;
-use arbitro_client_tokio::Client;
-use arbitro_proto::config::{AckPolicy, DeliverMode, DeliverPolicy};
+use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder, DeliverMode, StreamBuilder};
 use bytes::Bytes;
 
 async fn stream(client: &Client) -> u32 {
-    client.create_stream(b"k", b"k.>", 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
+    StreamBuilder::new(b"k").filter(b"k.>").create(client).await.unwrap();
     let id = client.get_stream(b"k").await.unwrap();
     u32::from_le_bytes(id[..4].try_into().unwrap())
 }
@@ -41,10 +40,12 @@ async fn publish(client: Client, name: String, at_once: usize) -> Vec<String> {
 async fn read_all(broker: &Broker) -> HashSet<String> {
     let client = broker.client().await;
     let stream = stream(&client).await;
-    let (ack, from) = (AckPolicy::None as u8, DeliverPolicy::All as u8);
-    let mode = DeliverMode::Fanout as u8;
-    let made = client.create_consumer(stream, b"all", b"all", b"", 0, ack, from, mode, 0, 0).await;
-    let consumer = u32::from_le_bytes(made.unwrap()[..4].try_into().unwrap());
+    let consumer = ConsumerBuilder::new(b"all")
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream)
+        .await
+        .unwrap();
     let mut sub = client.subscribe(stream, consumer, b"").await.unwrap();
     let mut held = HashSet::new();
     for _ in 0..broker.told("messages").parse::<usize>().unwrap() {

@@ -2,7 +2,7 @@
 
 mod broker;
 
-use arbitro_proto::config::{AckPolicy, DeliverMode, DeliverPolicy};
+use arbitro_client_tokio::{AckPolicy, ConsumerBuilder, DeliverMode, StreamBuilder};
 use tokio::process::Command;
 
 struct Broker {
@@ -42,9 +42,15 @@ async fn every_command_does_what_it_says() {
     let bills = id(client.get_stream(b"bills").await.unwrap()) as u32;
     client.publish_wait(bills, b"invoice.1", bytes::Bytes::new()).await.unwrap();
     let seq = id(client.publish_wait(stream, b"orders.new", bytes::Bytes::new()).await.unwrap());
-    let (ack, from) = (AckPolicy::Explicit as u8, DeliverPolicy::All as u8);
-    let mode = DeliverMode::Fanout as u8;
-    client.create_consumer(stream, b"old", b"g", b"", 1, ack, from, mode, 1000, 0).await.unwrap();
+    ConsumerBuilder::new(b"old")
+        .group(b"g")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(1)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(1000)
+        .create(&client, stream)
+        .await
+        .unwrap();
 
     let pending = broker.ctl("consumer-pending orders old").await.unwrap();
     assert!(pending.ends_with("ack_pending=0\n"), "{pending}");
@@ -70,7 +76,7 @@ async fn it_sees_every_stream_there_is() {
         for n in numbers {
             let (name, filter) = (format!("s{n}"), format!("s{n}.>"));
             let (name, filter) = (name.as_bytes(), filter.as_bytes());
-            client.create_stream(name, filter, 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
+            StreamBuilder::new(name).filter(filter).create(&client).await.unwrap();
         }
     }
     let listed = broker.ctl("list-streams").await.unwrap();

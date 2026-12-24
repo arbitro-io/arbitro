@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arbitro_client_tokio::{BatchEntry, Client, ClientConfig};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ClientConfig, ConsumerBuilder, DeliverMode, StreamBuilder,
+};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 
@@ -81,28 +83,20 @@ async fn setup(
     stream_name.extend_from_slice(b"_");
     stream_name.extend_from_slice(label);
 
-    let resp = client
-        .create_stream(&stream_name, SUBJECT, 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(&stream_name)
+        .filter(SUBJECT)
+        .create(client)
         .await
         .unwrap();
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
-    let resp = client
-        .create_consumer(
-            stream_id,
-            b"ack_worker",
-            b"ack_worker",
-            b"",
-            max_inflight,
-            1, // ack_policy = Explicit
-            0, // deliver_policy = All
-            0, // deliver_mode = Push/Fanout
-            30_000,
-            0,
-        )
+    let consumer_id = ConsumerBuilder::new(b"ack_worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(max_inflight)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(client, stream_id)
         .await
         .unwrap();
-    let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     let sub = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
@@ -168,11 +162,11 @@ async fn stage_ack_multi(total: u64, n_clients: u64) -> (Duration, u64) {
     // Stream set up by a control client.
     let control = connect(&addr).await;
     let stream_name = b"ack_bench_multi".to_vec();
-    let resp = control
-        .create_stream(&stream_name, SUBJECT, 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(&stream_name)
+        .filter(SUBJECT)
+        .create(&control)
         .await
         .unwrap();
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // Create N consumers, each with a UNIQUE name and a UNIQUE group
     // (fanout: each consumer receives all msgs independently).
@@ -181,22 +175,15 @@ async fn stage_ack_multi(total: u64, n_clients: u64) -> (Duration, u64) {
     for i in 0..n_clients {
         let name = format!("acker-{i}");
         let group = format!("grp-{i}");
-        let resp = control
-            .create_consumer(
-                stream_id,
-                name.as_bytes(),
-                group.as_bytes(),
-                b"",
-                cap,
-                1, // ack_policy = Explicit
-                0, // deliver_policy = All
-                0, // deliver_mode = Push/Fanout
-                30_000,
-                0,
-            )
+        let consumer_id = ConsumerBuilder::new(name.as_bytes())
+            .group(group.as_bytes())
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(cap)
+            .deliver_mode(DeliverMode::Fanout)
+            .ack_wait_ms(30_000)
+            .create(&control, stream_id)
             .await
             .unwrap();
-        let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
         consumer_ids.push(consumer_id);
     }
 
@@ -260,33 +247,22 @@ async fn stage_ack_multi(total: u64, n_clients: u64) -> (Duration, u64) {
 async fn correctness_probe(client: &Client, probe_count: u32) -> u32 {
     // Create a fresh stream for the probe.
     let probe_stream = b"ack_probe_stream".to_vec();
-    let resp = client
-        .create_stream(&probe_stream, b"ack.bench.probe", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(&probe_stream)
+        .filter(b"ack.bench.probe")
+        .create(client)
         .await
         .unwrap();
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     let entries: Vec<BatchEntry<'_>> = (0..probe_count)
         .map(|_| BatchEntry::new(b"ack.bench.probe".as_slice(), Bytes::copy_from_slice(b"p")))
         .collect();
 
-    // Create consumer with AckPolicy::None = 0, DeliverPolicy::All = 0
-    let resp = client
-        .create_consumer(
-            stream_id,
-            b"probe_worker",
-            b"probe_worker",
-            b"",
-            1024,
-            0, // ack_policy = None
-            0, // deliver_policy = All
-            0, // deliver_mode = Push/Fanout
-            30_000,
-            0,
-        )
+    let consumer_id = ConsumerBuilder::new(b"probe_worker")
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(client, stream_id)
         .await
         .unwrap();
-    let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
     let mut sub = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     // Publish after subscribing so delivery is live.

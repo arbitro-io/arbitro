@@ -11,23 +11,21 @@ use test_helper::{
 
 use std::time::Duration;
 
-use arbitro_client_tokio::Client;
+use arbitro_client_tokio::{
+    AckPolicy, Client, ConsumerBuilder, DeliverMode, DiscardPolicy, StreamBuilder,
+};
 
-const ACK_EXPLICIT: u8 = 1;
-const DELIVER_ALL: u8 = 0;
-const MODE_FANOUT: u8 = 0;
-const MODE_QUEUE: u8 = 1;
 /// Per-connection consumer quota (`Config::max_consumers_per_conn` default).
 const CONSUMERS_PER_CONN: usize = 1000;
 
 async fn stream(client: &Client, name: &[u8]) -> u32 {
     let mut filter = name.to_vec();
     filter.extend_from_slice(b".>");
-    let resp = client
-        .create_stream(name, &filter, 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(name)
+        .filter(&filter)
+        .create(client)
         .await
-        .expect("create stream");
-    TestServer::parse_id(&resp)
+        .expect("create stream")
 }
 
 async fn try_consumer(
@@ -36,13 +34,17 @@ async fn try_consumer(
     name: &[u8],
     group: &[u8],
     filter: &[u8],
-    mode: u8,
+    mode: DeliverMode,
 ) -> Option<u32> {
-    client
-        .create_consumer(stream_id, name, group, filter, 0, ACK_EXPLICIT, DELIVER_ALL, mode, 30_000, 0)
+    ConsumerBuilder::new(name)
+        .group(group)
+        .filter(filter)
+        .ack_policy(AckPolicy::Explicit)
+        .deliver_mode(mode)
+        .ack_wait_ms(30_000)
+        .create(client, stream_id)
         .await
         .ok()
-        .map(|resp| TestServer::parse_id(&resp))
 }
 
 /// AUDIT P1-4. Disconnect (like eviction) dropped the session but left the
@@ -69,7 +71,7 @@ async fn a_connection_that_sent_disconnect_cannot_publish() {
     let answered = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut raw)).await;
     assert!(answered.expect("the broker hangs up").is_err(), "the publish was answered");
 
-    let cid = try_consumer(&client, sid, b"reader", b"reader", b"", MODE_FANOUT)
+    let cid = try_consumer(&client, sid, b"reader", b"reader", b"", DeliverMode::Fanout)
         .await
         .expect("consumer");
     let mut sub = client.subscribe(sid, cid, b"").await.expect("subscribe");
@@ -148,14 +150,24 @@ async fn subject_limits_are_bounded_and_validated() {
     let create = |name: &'static [u8], limits: Vec<SubjectLimit<'static>>| {
         let client = client.clone();
         async move {
-            client
-                .create_consumer_with_limits(sid, name, name, b"", 0, ACK_EXPLICIT, DELIVER_ALL, MODE_FANOUT, 30_000, 0, &limits)
-                .await
+            let mut consumer = ConsumerBuilder::new(name)
+                .ack_policy(AckPolicy::Explicit)
+                .deliver_mode(DeliverMode::Fanout)
+                .ack_wait_ms(30_000);
+            for limit in limits {
+                consumer = consumer.max_subject_inflight(limit.pattern, limit.limit);
+            }
+            consumer.create(&client, sid).await
         }
     };
-    let too_many = client
-        .create_consumer_with_limits(sid, b"many", b"many", b"", 0, ACK_EXPLICIT, DELIVER_ALL, MODE_FANOUT, 30_000, 0, &many)
-        .await;
+    let mut consumer = ConsumerBuilder::new(b"many")
+        .ack_policy(AckPolicy::Explicit)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000);
+    for limit in many {
+        consumer = consumer.max_subject_inflight(limit.pattern, limit.limit);
+    }
+    let too_many = consumer.create(&client, sid).await;
     assert!(too_many.is_err(), "2000 subject limits were accepted");
     let malformed = create(b"bad", vec![SubjectLimit { pattern: b"sl..x", limit: 1 }]).await;
     assert!(malformed.is_err(), "a malformed subject-limit pattern was accepted");
@@ -172,7 +184,9 @@ async fn a_subscription_cannot_carry_unbounded_filters() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
     let sid = stream(&client, b"fl").await;
-    let cid = try_consumer(&client, sid, b"c", b"c", b"", MODE_FANOUT).await.expect("consumer");
+    let cid = try_consumer(&client, sid, b"c", b"c", b"", DeliverMode::Fanout)
+        .await
+        .expect("consumer");
 
     let many = raw_subscribe(&server, cid, vec![b"fl.a".to_vec(); 1000]).await;
     assert_eq!(many, Action::RepError.as_u16(), "1000 filters on one subscription were accepted");
@@ -230,9 +244,9 @@ async fn the_configured_consumer_quota_is_honoured() {
     let mut server = TestServerBuilder::new().max_consumers_per_conn(2).spawn().await;
     let client = server.connect().await;
     let sid = stream(&client, b"cq").await;
-    assert!(try_consumer(&client, sid, b"a", b"a", b"", MODE_FANOUT).await.is_some());
-    assert!(try_consumer(&client, sid, b"b", b"b", b"", MODE_FANOUT).await.is_some());
-    let third = try_consumer(&client, sid, b"c", b"c", b"", MODE_FANOUT).await;
+    assert!(try_consumer(&client, sid, b"a", b"a", b"", DeliverMode::Fanout).await.is_some());
+    assert!(try_consumer(&client, sid, b"b", b"b", b"", DeliverMode::Fanout).await.is_some());
+    let third = try_consumer(&client, sid, b"c", b"c", b"", DeliverMode::Fanout).await;
     assert_eq!(third, None, "a quota of 2 consumers per connection let a third through");
     server.shutdown().await;
 }
@@ -244,7 +258,9 @@ async fn subscriptions_per_connection_are_capped() {
     let mut server = TestServerBuilder::new().max_subscriptions_per_conn(100).spawn().await;
     let client = server.connect().await;
     let sid = stream(&client, b"sc").await;
-    let cid = try_consumer(&client, sid, b"c", b"c", b"", MODE_FANOUT).await.expect("consumer");
+    let cid = try_consumer(&client, sid, b"c", b"c", b"", DeliverMode::Fanout)
+        .await
+        .expect("consumer");
     let opened = client
         .subscribe_batch(sid, cid, vec![b"sc.a".to_vec(); 100])
         .await
@@ -262,7 +278,9 @@ async fn dropping_one_subscription_leaves_its_siblings_on_the_connection() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
     let sid = stream(&client, b"ub").await;
-    let cid = try_consumer(&client, sid, b"c", b"c", b"", MODE_FANOUT).await.expect("consumer");
+    let cid = try_consumer(&client, sid, b"c", b"c", b"", DeliverMode::Fanout)
+        .await
+        .expect("consumer");
     let handle_a = client.subscribe(sid, cid, b"ub.a").await.expect("subscribe a");
     let mut handle_b = client.subscribe(sid, cid, b"ub.b").await.expect("subscribe b");
 
@@ -283,11 +301,12 @@ async fn dropping_one_subscription_leaves_its_siblings_on_the_connection() {
 async fn idempotent_stream(client: &Client, name: &[u8]) -> u32 {
     let mut filter = name.to_vec();
     filter.extend_from_slice(b".>");
-    let resp = client
-        .create_stream(name, &filter, 0, 0, 0, 1, 0, 0, 0, 300_000)
+    StreamBuilder::new(name)
+        .filter(&filter)
+        .idempotency_window_ms(300_000)
+        .create(client)
         .await
-        .expect("create stream");
-    TestServer::parse_id(&resp)
+        .expect("create stream")
 }
 
 /// AUDIT P1-5. Every distinct msg_id was kept for the window with no length
@@ -342,15 +361,15 @@ async fn the_dedup_tracker_has_a_memory_budget() {
 /// stayed "full" because tombstones still counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stream_quota_counts_only_that_streams_live_messages() {
-    const DISCARD_NEW: u8 = 1;
     let mut server = TestServerBuilder::new().shard_count(1).spawn().await;
     let client = server.connect().await;
-    let capped = TestServer::parse_id(
-        &client
-            .create_stream(b"qa", b"qa.>", 10, 0, 0, 1, 0, 0, DISCARD_NEW, 0)
-            .await
-            .expect("create capped stream"),
-    );
+    let capped = StreamBuilder::new(b"qa")
+        .filter(b"qa.>")
+        .max_msgs(10)
+        .discard(DiscardPolicy::New)
+        .create(&client)
+        .await
+        .expect("create capped stream");
     let neighbour = stream(&client, b"qb").await;
     let one = || bytes::Bytes::from_static(b"m");
 
@@ -437,7 +456,7 @@ async fn delete_message_only_deletes_inside_the_named_stream() {
 
     let _ = client.delete_message(b"dx", seq).await;
 
-    let cid = try_consumer(&client, y, b"reader", b"reader", b"", MODE_FANOUT)
+    let cid = try_consumer(&client, y, b"reader", b"reader", b"", DeliverMode::Fanout)
         .await
         .expect("consumer");
     let mut sub = client.subscribe(y, cid, b"").await.expect("subscribe");
@@ -463,7 +482,9 @@ async fn an_exhausted_consumer_pool_refuses_instead_of_crashing() {
         let client = server.connect().await;
         for i in 0..CONSUMERS_PER_CONN {
             let name = format!("c{c}_{i}");
-            if try_consumer(&client, sid, name.as_bytes(), b"g", b"", MODE_FANOUT).await.is_none() {
+            let name = name.as_bytes();
+            let made = try_consumer(&client, sid, name, b"g", b"", DeliverMode::Fanout).await;
+            if made.is_none() {
                 break 'fill;
             }
             filled += 1;
@@ -472,7 +493,7 @@ async fn an_exhausted_consumer_pool_refuses_instead_of_crashing() {
     assert!(filled < 6 * CONSUMERS_PER_CONN, "precondition: the pool ran out");
 
     let late = server.connect().await;
-    let refused = try_consumer(&late, sid, b"one_too_many", b"g", b"", MODE_FANOUT).await;
+    let refused = try_consumer(&late, sid, b"one_too_many", b"g", b"", DeliverMode::Fanout).await;
     assert_eq!(refused, None, "a create past the pool must be refused");
     let alive = tokio::time::timeout(Duration::from_secs(5), admin.get_stream(b"pool")).await;
     assert!(matches!(alive, Ok(Ok(_))), "the broker must still answer after the refusal");
@@ -488,10 +509,10 @@ async fn a_rejected_recreate_keeps_the_original_filter() {
     let client = server.connect().await;
     let sid = stream(&client, b"rf").await;
 
-    let cid = try_consumer(&client, sid, b"c", b"c", b"rf.a.>", MODE_FANOUT)
+    let cid = try_consumer(&client, sid, b"c", b"c", b"rf.a.>", DeliverMode::Fanout)
         .await
         .expect("create");
-    let again = try_consumer(&client, sid, b"c", b"c", b"rf.b.>", MODE_FANOUT).await;
+    let again = try_consumer(&client, sid, b"c", b"c", b"rf.b.>", DeliverMode::Fanout).await;
     assert_eq!(again, None, "precondition: a different filter is a config mismatch");
 
     let sub = client.subscribe(sid, cid, b"rf.a.x").await;
@@ -509,10 +530,12 @@ async fn refused_creates_do_not_spend_the_connection_quota() {
 
     for i in 0..=CONSUMERS_PER_CONN {
         let name = format!("bad{i}");
-        let refused = try_consumer(&client, sid, name.as_bytes(), b"g", b"elsewhere.>", MODE_FANOUT).await;
+        let (name, outside) = (name.as_bytes(), b"elsewhere.>");
+        let refused =
+            try_consumer(&client, sid, name, b"g", outside, DeliverMode::Fanout).await;
         assert_eq!(refused, None, "precondition: a filter outside the stream is refused");
     }
-    let ok = try_consumer(&client, sid, b"good", b"g", b"", MODE_FANOUT).await;
+    let ok = try_consumer(&client, sid, b"good", b"g", b"", DeliverMode::Fanout).await;
     assert!(ok.is_some(), "refused creates spent the connection's consumer quota");
     server.shutdown().await;
 }
@@ -532,7 +555,7 @@ async fn deleted_queue_groups_give_their_queue_back() {
             client = server.connect().await;
         }
         let group = format!("group{i}");
-        let cid = try_consumer(&client, sid, b"worker", group.as_bytes(), b"", MODE_QUEUE)
+        let cid = try_consumer(&client, sid, b"worker", group.as_bytes(), b"", DeliverMode::Queue)
             .await
             .unwrap_or_else(|| panic!("queue consumer #{i} refused: queue ids were not recycled"));
         client.delete_consumer(cid).await.expect("delete consumer");

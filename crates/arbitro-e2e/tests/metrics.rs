@@ -4,9 +4,9 @@ mod test_helper;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use arbitro_client_tokio::BatchEntry;
+use arbitro_client_tokio::{AckPolicy, BatchEntry, ConsumerBuilder, DeliverMode, StreamBuilder};
 use bytes::Bytes;
-use test_helper::{free_addr, http_get, TestServer, TestServerBuilder};
+use test_helper::{free_addr, http_get, TestServerBuilder};
 
 /// The samples of `name`, over all shards.
 fn total(body: &str, name: &str) -> u64 {
@@ -22,10 +22,15 @@ async fn everything_that_goes_through_is_counted() {
     let addr = free_addr();
     let mut server = TestServerBuilder::new().metrics_listen(&addr).spawn().await;
     let client = server.connect().await;
-    let resp = client.create_stream(b"m", b"m.>", 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
-    let stream = TestServer::parse_id(&resp);
-    let resp = client.create_consumer(stream, b"c", b"c", b"", 100, 1, 0, 0, 30_000, 0).await;
-    let consumer = TestServer::parse_id(&resp.unwrap());
+    let stream = StreamBuilder::new(b"m").filter(b"m.>").create(&client).await.unwrap();
+    let consumer = ConsumerBuilder::new(b"c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&client, stream)
+        .await
+        .unwrap();
     let mut sub = client.subscribe(stream, consumer, b"").await.unwrap();
 
     client.publish_wait(stream, b"m.a", Bytes::from_static(b"1")).await.unwrap();

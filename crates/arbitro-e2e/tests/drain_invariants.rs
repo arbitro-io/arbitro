@@ -23,18 +23,20 @@
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{AckPolicy, BatchEntry, Client, ConsumerBuilder};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ConsumerBuilder, DeliverMode, DeliverPolicy, StreamBuilder,
+};
 use bytes::Bytes;
 use std::time::Duration;
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 async fn create_stream(client: &Client, name: &[u8], filter: &[u8]) -> u32 {
-    let resp = client
-        .create_stream(name, filter, 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(name)
+        .filter(filter)
+        .create(client)
         .await
-        .expect("create_stream must succeed");
-    TestServer::parse_id(&resp)
+        .expect("create_stream must succeed")
 }
 
 /// Full create_consumer call exposed so tests can tune every knob.
@@ -46,27 +48,23 @@ async fn create_consumer(
     group: &[u8],
     filter: &[u8],
     max_inflight: u16,
-    ack_policy: u8,
-    deliver_policy: u8,
+    ack_policy: AckPolicy,
+    deliver_policy: DeliverPolicy,
     ack_wait_ms: u32,
     start_seq: u64,
 ) -> u32 {
-    let resp = client
-        .create_consumer(
-            stream_id,
-            name,
-            group,
-            filter,
-            max_inflight,
-            ack_policy,
-            deliver_policy,
-            0u8, /* push */
-            ack_wait_ms,
-            start_seq,
-        )
+    ConsumerBuilder::new(name)
+        .group(group)
+        .filter(filter)
+        .max_inflight(max_inflight)
+        .ack_policy(ack_policy)
+        .deliver_policy(deliver_policy)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(ack_wait_ms)
+        .start_seq(start_seq)
+        .create(client, stream_id)
         .await
-        .expect("create_consumer must succeed");
-    TestServer::parse_id(&resp)
+        .expect("create_consumer must succeed")
 }
 
 /// Block on `recv` with a deadline. Returns `Some(msg)` or `None` on
@@ -124,8 +122,14 @@ async fn ack_wait_timeout_redelivers() {
 
     // 500 ms wait window — short enough to keep the test fast.
     let consumer_id = create_consumer(
-        &client, stream_id, b"worker", b"worker", b"", 100, 1,   /* Explicit */
-        0,   /* All */
+        &client,
+        stream_id,
+        b"worker",
+        b"worker",
+        b"",
+        100,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         500, /* ack_wait_ms */
         0,
     )
@@ -176,9 +180,16 @@ async fn max_inflight_pauses_then_resumes_on_ack() {
 
     const K: u16 = 4;
     let consumer_id = create_consumer(
-        &client, stream_id, b"slow", b"slow", b"", K, 1, /* Explicit */
-        0, /* All */
-        30_000, 0,
+        &client,
+        stream_id,
+        b"slow",
+        b"slow",
+        b"",
+        K,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
@@ -260,8 +271,8 @@ async fn wildcard_single_token_filter_matches_correctly() {
         b"reader",
         b"wcsingle.*.event",
         100,
-        1,
-        0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
@@ -335,8 +346,8 @@ async fn wildcard_multi_token_filter_matches_everything_below() {
         b"reader",
         b"wcmulti.>",
         100,
-        1,
-        0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
@@ -389,7 +400,16 @@ async fn delete_consumer_mid_drain_stops_delivery() {
     let client = server.connect().await;
     let stream_id = create_stream(&client, b"mid", b"mid.event").await;
     let consumer_id = create_consumer(
-        &client, stream_id, b"worker", b"worker", b"", 100, 1, 0, 30_000, 0,
+        &client,
+        stream_id,
+        b"worker",
+        b"worker",
+        b"",
+        100,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
@@ -451,8 +471,8 @@ async fn delete_stream_mid_drain_stops_all_subscriptions() {
         b"worker-a",
         b"",
         100,
-        1,
-        0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
@@ -464,8 +484,8 @@ async fn delete_stream_mid_drain_stops_all_subscriptions() {
         b"worker-b",
         b"",
         100,
-        1,
-        0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
@@ -532,9 +552,9 @@ async fn ack_policy_none_drains_without_acks() {
         b"firehose",
         b"firehose",
         b"",
-        100,
-        0, /* None */
-        0, /* All */
+        0,
+        AckPolicy::None,
+        DeliverPolicy::All,
         0,
         0,
     )
@@ -609,19 +629,22 @@ async fn ack_policy_none_ignores_max_inflight() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
     let stream_id = create_stream(&client, b"fire-cap", b"fire-cap.event").await;
-    let consumer_id = create_consumer(
-        &client,
-        stream_id,
-        b"firehose",
-        b"firehose",
-        b"",
-        2, /* max_inflight = tiny */
-        0, /* AckPolicy::None */
-        0, /* DeliverPolicy::All */
-        0,
-        0,
-    )
-    .await;
+    let resp = client
+        .create_consumer(
+            stream_id,
+            b"firehose",
+            b"firehose",
+            b"",
+            2, /* max_inflight = tiny */
+            0, /* AckPolicy::None */
+            0, /* DeliverPolicy::All */
+            0, /* push */
+            0,
+            0,
+        )
+        .await
+        .expect("create_consumer must succeed");
+    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     const N: usize = 50;
@@ -667,10 +690,16 @@ async fn ack_policy_explicit_does_enforce_max_inflight() {
     let client = server.connect().await;
     let stream_id = create_stream(&client, b"explicit-cap", b"explicit-cap.event").await;
     let consumer_id = create_consumer(
-        &client, stream_id, b"worker", b"worker", b"", 2, /* max_inflight = tiny */
-        1, /* AckPolicy::Explicit */
-        0, /* DeliverPolicy::All */
-        30_000, 0,
+        &client,
+        stream_id,
+        b"worker",
+        b"worker",
+        b"",
+        2, /* max_inflight = tiny */
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
@@ -841,8 +870,16 @@ async fn deliver_policy_by_start_seq_skips_earlier() {
 
     // Consumer that starts at seq 6 (deliver_policy=2 = ByStartSeq).
     let consumer_id = create_consumer(
-        &client, stream_id, b"late", b"late", b"", 100, 1, 2, /* ByStartSeq */
-        30_000, 6,
+        &client,
+        stream_id,
+        b"late",
+        b"late",
+        b"",
+        100,
+        AckPolicy::Explicit,
+        DeliverPolicy::ByStartSeq,
+        30_000,
+        6,
     )
     .await;
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
@@ -878,7 +915,16 @@ async fn empty_stream_subscribe_produces_no_deliveries() {
     let client = server.connect().await;
     let stream_id = create_stream(&client, b"empty", b"empty.>").await;
     let consumer_id = create_consumer(
-        &client, stream_id, b"reader", b"reader", b"", 100, 1, 0, 30_000, 0,
+        &client,
+        stream_id,
+        b"reader",
+        b"reader",
+        b"",
+        100,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
@@ -906,8 +952,16 @@ async fn slow_consumer_fast_publisher_is_lossless() {
     let client = server.connect().await;
     let stream_id = create_stream(&client, b"pace", b"pace.event").await;
     let consumer_id = create_consumer(
-        &client, stream_id, b"slow", b"slow", b"", 16, /* tight inflight */
-        1, 0, 30_000, 0,
+        &client,
+        stream_id,
+        b"slow",
+        b"slow",
+        b"",
+        16, /* tight inflight */
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
@@ -960,7 +1014,16 @@ async fn recycle_subject_after_ack_drains_fresh_batch() {
     let client = server.connect().await;
     let stream_id = create_stream(&client, b"recycle", b"recycle.event").await;
     let consumer_id = create_consumer(
-        &client, stream_id, b"worker", b"worker", b"", 10, 1, 0, 30_000, 0,
+        &client,
+        stream_id,
+        b"worker",
+        b"worker",
+        b"",
+        10,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
@@ -1029,8 +1092,8 @@ async fn slow_consumer_does_not_starve_fast_consumer() {
         b"slow-group",
         b"",
         4,
-        1,
-        0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
@@ -1042,8 +1105,8 @@ async fn slow_consumer_does_not_starve_fast_consumer() {
         b"fast-group",
         b"",
         100,
-        1,
-        0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
@@ -1116,8 +1179,8 @@ async fn concurrent_publishers_one_consumer_exactly_n() {
         b"reader",
         b"",
         u16::MAX,
-        1,
-        0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
@@ -1206,7 +1269,16 @@ async fn resubscribe_continues_from_cursor() {
     let client = server.connect().await;
     let stream_id = create_stream(&client, b"cursor", b"cursor.event").await;
     let consumer_id = create_consumer(
-        &client, stream_id, b"reader", b"reader", b"", 100, 1, 0, 30_000, 0,
+        &client,
+        stream_id,
+        b"reader",
+        b"reader",
+        b"",
+        100,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
 
@@ -1288,9 +1360,16 @@ async fn t13_single_shard_saturation_no_silent_drops() {
     const TOTAL: usize = 1024;
     const INFLIGHT: u16 = 32;
     let consumer_id = create_consumer(
-        &client, stream_id, b"c1", b"c1", b"", INFLIGHT, 1, /* Explicit */
-        0, /* All */
-        30_000, 0,
+        &client,
+        stream_id,
+        b"c1",
+        b"c1",
+        b"",
+        INFLIGHT,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
@@ -1352,22 +1431,12 @@ async fn the_retention_sweep_does_not_stall_publish() {
     let client = server.connect().await;
 
     // max_age_secs = 1 → entries expire after 1 second.
-    let resp = client
-        .create_stream(
-            b"evict_test",
-            b"evict_test.>",
-            0,
-            0,
-            /*max_age_secs*/ 1,
-            1,
-            0,
-            0,
-            0,
-            0,
-        )
+    let stream_id = StreamBuilder::new(b"evict_test")
+        .filter(b"evict_test.>")
+        .max_age_secs(1)
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Fill the stream with a burst of messages that will expire quickly.
     let batch: Vec<arbitro_client_tokio::BatchEntry<'_>> = (0..500)
@@ -1422,7 +1491,16 @@ async fn partial_write_recovery_redelivers_unacked() {
 
     // ack_wait_ms = 500ms — short enough for the test to be fast.
     let consumer_id = create_consumer(
-        &client, stream_id, b"pw_sub", b"pw_sub", b"", 10, 1, 0, 500, 0,
+        &client,
+        stream_id,
+        b"pw_sub",
+        b"pw_sub",
+        b"",
+        10,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        500,
+        0,
     )
     .await;
 
@@ -1496,8 +1574,8 @@ async fn triple_fanout_two_explicit_one_none_all_receive() {
         b"workers",
         b"",
         100,
-        1,
-        0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
@@ -1510,14 +1588,26 @@ async fn triple_fanout_two_explicit_one_none_all_receive() {
         b"auditors",
         b"",
         100,
-        1,
-        0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
     .await;
     // Consumer C: None, group "tap" (fire-and-forget metrics)
-    let c_id = create_consumer(&client, stream_id, b"tap-c", b"tap", b"", 100, 0, 0, 0, 0).await;
+    let c_id = create_consumer(
+        &client,
+        stream_id,
+        b"tap-c",
+        b"tap",
+        b"",
+        0,
+        AckPolicy::None,
+        DeliverPolicy::All,
+        0,
+        0,
+    )
+    .await;
 
     let mut sub_a = client.subscribe(stream_id, a_id, b"").await.unwrap();
     let mut sub_b = client.subscribe(stream_id, b_id, b"").await.unwrap();
@@ -1581,8 +1671,8 @@ async fn mixed_ack_explicit_and_none_both_receive_all() {
         b"proc-group",
         b"",
         100,
-        1,
-        /* Explicit */ 0,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
         30_000,
         0,
     )
@@ -1595,9 +1685,9 @@ async fn mixed_ack_explicit_and_none_both_receive_all() {
         b"metrics-tap",
         b"tap-group",
         b"",
-        100,
         0,
-        /* None */ 0,
+        AckPolicy::None,
+        DeliverPolicy::All,
         0,
         0,
     )
@@ -1689,17 +1779,25 @@ async fn dead_reading_consumer_does_not_starve_healthy_sibling() {
         b"dead-reader",
         b"dead-reader",
         b"",
-        100,
-        0, /* None */
         0,
+        AckPolicy::None,
+        DeliverPolicy::All,
         0,
         0,
     )
     .await;
     // B — healthy explicit-ack sibling.
     let consumer_b = create_consumer(
-        &client, stream_id, b"healthy", b"healthy", b"", 512, 1, /* Explicit */
-        0, 0, 0,
+        &client,
+        stream_id,
+        b"healthy",
+        b"healthy",
+        b"",
+        512,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        0,
+        0,
     )
     .await;
 
@@ -1844,9 +1942,14 @@ async fn nack_during_active_drain_always_redelivers() {
         // Small window: the drain pauses/resumes on every few acks, so
         // cycles are guaranteed to be mid-flight while nacks land.
         let consumer_id = create_consumer(
-            &client, stream_id, b"racer", b"racer", b"", 4,      /* max_inflight */
-            1,      /* Explicit */
-            0,      /* All */
+            &client,
+            stream_id,
+            b"racer",
+            b"racer",
+            b"",
+            4, /* max_inflight */
+            AckPolicy::Explicit,
+            DeliverPolicy::All,
             30_000, /* ack_wait_ms — keep the wheel out of this test */
             0,
         )
@@ -1957,7 +2060,16 @@ async fn by_start_seq_join_does_not_skip_a_pinned_siblings_backlog() {
 
     // Sibling A: tiny inflight so it pins near the head of the stream.
     let a_id = create_consumer(
-        &client, stream_id, b"pinned", b"pinned-group", b"", 4, 1, 0, 30_000, 0,
+        &client,
+        stream_id,
+        b"pinned",
+        b"pinned-group",
+        b"",
+        4,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut a = client.subscribe(stream_id, a_id, b"").await.unwrap();
@@ -1985,7 +2097,16 @@ async fn by_start_seq_join_does_not_skip_a_pinned_siblings_backlog() {
     // B joins asking to start near the tail, while A is still pinned with
     // 26 messages owed to it.
     let b_id = create_consumer(
-        &client, stream_id, b"jumper", b"jumper-group", b"", 100, 1, 2, 30_000, 25,
+        &client,
+        stream_id,
+        b"jumper",
+        b"jumper-group",
+        b"",
+        100,
+        AckPolicy::Explicit,
+        DeliverPolicy::ByStartSeq,
+        30_000,
+        25,
     )
     .await;
     let mut b = client.subscribe(stream_id, b_id, b"").await.unwrap();
@@ -2046,9 +2167,16 @@ async fn delete_stream_releases_inflight_credit() {
     // ── First lifecycle: fill the cap and walk away without acking.
     let stream_a = create_stream(&client, b"credit_a", b"credit_a.>").await;
     let consumer_a = create_consumer(
-        &client, stream_a, b"holder_a", b"holder_a", b"", CAP, 1, /* Explicit */
-        0, /* All */
-        30_000, 0,
+        &client,
+        stream_a,
+        b"holder_a",
+        b"holder_a",
+        b"",
+        CAP,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut sub_a = client.subscribe(stream_a, consumer_a, b"").await.unwrap();
@@ -2080,9 +2208,16 @@ async fn delete_stream_releases_inflight_credit() {
     // same cap. Nothing it can see is shared with the first.
     let stream_b = create_stream(&client, b"credit_b", b"credit_b.>").await;
     let consumer_b = create_consumer(
-        &client, stream_b, b"holder_b", b"holder_b", b"", CAP, 1, /* Explicit */
-        0, /* All */
-        30_000, 0,
+        &client,
+        stream_b,
+        b"holder_b",
+        b"holder_b",
+        b"",
+        CAP,
+        AckPolicy::Explicit,
+        DeliverPolicy::All,
+        30_000,
+        0,
     )
     .await;
     let mut sub_b = client.subscribe(stream_b, consumer_b, b"").await.unwrap();

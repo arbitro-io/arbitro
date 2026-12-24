@@ -1,6 +1,10 @@
 mod test_helper;
 use test_helper::{receive, TestServer, TestServerBuilder};
 
+use arbitro_client_tokio::{
+    AckPolicy, ConsumerBuilder, DeliverMode, DeliverPolicy, DiscardPolicy, JournalKind,
+    StreamBuilder,
+};
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -16,10 +20,7 @@ async fn stream_survives_restart() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        client
-            .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
+        StreamBuilder::new(b"orders").filter(b"orders.>").create(&client).await.unwrap();
         assert_eq!(
             TestServer::stream_count(&client.list_streams(0, 1000).await.unwrap()),
             1
@@ -54,14 +55,8 @@ async fn multiple_streams_survive_restart() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        client
-            .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        client
-            .create_stream(b"events", b"events.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
+        StreamBuilder::new(b"orders").filter(b"orders.>").create(&client).await.unwrap();
+        StreamBuilder::new(b"events").filter(b"events.>").create(&client).await.unwrap();
         server.shutdown().await;
     }
 
@@ -93,10 +88,7 @@ async fn deleted_stream_stays_deleted_after_restart() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        client
-            .create_stream(b"temp", b"temp.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
+        StreamBuilder::new(b"temp").filter(b"temp.>").create(&client).await.unwrap();
         client.delete_stream(b"temp").await.unwrap();
         assert_eq!(
             TestServer::stream_count(&client.list_streams(0, 1000).await.unwrap()),
@@ -125,10 +117,7 @@ async fn deleted_stream_stays_deleted_after_restart() {
 async fn no_data_dir_works_without_persistence() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
-    client
-        .create_stream(b"ephemeral", b"ephemeral.>", 0, 0, 0, 1, 0, 0, 0, 0)
-        .await
-        .unwrap();
+    StreamBuilder::new(b"ephemeral").filter(b"ephemeral.>").create(&client).await.unwrap();
     assert_eq!(
         TestServer::stream_count(&client.list_streams(0, 1000).await.unwrap()),
         1
@@ -148,10 +137,7 @@ async fn command_log_file_is_created() {
 
     let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
     let client = server.connect().await;
-    client
-        .create_stream(b"logged", b"logged.>", 0, 0, 0, 1, 0, 0, 0, 0)
-        .await
-        .unwrap();
+    StreamBuilder::new(b"logged").filter(b"logged.>").create(&client).await.unwrap();
     server.shutdown().await;
 
     assert!(log_path.exists(), "metadata.log should be created");
@@ -173,13 +159,13 @@ async fn consumer_survives_restart() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        let sid = TestServer::parse_id(&resp);
-        client
-            .create_consumer(sid, b"worker1", b"worker1", b"", u16::MAX, 1, 0, 0, 0, 0)
+        let sid =
+            StreamBuilder::new(b"orders").filter(b"orders.>").create(&client).await.unwrap();
+        ConsumerBuilder::new(b"worker1")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(u16::MAX)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, sid)
             .await
             .unwrap();
         assert_eq!(
@@ -218,11 +204,12 @@ async fn messages_survive_restart_with_disk_store() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"durable", b"durable.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let sid = StreamBuilder::new(b"durable")
+            .filter(b"durable.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let sid = TestServer::parse_id(&resp);
         for i in 0u32..10 {
             let payload = format!("msg-{i}");
             client
@@ -248,11 +235,12 @@ async fn messages_survive_restart_with_disk_store() {
         let resp = client.list_streams(0, 1000).await.unwrap();
         let sid = TestServer::find_stream_id(&resp, b"durable").expect("durable stream not found");
 
-        let resp = client
-            .create_consumer(sid, b"reader", b"reader", b"", u16::MAX, 0, 0, 0, 0, 0)
+        let cid = ConsumerBuilder::new(b"reader")
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, sid)
             .await
             .unwrap();
-        let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
         let received = receive(&mut sub, 10).await;
@@ -288,10 +276,7 @@ async fn multiple_restart_cycles() {
         // Cycle 1: create stream A
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        client
-            .create_stream(b"alpha", b"alpha.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
+        StreamBuilder::new(b"alpha").filter(b"alpha.>").create(&client).await.unwrap();
         server.shutdown().await;
     }
 
@@ -304,10 +289,7 @@ async fn multiple_restart_cycles() {
             1,
             "alpha should survive first restart"
         );
-        client
-            .create_stream(b"beta", b"beta.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
+        StreamBuilder::new(b"beta").filter(b"beta.>").create(&client).await.unwrap();
         server.shutdown().await;
     }
 
@@ -340,13 +322,8 @@ async fn idempotent_create_after_restart() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        client
-            .create_stream(b"unique", b"unique.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        let _ = client
-            .create_stream(b"unique", b"unique.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await;
+        StreamBuilder::new(b"unique").filter(b"unique.>").create(&client).await.unwrap();
+        let _ = StreamBuilder::new(b"unique").filter(b"unique.>").create(&client).await;
         server.shutdown().await;
     }
 
@@ -374,11 +351,12 @@ async fn deleted_disk_stream_data_does_not_leak() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"recycled", b"recycled.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let sid = StreamBuilder::new(b"recycled")
+            .filter(b"recycled.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let sid = TestServer::parse_id(&resp);
 
         for i in 0u32..5 {
             let payload = format!("old-{i}");
@@ -393,11 +371,12 @@ async fn deleted_disk_stream_data_does_not_leak() {
         }
 
         client.delete_stream(b"recycled").await.unwrap();
-        let resp = client
-            .create_stream(b"recycled", b"recycled.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let sid2 = StreamBuilder::new(b"recycled")
+            .filter(b"recycled.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let sid2 = TestServer::parse_id(&resp);
 
         for i in 0u32..2 {
             let payload = format!("new-{i}");
@@ -424,11 +403,12 @@ async fn deleted_disk_stream_data_does_not_leak() {
         let resp = client.list_streams(0, 1000).await.unwrap();
         let sid =
             TestServer::find_stream_id(&resp, b"recycled").expect("recycled stream not found");
-        let resp = client
-            .create_consumer(sid, b"reader", b"reader", b"", u16::MAX, 0, 0, 0, 0, 0)
+        let cid = ConsumerBuilder::new(b"reader")
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, sid)
             .await
             .unwrap();
-        let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
         let received = receive(&mut sub, 2).await;
@@ -456,13 +436,16 @@ async fn consumer_and_messages_survive_together() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"durable", b"durable.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let sid = StreamBuilder::new(b"durable")
+            .filter(b"durable.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let sid = TestServer::parse_id(&resp);
-        client
-            .create_consumer(sid, b"worker", b"worker", b"", u16::MAX, 0, 0, 0, 0, 0)
+        ConsumerBuilder::new(b"worker")
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, sid)
             .await
             .unwrap();
         for i in 0u32..5 {
@@ -493,11 +476,12 @@ async fn consumer_and_messages_survive_together() {
 
         let resp = client.list_streams(0, 1000).await.unwrap();
         let sid = TestServer::find_stream_id(&resp, b"durable").expect("durable stream not found");
-        let resp = client
-            .create_consumer(sid, b"worker", b"worker", b"", u16::MAX, 0, 0, 0, 0, 0)
+        let cid = ConsumerBuilder::new(b"worker")
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, sid)
             .await
             .unwrap();
-        let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
         let received = receive(&mut sub, 5).await;
@@ -523,11 +507,12 @@ async fn publish_after_restart_continues() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"seq", b"seq.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let sid = StreamBuilder::new(b"seq")
+            .filter(b"seq.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let sid = TestServer::parse_id(&resp);
         for i in 0u32..3 {
             let payload = format!("before-{i}");
             client
@@ -545,11 +530,12 @@ async fn publish_after_restart_continues() {
         let resp = client.list_streams(0, 1000).await.unwrap();
         let sid = TestServer::find_stream_id(&resp, b"seq").expect("seq stream not found");
 
-        let resp = client
-            .create_consumer(sid, b"reader", b"reader", b"", u16::MAX, 0, 0, 0, 0, 0)
+        let cid = ConsumerBuilder::new(b"reader")
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, sid)
             .await
             .unwrap();
-        let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
         for i in 0u32..3 {
@@ -587,11 +573,12 @@ async fn messages_survive_multiple_restarts() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"multi", b"multi.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let sid = StreamBuilder::new(b"multi")
+            .filter(b"multi.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let sid = TestServer::parse_id(&resp);
         for i in 0u32..3 {
             let payload = format!("c1-{i}");
             client
@@ -630,11 +617,12 @@ async fn messages_survive_multiple_restarts() {
         let client = server.connect().await;
         let resp = client.list_streams(0, 1000).await.unwrap();
         let sid = TestServer::find_stream_id(&resp, b"multi").expect("multi stream not found");
-        let resp = client
-            .create_consumer(sid, b"reader", b"reader", b"", u16::MAX, 0, 0, 0, 0, 0)
+        let cid = ConsumerBuilder::new(b"reader")
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, sid)
             .await
             .unwrap();
-        let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
         let received = receive(&mut sub, 6).await;
@@ -663,18 +651,15 @@ async fn consumer_survives_restart_with_same_id() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
+        let stream_id =
+            StreamBuilder::new(b"orders").filter(b"orders.>").create(&client).await.unwrap();
+        pre_consumer_id = ConsumerBuilder::new(b"worker")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, stream_id)
             .await
             .unwrap();
-        let stream_id = TestServer::parse_id(&resp);
-        let resp = client
-            .create_consumer(
-                stream_id, b"worker", b"worker", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-            )
-            .await
-            .unwrap();
-        pre_consumer_id = TestServer::parse_id(&resp);
         server.shutdown().await;
     }
 
@@ -719,18 +704,15 @@ async fn deleted_consumer_stays_deleted_after_restart() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
+        let stream_id =
+            StreamBuilder::new(b"orders").filter(b"orders.>").create(&client).await.unwrap();
+        let consumer_id = ConsumerBuilder::new(b"worker")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, stream_id)
             .await
             .unwrap();
-        let stream_id = TestServer::parse_id(&resp);
-        let resp = client
-            .create_consumer(
-                stream_id, b"worker", b"worker", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-            )
-            .await
-            .unwrap();
-        let consumer_id = TestServer::parse_id(&resp);
         client.delete_consumer(consumer_id).await.unwrap();
         server.shutdown().await;
     }
@@ -761,31 +743,20 @@ async fn post_restart_create_does_not_collide_with_recovered_ids() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        let stream_id = TestServer::parse_id(&resp);
+        let stream_id =
+            StreamBuilder::new(b"orders").filter(b"orders.>").create(&client).await.unwrap();
 
         let mut ids = Vec::new();
         for n in 0..5u32 {
             let name = format!("worker-{n}");
-            let resp = client
-                .create_consumer(
-                    stream_id,
-                    name.as_bytes(),
-                    name.as_bytes(),
-                    b"",
-                    100u16,
-                    1u8,
-                    0u8,
-                    0u8,
-                    0u32,
-                    0u64,
-                )
+            let id = ConsumerBuilder::new(name.as_bytes())
+                .ack_policy(AckPolicy::Explicit)
+                .max_inflight(100)
+                .deliver_mode(DeliverMode::Fanout)
+                .create(&client, stream_id)
                 .await
                 .unwrap();
-            ids.push(TestServer::parse_id(&resp));
+            ids.push(id);
         }
         pre_ids = ids;
         server.shutdown().await;
@@ -798,22 +769,13 @@ async fn post_restart_create_does_not_collide_with_recovered_ids() {
         let stream_id =
             TestServer::find_stream_id(&resp, b"orders").expect("orders stream not found");
 
-        let resp = client
-            .create_consumer(
-                stream_id,
-                b"worker-new",
-                b"worker-new",
-                b"",
-                100u16,
-                1u8,
-                0u8,
-                0u8,
-                0u32,
-                0u64,
-            )
+        let new_id = ConsumerBuilder::new(b"worker-new")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, stream_id)
             .await
             .unwrap();
-        let new_id = TestServer::parse_id(&resp);
 
         assert!(
             !pre_ids.contains(&new_id),
@@ -854,11 +816,12 @@ async fn t8_retention_max_msgs_survives_restart() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"capped", b"capped.>", CAP, 0, 0, 1, 0, 0, 0, 0)
+        let stream_id = StreamBuilder::new(b"capped")
+            .filter(b"capped.>")
+            .max_msgs(CAP)
+            .create(&client)
             .await
             .expect("create_stream");
-        let stream_id = TestServer::parse_id(&resp);
 
         publish(&client, stream_id, 0..PUBLISH).await;
         server.shutdown().await;
@@ -872,14 +835,14 @@ async fn t8_retention_max_msgs_survives_restart() {
             .expect("capped stream missing after restart");
         publish(&client, stream_id, PUBLISH..2 * PUBLISH).await;
 
-        let resp = client
-            .create_consumer(
-                stream_id, b"reader", b"reader", b"", 100u16, 1u8, /* Explicit */
-                0u8, /* All */ 0u8, 30_000u32, 0u64,
-            )
+        let consumer_id = ConsumerBuilder::new(b"reader")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .ack_wait_ms(30_000)
+            .create(&client, stream_id)
             .await
             .unwrap();
-        let consumer_id = TestServer::parse_id(&resp);
         let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
         let mut received = Vec::new();
@@ -916,18 +879,9 @@ async fn command_log_recovers_valid_prefix_after_bitflip_corruption() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        client
-            .create_stream(b"alpha", b"alpha.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        client
-            .create_stream(b"beta", b"beta.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
-        client
-            .create_stream(b"gamma", b"gamma.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap();
+        StreamBuilder::new(b"alpha").filter(b"alpha.>").create(&client).await.unwrap();
+        StreamBuilder::new(b"beta").filter(b"beta.>").create(&client).await.unwrap();
+        StreamBuilder::new(b"gamma").filter(b"gamma.>").create(&client).await.unwrap();
         server.shutdown().await;
     }
 
@@ -970,8 +924,9 @@ async fn command_log_recovers_valid_prefix_after_bitflip_corruption() {
 
         // The broker must still be fully usable after recovering from
         // the corrupted trailing entry — not stuck in a degraded state.
-        client
-            .create_stream(b"delta", b"delta.>", 0, 0, 0, 1, 0, 0, 0, 0)
+        StreamBuilder::new(b"delta")
+            .filter(b"delta.>")
+            .create(&client)
             .await
             .expect("broker must remain writable after corruption recovery");
         let resp = client.list_streams(0, 1000).await.unwrap();
@@ -1006,22 +961,14 @@ async fn discard_new_quota_survives_restart() {
         // (journal_kind=1) so entries survive the restart.
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(
-                b"quota_new",
-                b"quota_new.>",
-                CAP, // max_msgs
-                0,   // max_bytes
-                0,   // max_age_secs
-                1,   // replicas
-                1,   // journal_kind = disk
-                0,   // retention
-                1,   // discard = DiscardPolicy::New (reject when full)
-                0,   // idempotency_window_ms
-            )
+        let sid = StreamBuilder::new(b"quota_new")
+            .filter(b"quota_new.>")
+            .max_msgs(CAP)
+            .journal_kind(JournalKind::Disk)
+            .discard(DiscardPolicy::New)
+            .create(&client)
             .await
             .expect("create_stream");
-        let sid = TestServer::parse_id(&resp);
 
         // Fill to quota.
         for i in 0u64..CAP {
@@ -1090,11 +1037,12 @@ async fn deliver_policy_new_survives_restart() {
         // then fully observable as a history replay).
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"dpnew", b"dpnew.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let sid = StreamBuilder::new(b"dpnew")
+            .filter(b"dpnew.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .expect("create_stream");
-        let sid = TestServer::parse_id(&resp);
 
         for i in 0u32..HISTORY {
             let p = format!("old-{i}");
@@ -1104,11 +1052,13 @@ async fn deliver_policy_new_survives_restart() {
                 .expect("history publish");
         }
 
-        client
-            .create_consumer(
-                sid, b"tail", b"tail", b"", 100u16, 1u8, /* Explicit */
-                1u8, /* DeliverPolicy::New */ 0u8, 30_000u32, 0u64,
-            )
+        ConsumerBuilder::new(b"tail")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_policy(DeliverPolicy::New)
+            .deliver_mode(DeliverMode::Fanout)
+            .ack_wait_ms(30_000)
+            .create(&client, sid)
             .await
             .expect("create_consumer");
         server.shutdown().await;
@@ -1180,11 +1130,12 @@ async fn created_at_seq_filters_old_entries_after_recycle() {
         let client = server.connect().await;
 
         // Create a filler stream to push global seq forward.
-        let resp = client
-            .create_stream(b"filler", b"filler.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let filler_sid = StreamBuilder::new(b"filler")
+            .filter(b"filler.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let filler_sid = TestServer::parse_id(&resp);
 
         // Publish ~99 messages to filler so stream A starts around seq 100.
         for i in 0u32..99 {
@@ -1196,11 +1147,12 @@ async fn created_at_seq_filters_old_entries_after_recycle() {
         }
 
         // Create stream A and publish 100 messages (8 bytes each).
-        let resp = client
-            .create_stream(b"stream_a", b"stream_a.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let a_sid = StreamBuilder::new(b"stream_a")
+            .filter(b"stream_a.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let a_sid = TestServer::parse_id(&resp);
 
         for i in 0u32..100 {
             let payload = (i as u64).to_le_bytes();
@@ -1223,11 +1175,12 @@ async fn created_at_seq_filters_old_entries_after_recycle() {
         client.delete_stream(b"stream_a").await.unwrap();
 
         // Recreate stream A (gets the same recycled stream_id from IdPool).
-        let resp = client
-            .create_stream(b"stream_a", b"stream_a.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let a_sid2 = StreamBuilder::new(b"stream_a")
+            .filter(b"stream_a.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let a_sid2 = TestServer::parse_id(&resp);
 
         // Publish 5 messages to the new incarnation of stream A.
         for i in 0u32..5 {
@@ -1239,11 +1192,12 @@ async fn created_at_seq_filters_old_entries_after_recycle() {
         }
 
         // Consume from new stream A — should see exactly 5 messages.
-        let resp = client
-            .create_consumer(a_sid2, b"reader", b"reader", b"", u16::MAX, 0, 0, 0, 0, 0)
+        let cid = ConsumerBuilder::new(b"reader")
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, a_sid2)
             .await
             .unwrap();
-        let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(a_sid2, cid, b"").await.unwrap();
 
         let received = receive(&mut sub, 5).await;
@@ -1266,11 +1220,12 @@ async fn created_at_seq_filters_old_entries_after_recycle() {
         let a_sid = TestServer::find_stream_id(&resp, b"stream_a")
             .expect("stream_a not found after restart");
 
-        let resp = client
-            .create_consumer(a_sid, b"reader2", b"reader2", b"", u16::MAX, 0, 0, 0, 0, 0)
+        let cid = ConsumerBuilder::new(b"reader2")
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, a_sid)
             .await
             .unwrap();
-        let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(a_sid, cid, b"").await.unwrap();
 
         let received = receive(&mut sub, 5).await;

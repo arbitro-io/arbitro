@@ -14,6 +14,7 @@ mod test_helper;
 
 use std::time::Duration;
 
+use arbitro_client_tokio::StreamBuilder;
 use arbitro_proto::v2::magic::ARBITRO_MAGIC_V2;
 use bytes::Bytes;
 use test_helper::TestServerBuilder;
@@ -28,11 +29,11 @@ async fn t20_random_bytes_after_hello_never_abort_broker() {
     // hits the server. We use it to confirm the broker is still alive
     // after the fuzzer is done.
     let sibling = server.connect().await;
-    let resp = sibling
-        .create_stream(b"alive_check", b"alive_check.ping", 0, 0, 0, 1, 0, 0, 0, 0)
+    let alive_stream_id = StreamBuilder::new(b"alive_check")
+        .filter(b"alive_check.ping")
+        .create(&sibling)
         .await
         .expect("sibling create_stream pre-fuzz");
-    let alive_stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // Fuzz socket — raw TCP, no client API.
     let mut sock = TcpStream::connect(&server.addr)

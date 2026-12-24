@@ -7,7 +7,7 @@
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{ClientConfig, ReconnectPolicy};
+use arbitro_client_tokio::{ClientConfig, ReconnectPolicy, StreamBuilder};
 use arbitro_proto::v2::header::HEADER_SIZE;
 use arbitro_proto::v2::ingress::hello::{HelloFrame, Role};
 use std::time::Duration;
@@ -73,8 +73,9 @@ async fn active_client_survives_past_idle_timeout_with_steady_traffic() {
         .connect_with_config(no_reconnect_config(&server.addr))
         .await;
 
-    client
-        .create_stream(b"steady", b"steady.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(b"steady")
+        .filter(b"steady.>")
+        .create(&client)
         .await
         .unwrap();
 

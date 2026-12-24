@@ -5,7 +5,9 @@
 //! `create_stream`, `get_stream`, `list_streams`, `create_consumer`,
 //! `list_consumers`, `delete_consumer`, `delete_stream`.
 
-use arbitro_client_tokio::{Client, ClientConfig};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ClientConfig, ConsumerBuilder, DeliverMode, StreamBuilder,
+};
 use arbitro_server::{ArbitroServer, Config};
 
 /// Bind the socket HERE and hand it to the server, so there is nothing to
@@ -49,13 +51,11 @@ async fn full_management_crud_roundtrip() {
     let client = connect(&addr).await;
 
     // ── create_stream ───────────────────────────────────────────────────
-    let resp = client
-        .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_wire_id = StreamBuilder::new(b"orders")
+        .filter(b"orders.>")
+        .create(&client)
         .await
         .expect("create_stream");
-    // RepOk body: first 8 bytes = ref_seq (the wire stream id, u64 LE).
-    assert!(resp.len() >= 8, "RepOk body should carry ref_seq");
-    let stream_wire_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
     assert_ne!(stream_wire_id, 0, "wire stream id should be non-zero");
 
     // ── get_stream ──────────────────────────────────────────────────────
@@ -68,23 +68,12 @@ async fn full_management_crud_roundtrip() {
     assert!(count >= 1, "at least the freshly-created stream");
 
     // ── create_consumer ─────────────────────────────────────────────────
-    let resp = client
-        .create_consumer(
-            stream_wire_id,
-            b"worker",
-            b"worker", // group = consumer name (empty group is rejected)
-            b"",
-            16, // max_inflight
-            0,  // ack_policy = None
-            0,  // deliver_policy
-            0,  // deliver_mode
-            30_000,
-            0,
-        )
+    let consumer_id = ConsumerBuilder::new(b"worker")
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_wire_id)
         .await
         .expect("create_consumer");
-    assert!(resp.len() >= 8);
-    let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
     assert_ne!(consumer_id, 0);
 
     // ── list_consumers ──────────────────────────────────────────────────
@@ -120,17 +109,17 @@ async fn full_management_crud_roundtrip() {
 /// frame, in `consumer_builder`'s unit tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn consumer_builder_defaults_group_so_broker_accepts_it() {
-    use arbitro_client_tokio::{AckPolicy, ConsumerBuilder, ClientError, DeliverMode};
+    use arbitro_client_tokio::ClientError;
     use arbitro_proto::error::ErrorCode;
 
     let addr = start_server().await;
     let client = connect(&addr).await;
 
-    let resp = client
-        .create_stream(b"grp_default", b"grp_default.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"grp_default")
+        .filter(b"grp_default.>")
+        .create(&client)
         .await
         .expect("create_stream");
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // No `.group(..)` anywhere, and Queue mode — the shape that used to
     // land every group-less worker in the shared anonymous queue.

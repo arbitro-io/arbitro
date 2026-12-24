@@ -4,7 +4,9 @@ use test_helper::{raw_connection, read_frame, receive, TestServer, TestServerBui
 use bytes::Bytes;
 use std::time::{Duration, Instant};
 
-use arbitro_client_tokio::{ClientError, Message};
+use arbitro_client_tokio::{
+    AckPolicy, ClientError, ConsumerBuilder, DeliverMode, DiscardPolicy, Message, StreamBuilder,
+};
 use arbitro_proto::error::ErrorCode;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -16,28 +18,19 @@ async fn delayed_publish_arrives_after_delay() {
     let client = server.connect().await;
 
     // Create stream + consumer.
-    let resp = client
-        .create_stream(b"delayed_test", b"delayed_test.evt", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"delayed_test")
+        .filter(b"delayed_test.evt")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id,
-            b"delayed_worker",
-            b"delayed_worker",
-            b"",
-            10,
-            1,
-            0,
-            0,
-            0,
-            0,
-        )
+    let consumer_id = ConsumerBuilder::new(b"delayed_worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(10)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
 
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
@@ -91,11 +84,11 @@ async fn delayed_publish_survives_broker_restart() {
         let client = server.connect().await;
 
         // Create stream.
-        let resp = client
-            .create_stream(b"delayed_restart", b"delayed_restart.evt", 0, 0, 0, 1, 0, 0, 0, 0)
+        let stream_id = StreamBuilder::new(b"delayed_restart")
+            .filter(b"delayed_restart.evt")
+            .create(&client)
             .await
             .unwrap();
-        let stream_id = TestServer::parse_id(&resp);
 
         client
             .publish_delayed(
@@ -122,22 +115,13 @@ async fn delayed_publish_survives_broker_restart() {
             .expect("stream should survive restart");
 
         // Create a fresh consumer + subscribe.
-        let resp = client
-            .create_consumer(
-                stream_id,
-                b"delayed_restart_c",
-                b"delayed_restart_c",
-                b"",
-                10,
-                1,
-                0,
-                0,
-                0,
-                0,
-            )
+        let consumer_id = ConsumerBuilder::new(b"delayed_restart_c")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(10)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, stream_id)
             .await
             .unwrap();
-        let consumer_id = TestServer::parse_id(&resp);
 
         let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
@@ -179,29 +163,20 @@ async fn delayed_publish_duplicate_msg_id_is_deduped() {
     let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
     let client = server.connect().await;
 
-    let stream_id = TestServer::parse_id(
-        &client
-            .create_stream(
-                b"delay_dedup",
-                b"delay_dedup.>",
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                /*window_ms*/ 60_000,
-            )
-            .await
-            .unwrap(),
-    );
-    let consumer_id = TestServer::parse_id(
-        &client
-            .create_consumer(stream_id, b"dd_c", b"dd_c", b"", 100, 1, 0, 0, 5000, 0)
-            .await
-            .unwrap(),
-    );
+    let stream_id = StreamBuilder::new(b"delay_dedup")
+        .filter(b"delay_dedup.>")
+        .idempotency_window_ms(60_000)
+        .create(&client)
+        .await
+        .unwrap();
+    let consumer_id = ConsumerBuilder::new(b"dd_c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(5000)
+        .create(&client, stream_id)
+        .await
+        .unwrap();
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     // Raw socket: the same delayed frame TWICE (same msg_id).
@@ -270,23 +245,13 @@ async fn delayed_publish_respects_discard_new_quota() {
     let client = server.connect().await;
 
     // discard=1 (DiscardPolicy::New), max_msgs=2.
-    let stream_id = TestServer::parse_id(
-        &client
-            .create_stream(
-                b"delay_quota",
-                b"delay_quota.k",
-                /*max_msgs*/ 2,
-                0,
-                0,
-                1,
-                0,
-                0,
-                /*discard*/ 1,
-                0,
-            )
-            .await
-            .unwrap(),
-    );
+    let stream_id = StreamBuilder::new(b"delay_quota")
+        .filter(b"delay_quota.k")
+        .max_msgs(2)
+        .discard(DiscardPolicy::New)
+        .create(&client)
+        .await
+        .unwrap();
 
     // Fill the stream to its quota with immediate publishes.
     for i in 0..2u8 {
@@ -352,21 +317,22 @@ async fn nack_delay_case(delay_ms: u64) {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"nackdelay", b"nackdelay.evt", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"nackdelay")
+        .filter(b"nackdelay.evt")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // ack_wait of 30s so an ack timeout cannot be mistaken for the delay
     // firing: anything arriving inside the window came from the wheel.
-    let resp = client
-        .create_consumer(
-            stream_id, b"nd_worker", b"nd_worker", b"", 100, 1, 0, 0, 30_000, 0,
-        )
+    let consumer_id = ConsumerBuilder::new(b"nd_worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
 
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 

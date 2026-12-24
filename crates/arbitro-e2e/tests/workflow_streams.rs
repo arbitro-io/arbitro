@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arbitro_client_tokio::workflow::{StepContext, StepResult};
-use arbitro_client_tokio::ClientError;
+use arbitro_client_tokio::{ClientError, StreamBuilder};
 use arbitro_proto::error::ErrorCode;
 use bytes::Bytes;
 
@@ -467,8 +467,9 @@ async fn workflow_survives_broker_restart() {
         let client = server.connect().await;
 
         // Create a user-facing stream (to prove metadata survives).
-        client
-            .create_stream(b"user_data", b"user_data.>", 0, 0, 0, 1, 0, 0, 0, 0)
+        StreamBuilder::new(b"user_data")
+            .filter(b"user_data.>")
+            .create(&client)
             .await
             .expect("create user_data stream");
 
@@ -960,11 +961,11 @@ async fn workflow_source_basic() {
     let client = server.connect().await;
 
     // Create external source stream.
-    let src_resp = client
-        .create_stream(b"src-payments", b"payments.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let src_stream_id = StreamBuilder::new(b"src-payments")
+        .filter(b"payments.>")
+        .create(&client)
         .await
         .expect("create source stream");
-    let src_stream_id = u64::from_le_bytes(src_resp[..8].try_into().unwrap()) as u32;
 
     let received_ctx: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let received_clone = received_ctx.clone();
@@ -1026,17 +1027,17 @@ async fn workflow_source_multiple() {
     let client = server.connect().await;
 
     // Create two external streams.
-    let resp_a = client
-        .create_stream(b"src-orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let sid_a = StreamBuilder::new(b"src-orders")
+        .filter(b"orders.>")
+        .create(&client)
         .await
         .expect("create orders stream");
-    let sid_a = u64::from_le_bytes(resp_a[..8].try_into().unwrap()) as u32;
 
-    let resp_b = client
-        .create_stream(b"src-refunds", b"refunds.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let sid_b = StreamBuilder::new(b"src-refunds")
+        .filter(b"refunds.>")
+        .create(&client)
         .await
         .expect("create refunds stream");
-    let sid_b = u64::from_le_bytes(resp_b[..8].try_into().unwrap()) as u32;
 
     let payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let payloads_clone = payloads.clone();
@@ -1098,11 +1099,11 @@ async fn workflow_source_plus_trigger() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"src-events", b"events.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let src_sid = StreamBuilder::new(b"src-events")
+        .filter(b"events.>")
+        .create(&client)
         .await
         .expect("create events stream");
-    let src_sid = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     let payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let payloads_clone = payloads.clone();

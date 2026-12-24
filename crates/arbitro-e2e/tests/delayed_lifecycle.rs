@@ -5,7 +5,10 @@ mod test_helper;
 use std::path::Path;
 use std::time::Duration;
 
-use arbitro_client_tokio::{Client, ClientError, SubscriptionHandle};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ClientError, ConsumerBuilder, DeliverMode, StreamBuilder,
+    SubscriptionHandle,
+};
 use arbitro_proto::error::ErrorCode;
 use bytes::Bytes;
 use test_helper::{TestServer, TestServerBuilder};
@@ -19,13 +22,20 @@ async fn start(dir: &Path) -> TestServer {
 /// `max_msgs` 0 = no limit; what does not fit pushes out the oldest.
 async fn stream(client: &Client, name: &[u8], max_msgs: u64) -> u32 {
     let filter = [name, b".>"].concat();
-    let resp = client.create_stream(name, &filter, max_msgs, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
-    TestServer::parse_id(&resp)
+    let stream = StreamBuilder::new(name).filter(&filter).max_msgs(max_msgs);
+    stream.create(client).await.unwrap()
 }
 
 async fn subscribe(client: &Client, stream: u32) -> SubscriptionHandle {
-    let resp = client.create_consumer(stream, b"c", b"c", b"", 100, 1, 0, 0, 30_000, 0).await;
-    client.subscribe(stream, TestServer::parse_id(&resp.unwrap()), b"").await.unwrap()
+    let consumer = ConsumerBuilder::new(b"c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(client, stream)
+        .await
+        .unwrap();
+    client.subscribe(stream, consumer, b"").await.unwrap()
 }
 
 /// Payloads that arrive until nothing does for well over the delay.
@@ -115,8 +125,12 @@ async fn its_id_is_known_to_a_restarted_broker() {
     let dir = tempfile::tempdir().unwrap();
     let mut server = start(dir.path()).await;
     let client = server.connect().await;
-    let resp = client.create_stream(b"ids", b"ids.>", 0, 0, 0, 1, 0, 0, 0, 60_000).await.unwrap();
-    let ids = TestServer::parse_id(&resp);
+    let ids = StreamBuilder::new(b"ids")
+        .filter(b"ids.>")
+        .idempotency_window_ms(60_000)
+        .create(&client)
+        .await
+        .unwrap();
     let send = |client: Client| async move {
         let once = Bytes::from_static(b"once");
         client.publish_delayed_with_id(ids, b"ids.a", b"id-1", once, 2_000).await

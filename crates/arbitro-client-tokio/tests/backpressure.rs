@@ -17,7 +17,7 @@
 use std::time::Duration;
 
 use arbitro_client_tokio::transport_internal::WRITE_QUEUE_CAP;
-use arbitro_client_tokio::{Client, ClientConfig, ClientError};
+use arbitro_client_tokio::{Client, ClientConfig, ClientError, StreamBuilder};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 
@@ -68,11 +68,11 @@ async fn publish_after_close_returns_channel_closed_no_panic() {
     let addr = start_server().await;
     let client = connect(&addr).await;
 
-    let resp = client
-        .create_stream(b"bp-close-test", b"bp.subj", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"bp-close-test")
+        .filter(b"bp.subj")
+        .create(&client)
         .await
         .expect("create_stream");
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // Cancel writer + connection loop.
     client.close();

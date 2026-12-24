@@ -23,7 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arbitro_client_tokio::{BatchEntry, Client, ClientConfig, SubscriptionHandle};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ClientConfig, ConsumerBuilder, DeliverMode, DeliverPolicy,
+    StreamBuilder, SubscriptionHandle,
+};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 
@@ -120,13 +123,10 @@ struct ConsumerStats {
 /// Create `n` consumers on the given stream. Each consumer runs a background
 /// tokio task that loops `sub.recv()` and increments atomic counters.
 /// Returns stats vec, join handles (keep alive), and subscription handles (keep alive).
-///
-/// AckPolicy::None=0, DeliverPolicy::New=1, DeliverPolicy::All=0
-/// DeliverMode::Push/Fanout=0
 async fn spawn_consumers(
     addr: &str,
     stream_id: u32,
-    deliver_policy: u8, // 0=All, 1=New
+    deliver_policy: DeliverPolicy,
     n: usize,
 ) -> (
     Vec<ConsumerStats>,
@@ -146,22 +146,14 @@ async fn spawn_consumers(
     for (i, client) in clients.iter().enumerate() {
         let name = format!("c{i}");
         let group_name = format!("fanout_g{i}");
-        let resp = client
-            .create_consumer(
-                stream_id,
-                name.as_bytes(),
-                group_name.as_bytes(),
-                b"",
-                u16::MAX,
-                0,              // ack_policy = None
-                deliver_policy, // deliver_policy
-                0,              // deliver_mode = Push/Fanout
-                30_000,
-                0,
-            )
+        let consumer_id = ConsumerBuilder::new(name.as_bytes())
+            .group(group_name.as_bytes())
+            .ack_policy(AckPolicy::None)
+            .deliver_policy(deliver_policy)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(client, stream_id)
             .await
             .unwrap();
-        let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
         let sub = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
@@ -280,11 +272,11 @@ async fn run_stage(label: &str, mode: Mode, pub_mode: Pub) {
 
     // Setup: stream.
     let setup = connect(&addr).await;
-    let resp = setup
-        .create_stream(STREAM, SUBJECT, 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(STREAM)
+        .filter(SUBJECT)
+        .create(&setup)
         .await
         .unwrap();
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     let n_consumers = match mode {
         Mode::PubSub => N_CONSUMERS_PUBSUB,
@@ -292,8 +284,8 @@ async fn run_stage(label: &str, mode: Mode, pub_mode: Pub) {
     };
 
     let deliver_policy = match mode {
-        Mode::PubSub => 1u8, // New
-        Mode::Replay => 0u8, // All
+        Mode::PubSub => DeliverPolicy::New,
+        Mode::Replay => DeliverPolicy::All,
     };
 
     let (stats, _handles, _subs, _clients) = match mode {
@@ -368,11 +360,11 @@ async fn run_stage(label: &str, mode: Mode, pub_mode: Pub) {
 async fn run_distribution() {
     let addr = spawn_server().await;
     let setup = connect(&addr).await;
-    let resp = setup
-        .create_stream(DIST_STREAM, b"message.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(DIST_STREAM)
+        .filter(b"message.>")
+        .create(&setup)
         .await
         .unwrap();
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     let mut counts: Vec<Arc<AtomicU64>> = Vec::with_capacity(DIST_SUBS.len());
     let mut _handles = Vec::with_capacity(DIST_SUBS.len());
@@ -382,23 +374,14 @@ async fn run_distribution() {
         let client = connect(&addr).await;
         let cname = format!("c{i}");
         let group = format!("dist_g{i}");
-        // DeliverPolicy::New = 1
-        let resp = client
-            .create_consumer(
-                stream_id,
-                cname.as_bytes(),
-                group.as_bytes(),
-                b"",
-                u16::MAX,
-                0, // ack_policy = None
-                1, // deliver_policy = New
-                0, // deliver_mode = Push/Fanout
-                30_000,
-                0,
-            )
+        let consumer_id = ConsumerBuilder::new(cname.as_bytes())
+            .group(group.as_bytes())
+            .ack_policy(AckPolicy::None)
+            .deliver_policy(DeliverPolicy::New)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, stream_id)
             .await
             .unwrap();
-        let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
         // Subscribe with per-consumer filter.
         let sub = client
@@ -510,11 +493,11 @@ async fn run_distribution() {
 async fn run_single_conn_multi_sub() {
     let addr = spawn_server().await;
     let setup = connect(&addr).await;
-    let resp = setup
-        .create_stream(SCMS_STREAM, SCMS_SUBJECT, 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(SCMS_STREAM)
+        .filter(SCMS_SUBJECT)
+        .create(&setup)
         .await
         .unwrap();
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // ONE TCP connection for all N consumers.
     let sub_client = connect(&addr).await;
@@ -525,23 +508,14 @@ async fn run_single_conn_multi_sub() {
     for i in 0..SCMS_N_CONSUMERS {
         let cname = format!("scms_c{i}");
         let group = format!("scms_g{i}");
-        // DeliverPolicy::New = 1
-        let resp = sub_client
-            .create_consumer(
-                stream_id,
-                cname.as_bytes(),
-                group.as_bytes(),
-                b"",
-                u16::MAX,
-                0, // ack_policy = None
-                1, // deliver_policy = New
-                0, // deliver_mode = Push/Fanout
-                30_000,
-                0,
-            )
+        let consumer_id = ConsumerBuilder::new(cname.as_bytes())
+            .group(group.as_bytes())
+            .ack_policy(AckPolicy::None)
+            .deliver_policy(DeliverPolicy::New)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&sub_client, stream_id)
             .await
             .unwrap();
-        let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
         let sub = sub_client
             .subscribe(stream_id, consumer_id, b"")

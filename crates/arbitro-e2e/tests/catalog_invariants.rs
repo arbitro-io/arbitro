@@ -1,28 +1,30 @@
 mod test_helper;
 use test_helper::{receive, TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::Client;
+use arbitro_client_tokio::{
+    AckPolicy, Client, ConsumerBuilder, DeliverMode, DeliverPolicy, StreamBuilder,
+};
 use bytes::Bytes;
 use std::time::Duration;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 async fn create_stream(client: &Client, name: &[u8], filter: &[u8]) -> u32 {
-    let resp = client
-        .create_stream(name, filter, 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(name)
+        .filter(filter)
+        .create(client)
         .await
-        .expect("create_stream must succeed");
-    TestServer::parse_id(&resp)
+        .expect("create_stream must succeed")
 }
 
 async fn create_consumer(client: &Client, stream_id: u32, name: &[u8]) -> u32 {
-    let resp = client
-        .create_consumer(
-            stream_id, name, name, b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    ConsumerBuilder::new(name)
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(client, stream_id)
         .await
-        .expect("create_consumer must succeed");
-    TestServer::parse_id(&resp)
+        .expect("create_consumer must succeed")
 }
 
 /// Returns `true` if `GetConsumer` returns `Ok`, `false` if it returns
@@ -382,19 +384,11 @@ async fn create_4097_consumers_does_not_panic() {
     let mut ok = 0u32;
     for i in 0..4096u32 {
         let name = format!("c-{i}");
-        let resp = client
-            .create_consumer(
-                stream_id,
-                name.as_bytes(),
-                name.as_bytes(),
-                b"",
-                100u16,
-                1u8,
-                0u8,
-                0u8,
-                0u32,
-                0u64,
-            )
+        let resp = ConsumerBuilder::new(name.as_bytes())
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, stream_id)
             .await;
         if resp.is_ok() {
             ok += 1;
@@ -406,19 +400,11 @@ async fn create_4097_consumers_does_not_panic() {
     }
     // 4097th: must either error or be Ok with a graceful path — must NOT
     // bring the harness down by panicking.
-    let resp = client
-        .create_consumer(
-            stream_id,
-            b"c-overflow",
-            b"c-overflow",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            0u8,
-            0u32,
-            0u64,
-        )
+    let resp = ConsumerBuilder::new(b"c-overflow")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await;
     // The point of the test: we got here without the server panicking.
     // The reply itself may be Ok (foldhash collision freed a slot) or
@@ -549,39 +535,23 @@ async fn create_consumer_config_mismatch_rejected() {
     let stream_id = create_stream(&client, b"f1_cfg", b"f1_cfg.k").await;
 
     // Original: max_inflight = 10, AckPolicy::Explicit.
-    let consumer_id = TestServer::parse_id(
-        &client
-            .create_consumer(
-                stream_id,
-                b"f1_worker",
-                b"f1_worker",
-                b"",
-                10u16,
-                1u8,
-                0u8,
-                0u8,
-                30_000u32,
-                0u64,
-            )
-            .await
-            .expect("original create must succeed"),
-    );
+    let consumer_id = ConsumerBuilder::new(b"f1_worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(10)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&client, stream_id)
+        .await
+        .expect("original create must succeed");
 
     // Re-create the SAME name with max_inflight = 20 → must be rejected,
     // not silently merged or updated.
-    let err = client
-        .create_consumer(
-            stream_id,
-            b"f1_worker",
-            b"f1_worker",
-            b"",
-            20u16,
-            1u8,
-            0u8,
-            0u8,
-            30_000u32,
-            0u64,
-        )
+    let err = ConsumerBuilder::new(b"f1_worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(20)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&client, stream_id)
         .await
         .expect_err("re-create with different max_inflight must be rejected");
     assert!(
@@ -596,23 +566,14 @@ async fn create_consumer_config_mismatch_rejected() {
 
     // Idempotent re-create with the ORIGINAL config still works and
     // returns the same consumer id — the registration was not disturbed.
-    let same_id = TestServer::parse_id(
-        &client
-            .create_consumer(
-                stream_id,
-                b"f1_worker",
-                b"f1_worker",
-                b"",
-                10u16,
-                1u8,
-                0u8,
-                0u8,
-                30_000u32,
-                0u64,
-            )
-            .await
-            .expect("idempotent re-create with the original config must succeed"),
-    );
+    let same_id = ConsumerBuilder::new(b"f1_worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(10)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&client, stream_id)
+        .await
+        .expect("idempotent re-create with the original config must succeed");
     assert_eq!(same_id, consumer_id, "same durable name must keep its id");
 
     // Behavioral proof the ORIGINAL max_inflight=10 is in force (not the
@@ -663,14 +624,14 @@ async fn rejected_reconsumer_does_not_corrupt_registry() {
     // A sibling consumer drains 5 history messages first, so the stream
     // has advanced past the backlog before the victim joins (same
     // late-join setup as temporal_isolation_repro.rs).
-    let sib_id = TestServer::parse_id(
-        &client
-            .create_consumer(
-                stream_id, b"sibling", b"sibling", b"", 100u16, 1u8, 1u8, 0u8, 0u32, 0u64,
-            )
-            .await
-            .expect("sibling create must succeed"),
-    );
+    let sib_id = ConsumerBuilder::new(b"sibling")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_policy(DeliverPolicy::New)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
+        .await
+        .expect("sibling create must succeed");
     let mut sib = client.subscribe(stream_id, sib_id, b"").await.unwrap();
     for i in 0..5u8 {
         client
@@ -687,21 +648,22 @@ async fn rejected_reconsumer_does_not_corrupt_registry() {
     }
 
     // Victim: DeliverPolicy::New (1) — a late joiner that must NOT replay.
-    let victim_id = TestServer::parse_id(
-        &client
-            .create_consumer(
-                stream_id, b"victim", b"victim", b"", 100u16, 1u8, 1u8, 0u8, 0u32, 0u64,
-            )
-            .await
-            .expect("victim create must succeed"),
-    );
+    let victim_id = ConsumerBuilder::new(b"victim")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_policy(DeliverPolicy::New)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
+        .await
+        .expect("victim create must succeed");
 
     // Rejected re-create: deliver_policy=All (0) AND max_inflight=50 (the
     // engine-visible mismatch). Must be rejected with InvalidConsumerConfig.
-    let err = client
-        .create_consumer(
-            stream_id, b"victim", b"victim", b"", 50u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let err = ConsumerBuilder::new(b"victim")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(50)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .expect_err("re-create with different config must be rejected");
     assert!(
@@ -1080,21 +1042,22 @@ async fn drain_subject_does_not_touch_a_shard_neighbour() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Create a consumer with an explicit subject filter. The module's own
-/// `create_consumer` helper hardcodes `b""` — as do all 157 `create_consumer`
-/// calls across the e2e suite, which is why nothing ever exercised this.
+/// `create_consumer` helper sets none.
 async fn create_filtered_consumer(
     client: &Client,
     stream_id: u32,
     name: &[u8],
     filter: &[u8],
 ) -> u32 {
-    let resp = client
-        .create_consumer(
-            stream_id, name, name, filter, 100u16, 1u8, 0u8, 0u8, 30_000u32, 0u64,
-        )
+    ConsumerBuilder::new(name)
+        .filter(filter)
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(client, stream_id)
         .await
-        .expect("create_consumer with a subject filter must succeed");
-    TestServer::parse_id(&resp)
+        .expect("create_consumer with a subject filter must succeed")
 }
 
 /// The same cut, but over the BACKLOG: everything is published before either
@@ -1336,9 +1299,13 @@ async fn a_late_subscribe_does_not_bring_a_consumer_back() {
     let late = [server.connect().await, server.connect().await, server.connect().await];
     let stream = create_stream(&client, b"late", b"evt.>").await;
     for round in 1..=300 {
-        let created = client.create_consumer(stream, b"c", b"c", b"", round, 1, 0, 0, 0, 0).await;
-        let created = created.unwrap_or_else(|e| panic!("round {round}: {e}"));
-        let consumer = TestServer::parse_id(&created);
+        let created = ConsumerBuilder::new(b"c")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(round)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, stream)
+            .await;
+        let consumer = created.unwrap_or_else(|e| panic!("round {round}: {e}"));
         let (deleted, ..) = tokio::join!(
             client.delete_consumer(consumer),
             late[0].subscribe(stream, consumer, b""),

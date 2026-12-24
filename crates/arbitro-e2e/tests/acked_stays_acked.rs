@@ -4,7 +4,10 @@
 mod test_helper;
 use std::time::Duration;
 
-use arbitro_client_tokio::{BatchEntry, Client, ClientError, Message, SubscriptionHandle};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ClientError, ConsumerBuilder, DeliverMode, Message,
+    StreamBuilder, SubscriptionHandle,
+};
 use bytes::Bytes;
 use test_helper::{receive, TestServer, TestServerBuilder};
 
@@ -12,17 +15,20 @@ const QUIET: Duration = Duration::from_millis(400);
 
 async fn stream(client: &Client, name: &[u8]) -> u32 {
     let filter = [name, b".>"].concat();
-    let resp = client.create_stream(name, &filter, 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
-    TestServer::parse_id(&resp)
+    StreamBuilder::new(name).filter(&filter).create(client).await.unwrap()
 }
 
 /// Consumer `name` on `stream`, taking what `filter` admits, from the oldest.
 async fn consumer(client: &Client, stream: u32, name: &[u8], filter: &[u8], inflight: u16) -> u32 {
-    let resp = client
-        .create_consumer(stream, name, name, filter, inflight, 1, 0, 0, 30_000, 0)
+    ConsumerBuilder::new(name)
+        .filter(filter)
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(inflight)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(client, stream)
         .await
-        .unwrap();
-    TestServer::parse_id(&resp)
+        .unwrap()
 }
 
 /// One message to every subject, `rounds` times over.
@@ -157,8 +163,13 @@ async fn a_restart_after_which_one_member_stays_away() {
     let mut server = start(&dir).await;
     let client = server.connect().await;
     let mine = stream(&client, b"mine").await;
-    let team = client.create_consumer(mine, b"team", b"team", b"", 100, 1, 0, 1, 30_000, 0);
-    let team = TestServer::parse_id(&team.await.unwrap());
+    let team = ConsumerBuilder::new(b"team")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .ack_wait_ms(30_000)
+        .create(&client, mine)
+        .await
+        .unwrap();
     let mut leaves = client.subscribe(mine, team, b"mine.a").await.unwrap();
     client.publish_wait(mine, b"mine.a", Bytes::new()).await.unwrap();
     let held = leaves.recv().await.unwrap();
@@ -333,11 +344,15 @@ async fn a_queue_member_without_room_does_not_get_a_second_copy() {
     let mine = stream(&client, b"mine").await;
     let mut members = Vec::new();
     for (name, inflight) in [(b"slow", 1), (b"fast", 1000)] {
-        let resp = client
-            .create_consumer(mine, name, b"team", b"", inflight, 1, 0, 1, 30_000, 0)
+        let member = ConsumerBuilder::new(name)
+            .group(b"team")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(inflight)
+            .ack_wait_ms(30_000)
+            .create(&client, mine)
             .await
             .unwrap();
-        members.push(TestServer::parse_id(&resp));
+        members.push(member);
     }
     let mut slow = client.subscribe(mine, members[0], b"").await.unwrap();
     let mut fast = client.subscribe(mine, members[1], b"").await.unwrap();

@@ -2,7 +2,7 @@
 //! what must survive a cut connection.
 
 mod test_helper;
-use test_helper::{free_addr, TestServer, TestServerBuilder};
+use test_helper::{free_addr, TestServerBuilder};
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -10,8 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arbitro_client_tokio::client::BatchEntry;
-use arbitro_client_tokio::{Client, ClientConfig, ClientError, KeepAlive, ReconnectPolicy};
-use arbitro_proto::config::{AckPolicy, DeliverMode, DeliverPolicy};
+use arbitro_client_tokio::{
+    Client, ClientConfig, ClientError, ConsumerBuilder, DiscardPolicy, KeepAlive, ReconnectPolicy,
+    StreamBuilder,
+};
+use arbitro_proto::config::AckPolicy;
 use bytes::Bytes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -21,26 +24,15 @@ use tokio_util::sync::CancellationToken;
 const BACKLOG: u32 = 60_000;
 
 async fn create_stream(c: &Client, name: &[u8], filter: &[u8]) -> u32 {
-    let r = c.create_stream(name, filter, 0, 0, 0, 1, 0, 0, 0, 0).await;
-    TestServer::parse_id(&r.expect("create_stream"))
+    StreamBuilder::new(name).filter(filter).create(c).await.expect("create_stream")
 }
 
 async fn create_consumer(c: &Client, stream_id: u32, name: &[u8], ack: AckPolicy) -> u32 {
-    let r = c
-        .create_consumer(
-            stream_id,
-            name,
-            name,
-            b"",
-            0,
-            ack as u8,
-            DeliverPolicy::All as u8,
-            DeliverMode::Queue as u8,
-            0,
-            0,
-        )
-        .await;
-    TestServer::parse_id(&r.expect("create_consumer"))
+    ConsumerBuilder::new(name)
+        .ack_policy(ack)
+        .create(c, stream_id)
+        .await
+        .expect("create_consumer")
 }
 
 async fn fill(c: &Client, stream_id: u32, subject: &[u8], count: u32) {
@@ -521,11 +513,15 @@ async fn a_request_without_a_reply_times_out() {
 /// 300 entries travel as two frames. The stream has room for the first only.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_batch_reports_a_refusal_in_any_of_its_chunks() {
-    const DISCARD_NEW: u8 = 1;
     let server = TestServerBuilder::new().spawn().await;
     let c = server.connect().await;
-    let r = c.create_stream(b"tight", b"tight.>", 256, 0, 0, 1, 0, 0, DISCARD_NEW, 0).await;
-    let stream = TestServer::parse_id(&r.expect("create_stream"));
+    let stream = StreamBuilder::new(b"tight")
+        .filter(b"tight.>")
+        .max_msgs(256)
+        .discard(DiscardPolicy::New)
+        .create(&c)
+        .await
+        .expect("create_stream");
     let entries: Vec<_> = (0..300)
         .map(|_| BatchEntry::new(b"tight.a", Bytes::from_static(b"x")))
         .collect();

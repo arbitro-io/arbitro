@@ -1,7 +1,9 @@
 mod test_helper;
 use test_helper::{receive, receive_each, TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{BatchEntry, Message, SubjectLimit};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, ConsumerBuilder, DeliverMode, Message, StreamBuilder,
+};
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -19,8 +21,9 @@ async fn stream_create_then_list() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    client
-        .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(b"orders")
+        .filter(b"orders.>")
+        .create(&client)
         .await
         .unwrap();
 
@@ -37,13 +40,15 @@ async fn stream_create_idempotent() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    client
-        .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(b"orders")
+        .filter(b"orders.>")
+        .create(&client)
         .await
         .unwrap();
     // Second create should not fail
-    client
-        .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(b"orders")
+        .filter(b"orders.>")
+        .create(&client)
         .await
         .unwrap();
 
@@ -58,8 +63,9 @@ async fn create_and_list_streams() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    client
-        .create_stream(b"events", b"events.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(b"events")
+        .filter(b"events.>")
+        .create(&client)
         .await
         .unwrap();
 
@@ -99,19 +105,19 @@ async fn create_consumer_and_delete() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"orders", b"orders.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"orders")
+        .filter(b"orders.>")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"worker", b"worker", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
 
     client.delete_consumer(consumer_id).await.unwrap();
 
@@ -130,19 +136,19 @@ async fn publish_single_delivers_correctly() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"chat", b"chat_hello", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"chat")
+        .filter(b"chat_hello")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"reader", b"reader", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"reader")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     client
@@ -167,19 +173,19 @@ async fn publish_batch_delivers_all() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"logs", b"logs_line", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"logs")
+        .filter(b"logs_line")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"sink", b"sink", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"sink")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     let entries: Vec<BatchEntry<'_>> = (0..50)
@@ -201,11 +207,11 @@ async fn publish_sequences_monotonic() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"counter", b"counter_inc", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"counter")
+        .filter(b"counter_inc")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     let resp1 = client
         .publish_wait(stream_id, b"counter_inc", Bytes::copy_from_slice(b"1"))
@@ -237,11 +243,11 @@ async fn replay_deliver_all_historical() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"history", b"history.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"history")
+        .filter(b"history.>")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Publish 100 messages BEFORE any consumer exists.
     let entries: Vec<BatchEntry<'_>> = (0..100)
@@ -253,22 +259,13 @@ async fn replay_deliver_all_historical() {
         .expect("publish_batch");
 
     // Create consumer with deliver_policy=0 (All) — should replay from seq=1.
-    let resp = client
-        .create_consumer(
-            stream_id,
-            b"replayer",
-            b"replayer",
-            b"",
-            200u16,
-            1u8,
-            0u8,
-            0u8,
-            0u32,
-            0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"replayer")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(200)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
 
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
@@ -290,19 +287,19 @@ async fn ack_prevents_redelivery() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"acktest", b"acktest_msg", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"acktest")
+        .filter(b"acktest_msg")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"acker", b"acker", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"acker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     client
@@ -328,19 +325,19 @@ async fn nack_causes_redelivery() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"nacktest", b"nacktest_msg", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"nacktest")
+        .filter(b"nacktest_msg")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"nacker", b"nacker", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"nacker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     client
@@ -377,19 +374,19 @@ async fn delivery_preserves_order() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"ordered", b"ordered_seq", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"ordered")
+        .filter(b"ordered_seq")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"reader", b"reader", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"reader")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     for i in 0..20u32 {
@@ -428,28 +425,30 @@ async fn fanout_two_consumers_each_receive_all() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"events", b"events_tick", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"events")
+        .filter(b"events_tick")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Two consumers with DIFFERENT groups → separate queues → fan-out
-    let resp = client
-        .create_consumer(
-            stream_id, b"svc_a", b"group_a", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let cid1 = ConsumerBuilder::new(b"svc_a")
+        .group(b"group_a")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let cid1 = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"svc_b", b"group_b", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let cid2 = ConsumerBuilder::new(b"svc_b")
+        .group(b"group_b")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let cid2 = TestServer::parse_id(&resp);
 
     let mut handle1 = client.subscribe(stream_id, cid1, b"").await.unwrap();
     let mut handle2 = client.subscribe(stream_id, cid2, b"").await.unwrap();
@@ -478,28 +477,28 @@ async fn queue_group_distributes_messages() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"tasks", b"tasks_job", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"tasks")
+        .filter(b"tasks_job")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Two consumers with the SAME group + deliver_mode=1 (Queue) → round-robin
-    let resp = client
-        .create_consumer(
-            stream_id, b"worker1", b"workers", b"", 100u16, 1u8, 0u8, 1u8, 0u32, 0u64,
-        )
+    let cid1 = ConsumerBuilder::new(b"worker1")
+        .group(b"workers")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let cid1 = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"worker2", b"workers", b"", 100u16, 1u8, 0u8, 1u8, 0u32, 0u64,
-        )
+    let cid2 = ConsumerBuilder::new(b"worker2")
+        .group(b"workers")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let cid2 = TestServer::parse_id(&resp);
 
     let mut handle1 = client.subscribe(stream_id, cid1, b"").await.unwrap();
     let mut handle2 = client.subscribe(stream_id, cid2, b"").await.unwrap();
@@ -536,21 +535,22 @@ async fn fanout_with_subject_filters() {
     let mut server = TestServerBuilder::new().spawn().await;
 
     let setup = server.connect().await;
-    let resp = setup
-        .create_stream(b"filt", b"*.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"filt")
+        .filter(b"*.>")
+        .create(&setup)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Consumer A: subscribes to `orders.*`
     let cli_a = server.connect().await;
-    let resp = cli_a
-        .create_consumer(
-            stream_id, b"fa", b"ga", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let cid_a = ConsumerBuilder::new(b"fa")
+        .group(b"ga")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&cli_a, stream_id)
         .await
         .unwrap();
-    let cid_a = TestServer::parse_id(&resp);
     let mut handle_a = cli_a
         .subscribe(stream_id, cid_a, b"orders.*")
         .await
@@ -558,13 +558,14 @@ async fn fanout_with_subject_filters() {
 
     // Consumer B: subscribes to `payments.*`
     let cli_b = server.connect().await;
-    let resp = cli_b
-        .create_consumer(
-            stream_id, b"fb", b"gb", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let cid_b = ConsumerBuilder::new(b"fb")
+        .group(b"gb")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&cli_b, stream_id)
         .await
         .unwrap();
-    let cid_b = TestServer::parse_id(&resp);
     let mut handle_b = cli_b
         .subscribe(stream_id, cid_b, b"payments.*")
         .await
@@ -572,13 +573,14 @@ async fn fanout_with_subject_filters() {
 
     // Consumer C: subscribes to `>` (catch-all)
     let cli_c = server.connect().await;
-    let resp = cli_c
-        .create_consumer(
-            stream_id, b"fc", b"gc", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let cid_c = ConsumerBuilder::new(b"fc")
+        .group(b"gc")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&cli_c, stream_id)
         .await
         .unwrap();
-    let cid_c = TestServer::parse_id(&resp);
     let mut handle_c = cli_c.subscribe(stream_id, cid_c, b"*.>").await.unwrap();
 
     // Publish: 3 orders, 2 payments
@@ -625,34 +627,34 @@ async fn queue_with_subject_filters_no_false_dedup() {
     let mut server = TestServerBuilder::new().spawn().await;
 
     let setup = server.connect().await;
-    let resp = setup
-        .create_stream(b"qfilt", b"*.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"qfilt")
+        .filter(b"*.>")
+        .create(&setup)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Same default group (queue mode) but different subject filters
     let cli_a = server.connect().await;
-    let resp = cli_a
-        .create_consumer(
-            stream_id, b"qfa", b"qfa", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let cid_a = ConsumerBuilder::new(b"qfa")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&cli_a, stream_id)
         .await
         .unwrap();
-    let cid_a = TestServer::parse_id(&resp);
     let mut handle_a = cli_a
         .subscribe(stream_id, cid_a, b"orders.*")
         .await
         .unwrap();
 
     let cli_b = server.connect().await;
-    let resp = cli_b
-        .create_consumer(
-            stream_id, b"qfb", b"qfb", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let cid_b = ConsumerBuilder::new(b"qfb")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&cli_b, stream_id)
         .await
         .unwrap();
-    let cid_b = TestServer::parse_id(&resp);
     let mut handle_b = cli_b
         .subscribe(stream_id, cid_b, b"payments.*")
         .await
@@ -692,51 +694,33 @@ async fn queue_overlapping_filters_no_duplicates() {
     let mut server = TestServerBuilder::new().spawn().await;
 
     let setup = server.connect().await;
-    let resp = setup
-        .create_stream(b"qovlp", b"*.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"qovlp")
+        .filter(b"*.>")
+        .create(&setup)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     let cli_a = server.connect().await;
-    let resp = cli_a
-        .create_consumer(
-            stream_id,
-            b"qoa",
-            b"qovlp-group",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            1u8,
-            0u32,
-            0u64,
-        )
+    let cid_a = ConsumerBuilder::new(b"qoa")
+        .group(b"qovlp-group")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&cli_a, stream_id)
         .await
         .unwrap();
-    let cid_a = TestServer::parse_id(&resp);
     let mut handle_a = cli_a
         .subscribe(stream_id, cid_a, b"events.*")
         .await
         .unwrap();
 
     let cli_b = server.connect().await;
-    let resp = cli_b
-        .create_consumer(
-            stream_id,
-            b"qob",
-            b"qovlp-group",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            1u8,
-            0u32,
-            0u64,
-        )
+    let cid_b = ConsumerBuilder::new(b"qob")
+        .group(b"qovlp-group")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&cli_b, stream_id)
         .await
         .unwrap();
-    let cid_b = TestServer::parse_id(&resp);
     let mut handle_b = cli_b.subscribe(stream_id, cid_b, b"*.>").await.unwrap();
 
     let publisher = server.connect().await;
@@ -801,50 +785,32 @@ async fn consumers_on_different_streams_isolated() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp1 = client
-        .create_stream(b"logs", b"logs_line", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id1 = StreamBuilder::new(b"logs")
+        .filter(b"logs_line")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id1 = TestServer::parse_id(&resp1);
-    let resp2 = client
-        .create_stream(b"metrics", b"metrics.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id2 = StreamBuilder::new(b"metrics")
+        .filter(b"metrics.>")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id2 = TestServer::parse_id(&resp2);
 
-    let resp = client
-        .create_consumer(
-            stream_id1,
-            b"log_sink",
-            b"log_sink",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            0u8,
-            0u32,
-            0u64,
-        )
+    let cid1 = ConsumerBuilder::new(b"log_sink")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id1)
         .await
         .unwrap();
-    let cid1 = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id2,
-            b"metric_sink",
-            b"metric_sink",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            0u8,
-            0u32,
-            0u64,
-        )
+    let cid2 = ConsumerBuilder::new(b"metric_sink")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id2)
         .await
         .unwrap();
-    let cid2 = TestServer::parse_id(&resp);
 
     let mut handle1 = client.subscribe(stream_id1, cid1, b"").await.unwrap();
     let mut handle2 = client.subscribe(stream_id2, cid2, b"").await.unwrap();
@@ -880,49 +846,31 @@ async fn queue_group_multi_client() {
     let mut server = TestServerBuilder::new().spawn().await;
 
     let setup = server.connect().await;
-    let resp = setup
-        .create_stream(b"qtasks", b"qtasks_job", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"qtasks")
+        .filter(b"qtasks_job")
+        .create(&setup)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Two separate connections, each with its own consumer, same queue group
     let client1 = server.connect().await;
     let client2 = server.connect().await;
 
-    let resp = client1
-        .create_consumer(
-            stream_id,
-            b"qw1",
-            b"qtasks-group",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            1u8,
-            0u32,
-            0u64,
-        )
+    let cid1 = ConsumerBuilder::new(b"qw1")
+        .group(b"qtasks-group")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&client1, stream_id)
         .await
         .unwrap();
-    let cid1 = TestServer::parse_id(&resp);
 
-    let resp = client2
-        .create_consumer(
-            stream_id,
-            b"qw2",
-            b"qtasks-group",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            1u8,
-            0u32,
-            0u64,
-        )
+    let cid2 = ConsumerBuilder::new(b"qw2")
+        .group(b"qtasks-group")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&client2, stream_id)
         .await
         .unwrap();
-    let cid2 = TestServer::parse_id(&resp);
 
     let mut handle1 = client1.subscribe(stream_id, cid1, b"").await.unwrap();
     let mut handle2 = client2.subscribe(stream_id, cid2, b"").await.unwrap();
@@ -989,11 +937,11 @@ async fn fanout_multi_client() {
     let mut server = TestServerBuilder::new().spawn().await;
 
     let setup = server.connect().await;
-    let resp = setup
-        .create_stream(b"fevents", b"fevents_tick", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"fevents")
+        .filter(b"fevents_tick")
+        .create(&setup)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // 3 separate connections, each with its own consumer and unique group
     let mut handles = Vec::new();
@@ -1001,22 +949,14 @@ async fn fanout_multi_client() {
         let cli = server.connect().await;
         let name = format!("fc{i}");
         let group = format!("fgrp{i}");
-        let resp = cli
-            .create_consumer(
-                stream_id,
-                name.as_bytes(),
-                group.as_bytes(),
-                b"",
-                100u16,
-                1u8,
-                0u8,
-                0u8,
-                0u32,
-                0u64,
-            )
+        let consumer_id = ConsumerBuilder::new(name.as_bytes())
+            .group(group.as_bytes())
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&cli, stream_id)
             .await
             .unwrap();
-        let consumer_id = TestServer::parse_id(&resp);
         let sub = cli.subscribe(stream_id, consumer_id, b"").await.unwrap();
         handles.push((cli, sub));
     }
@@ -1049,67 +989,40 @@ async fn queue_group_three_clients_100_msgs() {
     let mut server = TestServerBuilder::new().spawn().await;
 
     let setup = server.connect().await;
-    let resp = setup
-        .create_stream(b"q3", b"q3_job", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"q3")
+        .filter(b"q3_job")
+        .create(&setup)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // 3 consumers on separate connections, same queue group
     let cli0 = server.connect().await;
     let cli1 = server.connect().await;
     let cli2 = server.connect().await;
 
-    let resp = cli0
-        .create_consumer(
-            stream_id,
-            b"q3w0",
-            b"q3-group",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            1u8,
-            0u32,
-            0u64,
-        )
+    let cid0 = ConsumerBuilder::new(b"q3w0")
+        .group(b"q3-group")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&cli0, stream_id)
         .await
         .unwrap();
-    let cid0 = TestServer::parse_id(&resp);
 
-    let resp = cli1
-        .create_consumer(
-            stream_id,
-            b"q3w1",
-            b"q3-group",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            1u8,
-            0u32,
-            0u64,
-        )
+    let cid1 = ConsumerBuilder::new(b"q3w1")
+        .group(b"q3-group")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&cli1, stream_id)
         .await
         .unwrap();
-    let cid1 = TestServer::parse_id(&resp);
 
-    let resp = cli2
-        .create_consumer(
-            stream_id,
-            b"q3w2",
-            b"q3-group",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            1u8,
-            0u32,
-            0u64,
-        )
+    let cid2 = ConsumerBuilder::new(b"q3w2")
+        .group(b"q3-group")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&cli2, stream_id)
         .await
         .unwrap();
-    let cid2 = TestServer::parse_id(&resp);
 
     let mut handle0 = cli0.subscribe(stream_id, cid0, b"").await.unwrap();
     let mut handle1 = cli1.subscribe(stream_id, cid1, b"").await.unwrap();
@@ -1186,33 +1099,24 @@ async fn streams_are_isolated() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp_a = client
-        .create_stream(b"alpha", b"alpha_event", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id_a = StreamBuilder::new(b"alpha")
+        .filter(b"alpha_event")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id_a = TestServer::parse_id(&resp_a);
-    let resp_b = client
-        .create_stream(b"beta", b"beta_event", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id_b = StreamBuilder::new(b"beta")
+        .filter(b"beta_event")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id_b = TestServer::parse_id(&resp_b);
 
-    let resp = client
-        .create_consumer(
-            stream_id_b,
-            b"beta_reader",
-            b"beta_reader",
-            b"",
-            100u16,
-            1u8,
-            0u8,
-            0u8,
-            0u32,
-            0u64,
-        )
+    let cid_b = ConsumerBuilder::new(b"beta_reader")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id_b)
         .await
         .unwrap();
-    let cid_b = TestServer::parse_id(&resp);
     let mut handle_b = client.subscribe(stream_id_b, cid_b, b"").await.unwrap();
 
     // Publish to stream alpha only
@@ -1237,19 +1141,19 @@ async fn ack_sync_returns_ok() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"acksync", b"acksync_ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"acksync")
+        .filter(b"acksync_ev")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"syncer", b"syncer", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"syncer")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     client
@@ -1286,28 +1190,19 @@ async fn max_inflight_caps_delivery() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"inf_stream", b"inf_subj", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"inf_stream")
+        .filter(b"inf_subj")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id,
-            b"inf_consumer",
-            b"inf_consumer",
-            b"",
-            2u16,
-            1u8,
-            0u8,
-            0u8,
-            0u32,
-            0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"inf_consumer")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(2)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     // Publish 5 messages
@@ -1362,30 +1257,22 @@ async fn max_subject_inflight_multiple_patterns() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"msi", b"*.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"msi")
+        .filter(b"*.>")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Per-subject inflight caps: premium 3, freemium 1. `other.*` has no cap.
-    let limits = [
-        SubjectLimit {
-            pattern: b"message.premium.>",
-            limit: 3,
-        },
-        SubjectLimit {
-            pattern: b"message.freemium.>",
-            limit: 1,
-        },
-    ];
-    let resp = client
-        .create_consumer_with_limits(
-            stream_id, b"msi_c", b"msi_c", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64, &limits,
-        )
+    let consumer_id = ConsumerBuilder::new(b"msi_c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .max_subject_inflight(b"message.premium.>", 3)
+        .max_subject_inflight(b"message.freemium.>", 1)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     // Single batch publish — all 11 land in one shard command, one drain sees all.
@@ -1473,11 +1360,11 @@ async fn tombstoned_message_is_never_delivered() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"tomb", b"tomb.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"tomb")
+        .filter(b"tomb.>")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Distinct subjects on purpose: a shared subject would let a per-subject
     // index carry the filtering, and the interesting case is the one where it
@@ -1503,13 +1390,14 @@ async fn tombstoned_message_is_never_delivered() {
     // Subscribe through a subject FILTER, not the unfiltered path. Filtered
     // and unfiltered delivery are different walks, and a tombstone honoured by
     // one says nothing about the other.
-    let resp = client
-        .create_consumer(
-            stream_id, b"reader", b"reader", b"tomb.>", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"reader")
+        .filter(b"tomb.>")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client
         .subscribe(stream_id, consumer_id, b"tomb.>")
         .await

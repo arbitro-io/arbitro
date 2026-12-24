@@ -54,7 +54,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arbitro_client_tokio::{
-    AckPolicy, BatchEntry, Client, ClientConfig, ConsumerBuilder, DeliverMode, SubscriptionHandle,
+    AckPolicy, BatchEntry, Client, ClientConfig, ConsumerBuilder, DeliverMode, StreamBuilder,
+    SubscriptionHandle,
 };
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
@@ -128,11 +129,11 @@ async fn connect(addr: &str) -> Client {
 }
 
 async fn create_stream(client: &Client, name: &[u8], slice: &[u8]) -> u32 {
-    let resp = client
-        .create_stream(name, slice, 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(name)
+        .filter(slice)
+        .create(client)
         .await
-        .expect("create_stream");
-    u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32
+        .expect("create_stream")
 }
 
 fn percentile(sorted: &[Duration], p: f64) -> Duration {

@@ -23,9 +23,11 @@
 //! matter how the consumer's connections are arranged.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::TestServerBuilder;
 
-use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder, DeliverMode, SubscriptionHandle};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ConsumerBuilder, DeliverMode, StreamBuilder, SubscriptionHandle,
+};
 use bytes::Bytes;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -41,11 +43,11 @@ const N_CONNS: usize = 3;
 const SUBJECT: &[u8] = b"orders.premium.singleton";
 
 async fn create_stream(client: &Client) -> u32 {
-    let resp = client
-        .create_stream(STREAM, b"orders.premium.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(STREAM)
+        .filter(b"orders.premium.>")
+        .create(client)
         .await
-        .expect("create_stream");
-    TestServer::parse_id(&resp)
+        .expect("create_stream")
 }
 
 /// Drain every subscription until they all go quiet. Returns

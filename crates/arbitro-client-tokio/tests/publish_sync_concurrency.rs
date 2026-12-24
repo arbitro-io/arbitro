@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use arbitro_client_tokio::{Client, ClientConfig};
+use arbitro_client_tokio::{Client, ClientConfig, StreamBuilder};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 
@@ -93,11 +93,11 @@ async fn concurrent_publish_wait_no_timeout_conn_1_2_4_8() {
     let addr = start_server().await;
     let root = connect(&addr).await;
 
-    let resp = root
-        .create_stream(b"conc-sync-gate", b"conc-sync-gate.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"conc-sync-gate")
+        .filter(b"conc-sync-gate.>")
+        .create(&root)
         .await
         .expect("create_stream");
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     for conn_count in [1usize, 2, 4, 8] {
         run_concurrent_publish_wait(conn_count, stream_id, &root).await;

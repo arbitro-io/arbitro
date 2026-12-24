@@ -8,7 +8,7 @@
 mod test_helper;
 use std::time::Duration;
 
-use arbitro_client_tokio::Client;
+use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder, StreamBuilder};
 use arbitro_server::{ArbitroServer, Config};
 use tempfile::TempDir;
 use test_helper::{free_addr, TestServer};
@@ -122,8 +122,8 @@ impl Cluster {
 async fn try_create(client: &Client, name: &str) -> Result<u32, String> {
     let filter = format!("{name}.>");
     let (name, filter) = (name.as_bytes(), filter.as_bytes());
-    let resp = client.create_stream(name, filter, 0, 0, 0, 1, 0, 0, 0, 0).await;
-    resp.map(|resp| TestServer::parse_id(&resp)).map_err(|e| e.to_string())
+    let created = StreamBuilder::new(name).filter(filter).create(client).await;
+    created.map_err(|e| e.to_string())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -137,7 +137,12 @@ async fn what_the_leader_creates_or_deletes_every_node_does() {
 
     let streams = leader.list_streams(0, 1000).await.unwrap();
     let a = TestServer::find_stream_id(&streams, b"a").unwrap();
-    leader.create_consumer(a, b"w", b"w", b"", 10, 1, 0, 1, 0, 0).await.unwrap();
+    ConsumerBuilder::new(b"w")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(10)
+        .create(&leader, a)
+        .await
+        .unwrap();
     leader.delete_stream(b"b").await.unwrap();
     for i in 0..3 {
         // The consumer was created before the stream was deleted.
@@ -170,8 +175,12 @@ async fn an_old_deletion_does_not_reach_a_newer_stream() {
     let (leader, client) = cluster.create_stream("again").await;
     client.delete_stream(b"again").await.unwrap();
     let id = try_create(&client, "again").await.unwrap();
-    let resp = client.create_consumer(id, b"c", b"c", b"", 100, 1, 0, 1, 0, 0).await.unwrap();
-    let consumer = TestServer::parse_id(&resp);
+    let consumer = ConsumerBuilder::new(b"c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .create(&client, id)
+        .await
+        .unwrap();
     for _ in 0..10 {
         client.publish_wait(id, b"again.a", "kept".into()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;

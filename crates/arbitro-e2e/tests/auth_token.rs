@@ -9,7 +9,10 @@
 mod test_helper;
 use test_helper::{free_addr, TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{Client, ClientConfig, ClientError, ReconnectPolicy};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ClientConfig, ClientError, ConsumerBuilder, DeliverMode, ReconnectPolicy,
+    StreamBuilder,
+};
 use arbitro_server::auth::Permission;
 use bytes::Bytes;
 use std::time::Duration;
@@ -43,11 +46,11 @@ async fn correct_token_connects_and_works() {
     // Prove the session is genuinely usable, not merely "not closed yet" —
     // a connection that authenticated but wasn't marked done would accept
     // the socket and then drop the first real frame.
-    let resp = client
-        .create_stream(b"auth_ok", b"auth_ok.a", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"auth_ok")
+        .filter(b"auth_ok.a")
+        .create(&client)
         .await
         .expect("stream create must succeed on an authenticated connection");
-    let stream_id = TestServer::parse_id(&resp);
     client
         .publish_wait(stream_id, b"auth_ok.a", Bytes::from_static(b"hello"))
         .await
@@ -74,8 +77,9 @@ async fn wrong_token_is_rejected_and_does_not_hang() {
             // The broker closes without replying on success, so `connect`
             // itself may return before the rejection lands. What must NOT
             // happen is the connection working.
-            let used = client
-                .create_stream(b"auth_bad", b"auth_bad.>", 0, 0, 0, 1, 0, 0, 0, 0)
+            let used = StreamBuilder::new(b"auth_bad")
+                .filter(b"auth_bad.>")
+                .create(&client)
                 .await;
             assert!(
                 used.is_err(),
@@ -101,8 +105,9 @@ async fn missing_token_against_auth_broker_is_rejected() {
     .expect("connect without a token hung instead of failing");
 
     if let Ok(client) = result {
-        let used = client
-            .create_stream(b"auth_none", b"auth_none.>", 0, 0, 0, 1, 0, 0, 0, 0)
+        let used = StreamBuilder::new(b"auth_none")
+            .filter(b"auth_none.>")
+            .create(&client)
             .await;
         assert!(
             used.is_err(),
@@ -125,11 +130,11 @@ async fn token_against_broker_without_auth_still_works() {
         .await
         .expect("a token must be harmless against a broker with auth disabled");
 
-    let resp = client
-        .create_stream(b"auth_off", b"auth_off.a", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"auth_off")
+        .filter(b"auth_off.a")
+        .create(&client)
         .await
         .expect("unsolicited Auth frame must not kill the connection");
-    let stream_id = TestServer::parse_id(&resp);
     client
         .publish_wait(stream_id, b"auth_off.a", Bytes::from_static(b"hi"))
         .await
@@ -146,11 +151,12 @@ async fn no_auth_configured_needs_no_token() {
         .await
         .expect("a broker without auth must accept a plain connection");
 
-    let resp = client
-        .create_stream(b"auth_plain", b"auth_plain.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"auth_plain")
+        .filter(b"auth_plain.>")
+        .create(&client)
         .await
         .expect("plain connection must work");
-    assert!(TestServer::parse_id(&resp) > 0);
+    assert!(stream_id > 0);
 }
 
 /// The code an operation was refused with, or "done".
@@ -172,9 +178,16 @@ async fn try_everything(server: &TestServer, token: &str, stream: u32, consumer:
         // A client looks up its stream by name whatever it is there for.
         outcome(client.get_stream(b"jobs").await),
         outcome(client.publish_wait(stream, b"jobs.a", payload).await),
-        outcome(client.create_consumer(stream, mine, mine, b"", 10, 1, 0, 0, 0, 0).await),
+        outcome(
+            ConsumerBuilder::new(mine)
+                .ack_policy(AckPolicy::Explicit)
+                .max_inflight(10)
+                .deliver_mode(DeliverMode::Fanout)
+                .create(&client, stream)
+                .await,
+        ),
         outcome(client.pause_consumer(consumer).await),
-        outcome(client.create_stream(mine, &subject, 0, 0, 0, 1, 0, 0, 0, 0).await),
+        outcome(StreamBuilder::new(mine).filter(&subject).create(&client).await),
         outcome(client.purge_stream(b"jobs").await),
         outcome(client.delete_stream(mine).await),
     ]
@@ -193,10 +206,18 @@ async fn a_user_does_only_what_it_may() {
         .spawn()
         .await;
     let owner = Client::connect(cfg(&server.addr, Some(TOKEN))).await.unwrap();
-    let resp = owner.create_stream(b"jobs", b"jobs.>", 0, 0, 0, 1, 0, 0, 0, 0).await;
-    let stream = TestServer::parse_id(&resp.unwrap());
-    let resp = owner.create_consumer(stream, b"c", b"c", b"", 10, 1, 0, 0, 0, 0).await;
-    let consumer = TestServer::parse_id(&resp.unwrap());
+    let stream = StreamBuilder::new(b"jobs")
+        .filter(b"jobs.>")
+        .create(&owner)
+        .await
+        .unwrap();
+    let consumer = ConsumerBuilder::new(b"c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(10)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&owner, stream)
+        .await
+        .unwrap();
 
     let (yes, no) = ("done", "PermissionDenied");
     for (token, expected) in [
@@ -233,8 +254,9 @@ async fn token_is_resent_after_reconnect() {
         })
         .await;
 
-    client
-        .create_stream(b"auth_rc", b"auth_rc.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(b"auth_rc")
+        .filter(b"auth_rc.>")
+        .create(&client)
         .await
         .expect("pre-restart stream create");
 
@@ -253,8 +275,9 @@ async fn token_is_resent_after_reconnect() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut reconnected = false;
     while tokio::time::Instant::now() < deadline {
-        if client
-            .create_stream(b"auth_rc2", b"auth_rc2.>", 0, 0, 0, 1, 0, 0, 0, 0)
+        if StreamBuilder::new(b"auth_rc2")
+            .filter(b"auth_rc2.>")
+            .create(&client)
             .await
             .is_ok()
         {

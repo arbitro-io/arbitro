@@ -5,7 +5,7 @@ mod test_helper;
 use std::path::Path;
 use std::time::Duration;
 
-use arbitro_client_tokio::Client;
+use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder, StreamBuilder};
 use arbitro_server::{ArbitroServer, Config};
 use test_helper::{TestServer, TestServerBuilder};
 
@@ -15,8 +15,8 @@ async fn start(dir: &Path) -> TestServer {
 
 async fn create(client: &Client, name: &str) -> u32 {
     let filter = format!("{name}.>");
-    let created = client.create_stream(name.as_bytes(), filter.as_bytes(), 0, 0, 0, 1, 0, 0, 0, 0);
-    TestServer::parse_id(&created.await.unwrap())
+    let stream = StreamBuilder::new(name.as_bytes()).filter(filter.as_bytes());
+    stream.create(client).await.unwrap()
 }
 
 async fn names(client: &Client) -> Vec<String> {
@@ -27,8 +27,13 @@ async fn names(client: &Client) -> Vec<String> {
 }
 
 async fn worker(client: &Client, stream: u32) -> u32 {
-    let created = client.create_consumer(stream, b"w", b"w", b"", 100, 1, 0, 1, 30_000, 0);
-    TestServer::parse_id(&created.await.unwrap())
+    ConsumerBuilder::new(b"w")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .ack_wait_ms(30_000)
+        .create(client, stream)
+        .await
+        .unwrap()
 }
 
 /// What a consumer gets, acked, until nothing comes any more.
@@ -182,10 +187,20 @@ async fn a_long_log_is_cut_down_to_what_counts() {
     let open = create(&client, "open").await;
     client.delete_stream(b"gone").await.unwrap();
     let of_done = worker(&client, done).await;
-    let gone = client.create_consumer(open, b"g", b"g", b"open.g", 1, 1, 0, 1, 0, 0).await.unwrap();
-    let gone = TestServer::parse_id(&gone);
-    let of_open = client.create_consumer(open, b"o", b"o", b"open.o", 9, 1, 0, 1, 0, 0).await;
-    let of_open = TestServer::parse_id(&of_open.unwrap());
+    let gone = ConsumerBuilder::new(b"g")
+        .filter(b"open.g")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(1)
+        .create(&client, open)
+        .await
+        .unwrap();
+    let of_open = ConsumerBuilder::new(b"o")
+        .filter(b"open.o")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(9)
+        .create(&client, open)
+        .await
+        .unwrap();
     client.delete_consumer(gone).await.unwrap();
     client.publish_wait(done, b"done.a", "acked".into()).await.unwrap();
     client.publish_wait(open, b"open.o", "kept".into()).await.unwrap();

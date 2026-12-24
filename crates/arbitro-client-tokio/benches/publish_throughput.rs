@@ -20,7 +20,7 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
 use tokio::runtime::{Builder, Runtime};
 
 use arbitro_client_tokio::client::BatchEntry;
-use arbitro_client_tokio::{Client, ClientConfig};
+use arbitro_client_tokio::{Client, ClientConfig, StreamBuilder};
 use arbitro_server::{ArbitroServer, Config};
 
 // ── helpers ──────────────────────────────────────────────────────────
@@ -59,16 +59,17 @@ async fn connect(addr: &str) -> Client {
 async fn ensure_stream(client: &Client) -> u32 {
     // CreateStream — replicas=1, everything else default. Idempotent enough
     // for our purposes: if it already exists, reuse via `get_stream`.
-    let resp = client
-        .create_stream(b"bench", b"ench.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let created = StreamBuilder::new(b"bench")
+        .filter(b"ench.>")
+        .create(client)
         .await;
-    let body = match resp {
-        Ok(b) => b,
-        Err(_) => client
-            .get_stream(b"bench")
-            .await
-            .expect("get_stream fallback"),
-    };
+    if let Ok(id) = created {
+        return id;
+    }
+    let body = client
+        .get_stream(b"bench")
+        .await
+        .expect("get_stream fallback");
     assert!(body.len() >= 8, "RepOk must carry ref_seq");
     u64::from_le_bytes(body[..8].try_into().unwrap()) as u32
 }

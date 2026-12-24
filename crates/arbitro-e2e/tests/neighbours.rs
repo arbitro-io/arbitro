@@ -4,25 +4,29 @@
 mod test_helper;
 use std::time::Duration;
 
-use arbitro_client_tokio::{Client, SubscriptionHandle};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ConsumerBuilder, DeliverMode, StreamBuilder, SubscriptionHandle,
+};
 use bytes::Bytes;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::TestServerBuilder;
 
 /// Far more than the drain reads in one go.
 const MESSAGES: u32 = 3_000;
 
 async fn stream(client: &Client, name: &[u8]) -> u32 {
     let filter = [name, b".>"].concat();
-    let resp = client.create_stream(name, &filter, 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
-    TestServer::parse_id(&resp)
+    StreamBuilder::new(name).filter(&filter).create(client).await.unwrap()
 }
 
 async fn consumer(client: &Client, stream: u32, name: &[u8], inflight: u16) -> u32 {
-    let resp = client
-        .create_consumer(stream, name, name, b"", inflight, 1, 0, 0, 30_000, 0)
+    ConsumerBuilder::new(name)
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(inflight)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(client, stream)
         .await
-        .unwrap();
-    TestServer::parse_id(&resp)
+        .unwrap()
 }
 
 async fn publish(client: &Client, stream: u32, subject: &[u8]) {

@@ -72,7 +72,9 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 
-use arbitro_client_tokio::{BatchEntry, Client, ClientConfig};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ClientConfig, ConsumerBuilder, DeliverMode, StreamBuilder,
+};
 use arbitro_server::{ArbitroServer, Config, FsyncPolicy};
 use bytes::Bytes;
 use tempfile::TempDir;
@@ -276,13 +278,14 @@ async fn connect(addr: &str) -> Client {
 /// server's data_dir, so the real durability comes from the category's config.
 async fn make_stream(client: &Client, name: &[u8], created: &mut Vec<Vec<u8>>) -> Stream {
     let _ = client.delete_stream(name).await.ok();
-    let resp = client
-        .create_stream(name, name, 0, 0, 0, 1, 0, 0, 0, 0)
+    let id = StreamBuilder::new(name)
+        .filter(name)
+        .create(client)
         .await
         .expect("create stream");
     created.push(name.to_vec());
     Stream {
-        id: u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32,
+        id,
         subject: Bytes::copy_from_slice(name),
     }
 }
@@ -528,22 +531,12 @@ async fn run_replay(
     for i in 0..n {
         let sid = streams[i].id;
         let name = format!("replay_{tag}_{i}");
-        let resp = setup
-            .create_consumer(
-                sid,
-                name.as_bytes(),
-                name.as_bytes(),
-                b"",
-                u16::MAX,
-                0,
-                0,
-                0,
-                30_000,
-                0,
-            )
+        let cid = ConsumerBuilder::new(name.as_bytes())
+            .ack_policy(AckPolicy::None)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(setup, sid)
             .await
             .expect("create consumer");
-        let cid = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
         consumers.push((sid, cid));
     }
 

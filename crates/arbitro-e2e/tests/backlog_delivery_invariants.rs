@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arbitro_client_tokio::{BatchEntry, Client};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ConsumerBuilder, DeliverMode, StreamBuilder,
+};
 use bytes::Bytes;
 
 const STREAMS: usize = 4;
@@ -169,11 +171,12 @@ async fn fixture(tag: &str, cfg: Setup) -> Fixture {
     let mut stream_ids = Vec::with_capacity(STREAMS);
     for i in 0..STREAMS {
         let name = format!("{tag}_s{i}");
-        let resp = setup
-            .create_stream(name.as_bytes(), format!("{name}.>").as_bytes(), 0, 0, 0, 1, 0, 0, 0, 0)
+        let stream_id = StreamBuilder::new(name.as_bytes())
+            .filter(format!("{name}.>").as_bytes())
+            .create(&setup)
             .await
             .expect("create stream");
-        stream_ids.push(TestServer::parse_id(&resp));
+        stream_ids.push(stream_id);
     }
 
     // Prefill every stream CONCURRENTLY so their sequences interleave in the
@@ -226,22 +229,12 @@ async fn fixture(tag: &str, cfg: Setup) -> Fixture {
 
 /// `AckPolicy::None`, `DeliverPolicy::All`: owed the stream's whole backlog.
 async fn create_consumer(client: &Client, stream_id: u32, name: &str) -> u32 {
-    let resp = client
-        .create_consumer(
-            stream_id,
-            name.as_bytes(),
-            name.as_bytes(),
-            b"",
-            u16::MAX,
-            0, // ack_policy = None
-            0, // deliver_policy = All
-            0, // deliver_mode = Push
-            30_000,
-            0,
-        )
+    ConsumerBuilder::new(name.as_bytes())
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(client, stream_id)
         .await
-        .expect("create consumer");
-    TestServer::parse_id(&resp)
+        .expect("create consumer")
 }
 
 /// Subscribe and consume until `expected` arrive or the drain goes quiet for

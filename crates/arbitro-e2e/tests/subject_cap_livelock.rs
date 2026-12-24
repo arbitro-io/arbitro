@@ -13,9 +13,9 @@
 //! held hot messages are acked and the cap frees.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::TestServerBuilder;
 
-use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder, DeliverMode};
+use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder, DeliverMode, StreamBuilder};
 use bytes::Bytes;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -33,11 +33,11 @@ const PUBLISHED: usize = CAP as usize + 1 + COLD;
 const BLOWUP_BAIL: usize = PUBLISHED * 20;
 
 async fn create_stream(client: &Client) -> u32 {
-    let resp = client
-        .create_stream(STREAM, b"*.msg", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(STREAM)
+        .filter(b"*.msg")
+        .create(client)
         .await
-        .expect("create_stream");
-    TestServer::parse_id(&resp)
+        .expect("create_stream")
 }
 
 #[tokio::test(flavor = "multi_thread")]

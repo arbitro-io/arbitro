@@ -5,7 +5,7 @@ mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
 use arbitro_client_tokio::config::TlsConfig;
-use arbitro_client_tokio::{Client, ClientConfig, ClientError, ReconnectPolicy};
+use arbitro_client_tokio::{Client, ClientConfig, ClientError, ReconnectPolicy, StreamBuilder};
 use bytes::Bytes;
 
 /// A broker for `localhost` with a certificate of its own, and that
@@ -31,8 +31,7 @@ async fn connect(server: &TestServer, tls: TlsConfig) -> Result<Client, ClientEr
 }
 
 async fn assert_works(client: Client) {
-    let resp = client.create_stream(b"s", b"s.>", 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
-    let stream = TestServer::parse_id(&resp);
+    let stream = StreamBuilder::new(b"s").filter(b"s.>").create(&client).await.unwrap();
     // More than one TLS record.
     let payload = Bytes::from(vec![7u8; 100_000]);
     client.publish_wait(stream, b"s.a", payload).await.unwrap();

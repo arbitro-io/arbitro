@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arbitro_client_tokio::{BatchEntry, Client, ClientConfig};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ClientConfig, ConsumerBuilder, DeliverMode, JournalKind,
+    StreamBuilder,
+};
 use bytes::Bytes;
 
 #[tokio::main]
@@ -16,8 +19,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let group_name = env::var("ARBITRO_GROUP").unwrap_or_else(|_| "default_group".to_string());
     let mode_str = env::var("ARBITRO_MODE").unwrap_or_else(|_| "fanout".to_string());
 
-    // deliver_mode: 0=Push/Fanout, 1=Queue
-    let deliver_mode: u8 = if mode_str == "queue" { 1 } else { 0 };
+    let deliver_mode = if mode_str == "queue" {
+        DeliverMode::Queue
+    } else {
+        DeliverMode::Fanout
+    };
     let duration_secs: u64 = env::var("ARBITRO_DURATION")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -28,8 +34,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(4);
     let kind_str = env::var("ARBITRO_KIND").unwrap_or_else(|_| "memory".to_string());
 
-    // journal_kind: 0=Memory, 2=Tolerant
-    let journal_kind: u8 = if kind_str == "tolerant" { 2 } else { 0 };
+    let journal_kind = if kind_str == "tolerant" {
+        JournalKind::Tolerant
+    } else {
+        JournalKind::Memory
+    };
     let duration = Duration::from_secs(duration_secs);
     let stream_str = env::var("ARBITRO_STREAM").unwrap_or_else(|_| "endurance_test".to_string());
     let stream_name = stream_str.as_bytes().to_vec();
@@ -42,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mode_str,
         addr,
         duration_secs,
-        if journal_kind == 2 {
+        if journal_kind == JournalKind::Tolerant {
             "tolerant"
         } else {
             "memory"
@@ -55,23 +64,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
     let filter = format!("{}.>", std::str::from_utf8(&stream_name).unwrap());
-    let stream_id = match client_master
-        .create_stream(
-            &stream_name,
-            filter.as_bytes(),
-            0,
-            0,
-            0,
-            1,
-            journal_kind,
-            0,
-            0,
-            0,
-        )
+    let stream_id = match StreamBuilder::new(&stream_name)
+        .filter(filter.as_bytes())
+        .journal_kind(journal_kind)
+        .create(&client_master)
         .await
     {
-        Ok(bytes) if bytes.len() >= 8 => u64::from_le_bytes(bytes[..8].try_into().unwrap()) as u32,
-        _ => {
+        Ok(id) => id,
+        Err(_) => {
             eprintln!("Warning: create_stream failed or returned unexpected response");
             0u32
         }
@@ -142,22 +142,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .expect("cons connect");
 
                 let consumer_name = format!("{group}-{i}");
-                let resp = client
-                    .create_consumer(
-                        stream_id,
-                        consumer_name.as_bytes(),
-                        group.as_bytes(),
-                        b"",
-                        5000,
-                        1, // ack_policy = Explicit
-                        0, // deliver_policy = All
-                        deliver_mode,
-                        30_000,
-                        0,
-                    )
+                let consumer_id = ConsumerBuilder::new(consumer_name.as_bytes())
+                    .group(group.as_bytes())
+                    .ack_policy(AckPolicy::Explicit)
+                    .max_inflight(5000)
+                    .deliver_mode(deliver_mode)
+                    .ack_wait_ms(30_000)
+                    .create(&client, stream_id)
                     .await
                     .expect("create consumer");
-                let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
                 let mut sub = client
                     .subscribe(stream_id, consumer_id, b"")
                     .await

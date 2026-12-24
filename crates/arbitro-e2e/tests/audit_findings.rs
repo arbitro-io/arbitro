@@ -4,51 +4,45 @@
 //! finding it names is open. They are expected to be red until fixed.
 
 mod test_helper;
-use test_helper::{receive, TestServer, TestServerBuilder};
+use test_helper::{receive, TestServerBuilder};
 
 use std::time::Duration;
 
+use arbitro_client_tokio::{AckPolicy, ConsumerBuilder, DeliverMode, JournalKind, StreamBuilder};
 use bytes::Bytes;
 
-const ACK_NONE: u8 = 0;
-const ACK_EXPLICIT: u8 = 1;
-const DELIVER_ALL: u8 = 0;
-const MODE_FANOUT: u8 = 0;
+const ACK_NONE: AckPolicy = AckPolicy::None;
+const ACK_EXPLICIT: AckPolicy = AckPolicy::Explicit;
 
-async fn stream(client: &arbitro_client_tokio::Client, name: &[u8], journal_kind: u8) -> u32 {
+async fn stream(
+    client: &arbitro_client_tokio::Client,
+    name: &[u8],
+    journal_kind: JournalKind,
+) -> u32 {
     let mut filter = name.to_vec();
     filter.extend_from_slice(b".>");
-    let resp = client
-        .create_stream(name, &filter, 0, 0, 0, 1, journal_kind, 0, 0, 0)
+    StreamBuilder::new(name)
+        .filter(&filter)
+        .journal_kind(journal_kind)
+        .create(client)
         .await
-        .expect("create stream");
-    TestServer::parse_id(&resp)
+        .expect("create stream")
 }
 
 async fn consumer(
     client: &arbitro_client_tokio::Client,
     stream_id: u32,
     name: &[u8],
-    ack_policy: u8,
+    ack_policy: AckPolicy,
     max_inflight: u16,
 ) -> u32 {
-    let ack_wait_ms = if ack_policy == ACK_EXPLICIT { 30_000 } else { 0 };
-    let resp = client
-        .create_consumer(
-            stream_id,
-            name,
-            name,
-            b"",
-            max_inflight,
-            ack_policy,
-            DELIVER_ALL,
-            MODE_FANOUT,
-            ack_wait_ms,
-            0,
-        )
-        .await
-        .expect("create consumer");
-    TestServer::parse_id(&resp)
+    let mut builder = ConsumerBuilder::new(name)
+        .ack_policy(ack_policy)
+        .deliver_mode(DeliverMode::Fanout);
+    if ack_policy == ACK_EXPLICIT {
+        builder = builder.max_inflight(max_inflight).ack_wait_ms(30_000);
+    }
+    builder.create(client, stream_id).await.expect("create consumer")
 }
 
 async fn publish(client: &arbitro_client_tokio::Client, stream_id: u32, subject: &[u8], n: u64) {
@@ -67,7 +61,7 @@ async fn publish(client: &arbitro_client_tokio::Client, stream_id: u32, subject:
 async fn a_recycled_consumer_id_does_not_inherit_a_pause() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
-    let sid = stream(&client, b"pz", 0).await;
+    let sid = stream(&client, b"pz", JournalKind::Memory).await;
 
     let old = consumer(&client, sid, b"old", ACK_NONE, u16::MAX).await;
     client.pause_consumer(old).await.expect("pause");
@@ -96,7 +90,7 @@ async fn fire_and_forget_is_not_redelivered_while_a_sibling_is_capped() {
     const N: u64 = 50;
     let mut server = TestServerBuilder::new().shard_count(1).spawn().await;
     let client = server.connect().await;
-    let sid = stream(&client, b"ff", 0).await;
+    let sid = stream(&client, b"ff", JournalKind::Memory).await;
 
     // Takes one message, never acks: pins the cursor right after it.
     let capped = consumer(&client, sid, b"capped", ACK_EXPLICIT, 1).await;
@@ -123,7 +117,7 @@ async fn an_unacked_gap_survives_a_restart() {
     let (sid, cid) = {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let sid = stream(&client, b"gap", 1).await;
+        let sid = stream(&client, b"gap", JournalKind::Disk).await;
         let cid = consumer(&client, sid, b"worker", ACK_EXPLICIT, 3).await;
         publish(&client, sid, b"gap.a", 3).await;
 
@@ -164,7 +158,7 @@ async fn control_unacked_messages_return_after_a_restart() {
     let (sid, cid) = {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let sid = stream(&client, b"ctl", 1).await;
+        let sid = stream(&client, b"ctl", JournalKind::Disk).await;
         let cid = consumer(&client, sid, b"worker", ACK_EXPLICIT, 3).await;
         publish(&client, sid, b"ctl.a", 3).await;
         let mut handle = client.subscribe(sid, cid, b"").await.expect("subscribe");
@@ -196,7 +190,7 @@ async fn dropping_one_subscription_leaves_other_connections_subscribed() {
     let mut server = TestServerBuilder::new().spawn().await;
     let a = server.connect().await;
     let b = server.connect().await;
-    let sid = stream(&a, b"us", 0).await;
+    let sid = stream(&a, b"us", JournalKind::Memory).await;
     let cid = consumer(&a, sid, b"shared", ACK_NONE, u16::MAX).await;
 
     let handle_a = a.subscribe(sid, cid, b"").await.expect("subscribe a");
@@ -227,7 +221,7 @@ async fn a_capped_consumer_is_refilled_by_its_ack_not_a_timer() {
     const MESSAGES: u64 = 100;
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
-    let sid = stream(&client, b"cap", 0).await;
+    let sid = stream(&client, b"cap", JournalKind::Memory).await;
     publish(&client, sid, b"cap.a", MESSAGES).await;
     let cid = consumer(&client, sid, b"capped", ACK_EXPLICIT, 1).await;
 

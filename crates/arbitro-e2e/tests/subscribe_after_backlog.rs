@@ -13,6 +13,7 @@
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
+use arbitro_client_tokio::{AckPolicy, ConsumerBuilder, DeliverMode, StreamBuilder};
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -38,11 +39,11 @@ async fn run_rounds(server: &TestServer, teardown: bool) -> Tally {
         let stream = format!("bl_{i}");
         let subject = format!("{stream}.a");
 
-        let resp = client
-            .create_stream(stream.as_bytes(), format!("{stream}.>").as_bytes(), 0, 0, 0, 1, 0, 0, 0, 0)
+        let stream_id = StreamBuilder::new(stream.as_bytes())
+            .filter(format!("{stream}.>").as_bytes())
+            .create(&client)
             .await
             .unwrap();
-        let stream_id = TestServer::parse_id(&resp);
 
         if publish_first {
             client
@@ -51,22 +52,13 @@ async fn run_rounds(server: &TestServer, teardown: bool) -> Tally {
                 .expect("publish");
         }
 
-        let resp = client
-            .create_consumer(
-                stream_id,
-                stream.as_bytes(),
-                stream.as_bytes(),
-                b"",
-                10,
-                1,
-                0,
-                0,
-                0,
-                0,
-            )
+        let consumer_id = ConsumerBuilder::new(stream.as_bytes())
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(10)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, stream_id)
             .await
             .unwrap();
-        let consumer_id = TestServer::parse_id(&resp);
         let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
         if !publish_first {

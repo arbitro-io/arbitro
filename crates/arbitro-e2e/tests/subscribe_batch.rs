@@ -9,30 +9,32 @@
 //! point of a per-entry verdict — while its legal peers stay open.
 
 mod test_helper;
-use test_helper::{raw_connection, read_frame, receive_each, TestServer, TestServerBuilder};
+use test_helper::{raw_connection, read_frame, receive_each, TestServerBuilder};
 
-use arbitro_client_tokio::{Client, Message};
+use arbitro_client_tokio::{AckPolicy, Client, ConsumerBuilder, DeliverMode, Message, StreamBuilder};
 use bytes::Bytes;
 
 async fn make_stream(client: &Client, name: &[u8], filter: &[u8]) -> u32 {
-    let resp = client
-        .create_stream(name, filter, 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(name)
+        .filter(filter)
+        .create(client)
         .await
-        .expect("create_stream must succeed");
-    TestServer::parse_id(&resp)
+        .expect("create_stream must succeed")
 }
 
-/// Fanout consumer — `deliver_mode = 0`. Every narrowing is
+/// Fanout consumer. Every narrowing is
 /// subscription-side, and each sibling is owed its own copy; queue mode
-/// (`1`) would split the fixture between them instead.
+/// would split the fixture between them instead.
 async fn make_consumer(client: &Client, stream_id: u32, name: &[u8], filter: &[u8]) -> u32 {
-    let resp = client
-        .create_consumer(
-            stream_id, name, name, filter, 100u16, 1u8, 0u8, 0u8, 30_000u32, 0u64,
-        )
+    ConsumerBuilder::new(name)
+        .filter(filter)
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(client, stream_id)
         .await
-        .expect("create_consumer must succeed");
-    TestServer::parse_id(&resp)
+        .expect("create_consumer must succeed")
 }
 
 fn subjects(messages: &[Message]) -> Vec<&[u8]> {

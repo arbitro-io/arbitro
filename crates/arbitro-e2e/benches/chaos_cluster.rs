@@ -23,7 +23,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use arbitro_client_tokio::{Client, ClientConfig, ReconnectPolicy};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ClientConfig, ConsumerBuilder, DeliverMode, JournalKind, ReconnectPolicy,
+    StreamBuilder,
+};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 use tokio::sync::watch;
@@ -35,7 +38,6 @@ const RUN_SECS: u64 = 18;
 const N_PRODUCERS: u64 = 4;
 /// Target publish rate per producer — conservative to stay under 1000 total msgs.
 const RATE: u64 = 55;
-const JOURNAL_DISK: u8 = 1;
 const STREAM: &[u8] = b"chaos-cluster";
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -77,28 +79,22 @@ async fn connect_retry(addr: &str) -> Client {
 /// Ensure the stream and consumer exist. Returns (stream_id, consumer_id).
 async fn ensure_stream_and_consumer(addr: &str) -> (u32, u32) {
     let c = connect_retry(addr).await;
-    let resp = c
-        .create_stream(STREAM, b"prod.>", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
+    let sid = StreamBuilder::new(STREAM)
+        .filter(b"prod.>")
+        .journal_kind(JournalKind::Disk)
+        .create(&c)
         .await
         .expect("create_stream");
-    let sid = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
-    let resp = c
-        .create_consumer(
-            sid,
-            b"chaos-cluster-c",
-            b"chaos-cluster-grp",
-            b"",
-            u16::MAX,
-            1u8,
-            0u8,
-            0u8,
-            30_000u32,
-            0u64,
-        )
+    let cid = ConsumerBuilder::new(b"chaos-cluster-c")
+        .group(b"chaos-cluster-grp")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(u16::MAX)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&c, sid)
         .await
         .expect("create_consumer");
-    let cid = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
     (sid, cid)
 }
 
@@ -326,8 +322,10 @@ async fn find_leader(nodes: &[ClusterNode]) -> Option<usize> {
         }
         let result = tokio::time::timeout(Duration::from_secs(3), async {
             let client = connect_retry(&node.client_addr).await;
-            client
-                .create_stream(STREAM, b"prod.>", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
+            StreamBuilder::new(STREAM)
+                .filter(b"prod.>")
+                .journal_kind(JournalKind::Disk)
+                .create(&client)
                 .await
         })
         .await;
@@ -487,8 +485,10 @@ async fn main() {
                 let result = tokio::time::timeout(Duration::from_secs(3), async {
                     let client = connect_retry(&node.client_addr).await;
                     // Try creating stream (idempotent) to verify this is leader.
-                    client
-                        .create_stream(STREAM, b"prod.>", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
+                    StreamBuilder::new(STREAM)
+                        .filter(b"prod.>")
+                        .journal_kind(JournalKind::Disk)
+                        .create(&client)
                         .await
                 })
                 .await;

@@ -11,7 +11,7 @@ use std::time::Duration;
 use arbitro_client_tokio::workflow::{
     ResumeContext, StepContext, StepOutcome, StepResult, TimeoutContext, WorkflowBuilder,
 };
-use arbitro_client_tokio::{Client, ClientError};
+use arbitro_client_tokio::{Client, ClientError, DiscardPolicy, StreamBuilder};
 use bytes::Bytes;
 
 type Step = Result<StepResult, String>;
@@ -298,8 +298,13 @@ async fn a_dead_letter_that_is_refused_is_sent_again() {
     let client = server.connect().await;
     // Room for one message, and new ones are refused.
     let (name, subject) = (b"_wf_full_dlq", b"_wfdlq.full.>");
-    let reply = client.create_stream(name, subject, 1, 0, 0, 1, 0, 0, 1, 0).await.unwrap();
-    let dlq = TestServer::parse_id(&reply);
+    let dlq = StreamBuilder::new(name)
+        .filter(subject)
+        .max_msgs(1)
+        .discard(DiscardPolicy::New)
+        .create(&client)
+        .await
+        .unwrap();
     client.publish_wait(dlq, b"_wfdlq.full.x", Bytes::from_static(b"in the way")).await.unwrap();
 
     let tries = Calls::default();

@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use arbitro_client_tokio::ackstore::wal::Wal;
 use arbitro_client_tokio::ackstore::WalConfig;
-use arbitro_client_tokio::{Client, ClientConfig};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ClientConfig, ConsumerBuilder, DeliverMode, StreamBuilder,
+};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 
@@ -69,31 +71,22 @@ async fn persistent_dedup_survives_restart() {
     // ── session 1: process + ack 100 messages, record acks durably, close ──
     let c1 = connect_with_wal(&addr, &wal_dir).await;
 
-    let resp = c1
-        .create_stream(STREAM.as_bytes(), b"ackstore-persist.job", 100_000, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(STREAM.as_bytes())
+        .filter(b"ackstore-persist.job")
+        .max_msgs(100_000)
+        .create(&c1)
         .await
         .expect("create_stream");
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // AckPolicy::None (0) + DeliverPolicy::All (0): every fresh subscription
     // re-reads the stream from the beginning, giving us deterministic
     // redelivery in session 2 without depending on ack-confirmation timing.
-    let resp = c1
-        .create_consumer(
-            stream_id,
-            CONSUMER.as_bytes(),
-            CONSUMER.as_bytes(), // group = consumer name (empty group is rejected)
-            b"",  // subject = catch-all
-            1000, // max_inflight
-            0,    // ack_policy = None
-            0,    // deliver_policy = All
-            0,    // deliver_mode = Push
-            30_000,
-            0,
-        )
+    let consumer_id = ConsumerBuilder::new(CONSUMER.as_bytes())
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&c1, stream_id)
         .await
         .expect("create_consumer");
-    let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // Publish BEFORE subscribing so all messages are on the stream.
     for i in 0u32..TOTAL {
@@ -148,22 +141,12 @@ async fn persistent_dedup_survives_restart() {
 
     // Fresh consumer, SAME durable name → new consumer_id, same WAL slot.
     // deliver_policy = All (0) so the broker replays from seq 1.
-    let resp = c2
-        .create_consumer(
-            stream_id,
-            CONSUMER.as_bytes(),
-            CONSUMER.as_bytes(), // group = consumer name
-            b"",
-            1000,
-            0, // ack_policy = None
-            0, // deliver_policy = All
-            0,
-            30_000,
-            0,
-        )
+    let consumer_id2 = ConsumerBuilder::new(CONSUMER.as_bytes())
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&c2, stream_id)
         .await
         .expect("re-create_consumer");
-    let consumer_id2 = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     let mut sub2 = c2
         .subscribe_dedup(STREAM, CONSUMER, stream_id, consumer_id2, b"")

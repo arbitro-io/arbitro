@@ -4,39 +4,45 @@
 mod test_helper;
 use std::time::Duration;
 
-use arbitro_client_tokio::{Client, Message, SubscriptionHandle};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ConsumerBuilder, DeliverMode, Message, StreamBuilder, SubscriptionHandle,
+};
 use bytes::Bytes;
 use test_helper::{TestServer, TestServerBuilder};
 
 const QUIET: Duration = Duration::from_millis(400);
-const EXPLICIT: u8 = 1;
-const NO_ACK: u8 = 0;
-const FANOUT: u8 = 0;
-const QUEUE: u8 = 1;
+const EXPLICIT: AckPolicy = AckPolicy::Explicit;
+const NO_ACK: AckPolicy = AckPolicy::None;
+const FANOUT: DeliverMode = DeliverMode::Fanout;
+const QUEUE: DeliverMode = DeliverMode::Queue;
 
 struct Asked<'a> {
     name: &'a [u8],
     group: &'a [u8],
     inflight: u16,
-    acks: u8,
-    mode: u8,
+    acks: AckPolicy,
+    mode: DeliverMode,
 }
 
 async fn one_shard() -> (TestServer, Client, u32) {
     let server = TestServerBuilder::new().shard_count(1).spawn().await;
     let client = server.connect().await;
-    let resp = client.create_stream(b"mine", b"mine.>", 0, 0, 0, 1, 0, 0, 0, 0).await.unwrap();
-    (server, client, TestServer::parse_id(&resp))
+    let stream = StreamBuilder::new(b"mine").filter(b"mine.>").create(&client).await.unwrap();
+    (server, client, stream)
 }
 
 async fn consumer(client: &Client, stream: u32, asked: Asked<'_>) -> u32 {
     let Asked { name, group, inflight, acks, mode } = asked;
     let ack_wait_ms = if acks == NO_ACK { 0 } else { 30_000 };
-    let resp = client
-        .create_consumer(stream, name, group, b"", inflight, acks, 0, mode, ack_wait_ms, 0)
+    ConsumerBuilder::new(name)
+        .group(group)
+        .ack_policy(acks)
+        .max_inflight(inflight)
+        .deliver_mode(mode)
+        .ack_wait_ms(ack_wait_ms)
+        .create(client, stream)
         .await
-        .unwrap();
-    TestServer::parse_id(&resp)
+        .unwrap()
 }
 
 async fn publish(client: &Client, stream: u32, subject: &[u8], count: u32) {

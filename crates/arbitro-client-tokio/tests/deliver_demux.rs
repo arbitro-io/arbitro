@@ -10,7 +10,9 @@
 
 use std::time::Duration;
 
-use arbitro_client_tokio::{Client, ClientConfig};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ClientConfig, ConsumerBuilder, DeliverMode, StreamBuilder,
+};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 
@@ -61,32 +63,22 @@ async fn wildcard_subject_fanout_correct() {
     let client = connect(&addr).await;
 
     // ── set up stream ────────────────────────────────────────────────────────
-    let resp = client
-        .create_stream(b"deliver-test", b"deliver.test", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"deliver-test")
+        .filter(b"deliver.test")
+        .create(&client)
         .await
         .expect("create_stream");
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // ── set up consumer ───────────────────────────────────────────────────────
     // subject = b"" → empty bytes = server catch-all (add_catch_all path).
     // Using ">" as a pattern does NOT work as a wildcard in Arbitro's trie;
     // only empty bytes triggers the catch-all delivery route.
-    let resp = client
-        .create_consumer(
-            stream_id,
-            b"deliver-consumer",
-            b"deliver-consumer", // group = consumer name (empty group is rejected)
-            b"", // subject = catch-all
-            256, // max_inflight
-            0,   // ack_policy = None
-            0,   // deliver_policy = All (from beginning)
-            0,   // deliver_mode = Push
-            30_000,
-            0,
-        )
+    let consumer_id = ConsumerBuilder::new(b"deliver-consumer")
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .expect("create_consumer");
-    let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // ── subscribe — waits for RepOk ──────────────────────────────────────────
     // filter = b"" → empty bytes = catch-all subscription filter.
@@ -159,30 +151,32 @@ async fn two_consumers_independent_streams_no_crosstalk() {
     let client = connect(&addr).await;
 
     // ── Stream A + consumer A ─────────────────────────────────────────────────
-    let resp_sa = client
-        .create_stream(b"demux-stream-a", b"a.subj", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_a = StreamBuilder::new(b"demux-stream-a")
+        .filter(b"a.subj")
+        .create(&client)
         .await
         .expect("create stream A");
-    let stream_a = u64::from_le_bytes(resp_sa[..8].try_into().unwrap()) as u32;
 
-    let resp_ca = client
-        .create_consumer(stream_a, b"cons-a", b"cons-a", b"", 256, 0, 0, 0, 30_000, 0)
+    let cons_a = ConsumerBuilder::new(b"cons-a")
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_a)
         .await
         .expect("create consumer A");
-    let cons_a = u64::from_le_bytes(resp_ca[..8].try_into().unwrap()) as u32;
 
     // ── Stream B + consumer B ─────────────────────────────────────────────────
-    let resp_sb = client
-        .create_stream(b"demux-stream-b", b"b.subj", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_b = StreamBuilder::new(b"demux-stream-b")
+        .filter(b"b.subj")
+        .create(&client)
         .await
         .expect("create stream B");
-    let stream_b = u64::from_le_bytes(resp_sb[..8].try_into().unwrap()) as u32;
 
-    let resp_cb = client
-        .create_consumer(stream_b, b"cons-b", b"cons-b", b"", 256, 0, 0, 0, 30_000, 0)
+    let cons_b = ConsumerBuilder::new(b"cons-b")
+        .ack_policy(AckPolicy::None)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_b)
         .await
         .expect("create consumer B");
-    let cons_b = u64::from_le_bytes(resp_cb[..8].try_into().unwrap()) as u32;
 
     // ── subscribe (catch-all filter) ─────────────────────────────────────────
     let mut sub_a = client

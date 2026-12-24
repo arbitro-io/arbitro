@@ -4,7 +4,7 @@
 //! real `ArbitroServer`.  No subscription / delivery path exercised here.
 
 
-use arbitro_client_tokio::{BatchEntry, Client, ClientConfig};
+use arbitro_client_tokio::{BatchEntry, Client, ClientConfig, StreamBuilder};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 
@@ -53,11 +53,11 @@ async fn publish_single_and_batch_no_errors() {
     let client = connect(&addr).await;
 
     // Create a stream so the server accepts publishes.
-    let resp = client
-        .create_stream(b"pub-test", b"test.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"pub-test")
+        .filter(b"test.>")
+        .create(&client)
         .await
         .expect("create_stream");
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // Fire-and-forget single publish (1000 frames — all async, lock-free).
     for i in 0u32..1000 {
@@ -96,11 +96,11 @@ async fn concurrent_publish_wait_no_timeout() {
     let addr = start_server().await;
     let client = connect(&addr).await;
 
-    let resp = client
-        .create_stream(b"conc-test", b"conc.subject", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"conc-test")
+        .filter(b"conc.subject")
+        .create(&client)
         .await
         .expect("create_stream");
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     // 4 concurrent publish_wait goroutines — each sends 100 messages.
     let mut handles = Vec::new();

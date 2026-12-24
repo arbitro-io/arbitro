@@ -14,6 +14,9 @@
 mod test_helper;
 use test_helper::{TestServer, TestServerBuilder};
 
+use arbitro_client_tokio::{
+    AckPolicy, ConsumerBuilder, DeliverMode, JournalKind, StreamBuilder,
+};
 use bytes::Bytes;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -31,19 +34,19 @@ async fn double_ack_does_not_wedge_consumer() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"dack", b"dack_m", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"dack")
+        .filter(b"dack_m")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"worker", b"worker", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     client
@@ -98,19 +101,19 @@ async fn redelivery_does_not_leak_inflight_capacity() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"phantom", b"phantom_m", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"phantom")
+        .filter(b"phantom_m")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"worker", b"worker", b"", 8u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(8)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     for i in 0..6u32 {
@@ -214,18 +217,19 @@ async fn acked_cursor_survives_restart() {
     {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
-        let resp = client
-            .create_stream(b"curdur", b"cur.>", 0, 0, 0, 1, 1, 0, 0, 0)
+        let sid = StreamBuilder::new(b"curdur")
+            .filter(b"cur.>")
+            .journal_kind(JournalKind::Disk)
+            .create(&client)
             .await
             .unwrap();
-        let sid = TestServer::parse_id(&resp);
-        let resp = client
-            .create_consumer(
-                sid, b"reader", b"reader", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-            )
+        let cid = ConsumerBuilder::new(b"reader")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, sid)
             .await
             .unwrap();
-        let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
         for i in 0..5u32 {
@@ -255,13 +259,13 @@ async fn acked_cursor_survives_restart() {
         let sid = TestServer::find_stream_id(&resp, b"curdur").expect("stream survived restart");
 
         // Same durable name — resolves to the replayed consumer.
-        let resp = client
-            .create_consumer(
-                sid, b"reader", b"reader", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-            )
+        let cid = ConsumerBuilder::new(b"reader")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .create(&client, sid)
             .await
             .unwrap();
-        let cid = TestServer::parse_id(&resp);
         let mut sub = client.subscribe(sid, cid, b"").await.unwrap();
 
         // Everything was acked before the restart — nothing may be replayed.

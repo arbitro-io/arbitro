@@ -12,18 +12,16 @@
 //!      NOT receive any already-acked message again.
 
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::TestServerBuilder;
 
-use arbitro_client_tokio::Client;
+use arbitro_client_tokio::{
+    AckPolicy, Client, ConsumerBuilder, DeliverMode, DeliverPolicy, StreamBuilder,
+};
 use bytes::Bytes;
 use std::time::Duration;
 
 async fn create_stream(client: &Client, name: &[u8], filter: &[u8]) -> u32 {
-    let resp = client
-        .create_stream(name, filter, 0, 0, 0, 1, 0, 0, 0, 0)
-        .await
-        .expect("create_stream");
-    TestServer::parse_id(&resp)
+    StreamBuilder::new(name).filter(filter).create(client).await.expect("create_stream")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -33,24 +31,17 @@ async fn create_consumer(
     name: &[u8],
     group: &[u8],
     max_inflight: u16,
-    deliver_policy: u8,
+    deliver_policy: DeliverPolicy,
 ) -> u32 {
-    let resp = client
-        .create_consumer(
-            stream_id,
-            name,
-            group,
-            b"",
-            max_inflight,
-            1u8,            // ack_policy = explicit
-            deliver_policy, // 0=All, 1=New, 2=ByStartSeq
-            0u8,            // push
-            0u32,           // ack_wait_ms
-            0u64,           // start_seq
-        )
+    ConsumerBuilder::new(name)
+        .group(group)
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(max_inflight)
+        .deliver_policy(deliver_policy)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(client, stream_id)
         .await
-        .expect("create_consumer");
-    TestServer::parse_id(&resp)
+        .expect("create_consumer")
 }
 
 async fn drain_acking(
@@ -84,8 +75,10 @@ async fn distinct_names_each_get_own_copy() {
     let client = server.connect().await;
     let stream_id = create_stream(&client, b"events", b"events_tick").await;
 
-    let cid_a = create_consumer(&client, stream_id, b"svc_a", b"group_a", 100, 1).await;
-    let cid_b = create_consumer(&client, stream_id, b"svc_b", b"group_b", 100, 1).await;
+    let cid_a =
+        create_consumer(&client, stream_id, b"svc_a", b"group_a", 100, DeliverPolicy::New).await;
+    let cid_b =
+        create_consumer(&client, stream_id, b"svc_b", b"group_b", 100, DeliverPolicy::New).await;
     let mut ha = client.subscribe(stream_id, cid_a, b"").await.unwrap();
     let mut hb = client.subscribe(stream_id, cid_b, b"").await.unwrap();
 
@@ -119,7 +112,8 @@ async fn late_join_all_does_not_redeliver_to_acked_sibling() {
     let stream_id = create_stream(&client, b"events", b"events_tick").await;
 
     // A: DeliverPolicy::New, subscribe, consume + ack all 5.
-    let cid_a = create_consumer(&client, stream_id, b"svc_a", b"group_a", 100, 1).await;
+    let cid_a =
+        create_consumer(&client, stream_id, b"svc_a", b"group_a", 100, DeliverPolicy::New).await;
     let mut ha = client.subscribe(stream_id, cid_a, b"").await.unwrap();
 
     for i in 0..5u32 {
@@ -139,7 +133,8 @@ async fn late_join_all_does_not_redeliver_to_acked_sibling() {
     tokio::time::sleep(Duration::from_millis(400)).await;
 
     // B: DeliverPolicy::All — late join. Legitimately replays the 5 for itself.
-    let cid_b = create_consumer(&client, stream_id, b"svc_b", b"group_b", 100, 0).await;
+    let cid_b =
+        create_consumer(&client, stream_id, b"svc_b", b"group_b", 100, DeliverPolicy::All).await;
     let mut hb = client.subscribe(stream_id, cid_b, b"").await.unwrap();
     let gb = drain_acking(&mut hb, 5, Duration::from_secs(3)).await;
     assert_eq!(gb, 5, "B (DeliverPolicy::All) must replay all 5 for itself");
@@ -168,7 +163,8 @@ async fn late_join_by_start_seq_does_not_redeliver_to_acked_sibling() {
     let stream_id = create_stream(&client, b"events", b"events_tick").await;
 
     // A: DeliverPolicy::New, consume + ack all 5.
-    let cid_a = create_consumer(&client, stream_id, b"svc_a", b"group_a", 100, 1).await;
+    let cid_a =
+        create_consumer(&client, stream_id, b"svc_a", b"group_a", 100, DeliverPolicy::New).await;
     let mut ha = client.subscribe(stream_id, cid_a, b"").await.unwrap();
     for i in 0..5u32 {
         client
@@ -184,13 +180,16 @@ async fn late_join_by_start_seq_does_not_redeliver_to_acked_sibling() {
     tokio::time::sleep(Duration::from_millis(400)).await;
 
     // B: DeliverPolicy::ByStartSeq(start_seq = 2) — replays 2..=5 for itself.
-    let resp = client
-        .create_consumer(
-            stream_id, b"svc_b", b"group_b", b"", 100, 1u8, 2u8, 0u8, 0u32, 2u64,
-        )
+    let cid_b = ConsumerBuilder::new(b"svc_b")
+        .group(b"group_b")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_policy(DeliverPolicy::ByStartSeq)
+        .deliver_mode(DeliverMode::Fanout)
+        .start_seq(2)
+        .create(&client, stream_id)
         .await
         .expect("create_consumer");
-    let cid_b = TestServer::parse_id(&resp);
     let mut hb = client.subscribe(stream_id, cid_b, b"").await.unwrap();
     let gb = drain_acking(&mut hb, 4, Duration::from_secs(3)).await;
     assert_eq!(gb, 4, "B (ByStartSeq=2) must replay seqs 2..=5 for itself");
@@ -239,7 +238,8 @@ async fn deliver_new_skips_an_undrained_backlog() {
             .expect("history publish");
     }
 
-    let late_id = create_consumer(&client, stream_id, b"late", b"late", 100u16, 1u8).await;
+    let late_id =
+        create_consumer(&client, stream_id, b"late", b"late", 100u16, DeliverPolicy::New).await;
     let mut late = client.subscribe(stream_id, late_id, b"").await.unwrap();
 
     // Drain for a bounded window rather than asserting immediately: the claim
@@ -291,7 +291,7 @@ async fn deliver_new_floor_survives_restart() {
                 .expect("history publish");
         }
         // Created AFTER the history — floor = journal tail at creation.
-        create_consumer(&client, stream_id, b"late", b"late", 100u16, 1u8).await;
+        create_consumer(&client, stream_id, b"late", b"late", 100u16, DeliverPolicy::New).await;
         server.shutdown().await;
     }
 
@@ -300,7 +300,8 @@ async fn deliver_new_floor_survives_restart() {
         let client = server.connect().await;
         // Idempotent re-create/re-join to recover the ids.
         let stream_id = create_stream(&client, b"new_restart", b"new_restart.>").await;
-        let late_id = create_consumer(&client, stream_id, b"late", b"late", 100u16, 1u8).await;
+        let late_id =
+            create_consumer(&client, stream_id, b"late", b"late", 100u16, DeliverPolicy::New).await;
 
         for i in 0..3u8 {
             client

@@ -1,6 +1,7 @@
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::TestServerBuilder;
 
+use arbitro_client_tokio::{AckPolicy, ConsumerBuilder, DeliverMode, StreamBuilder};
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -11,28 +12,19 @@ async fn trace_publish_subscribe_ack_flow() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"trace_stream", b"trace_stream.evt", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"trace_stream")
+        .filter(b"trace_stream.evt")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id,
-            b"trace_worker",
-            b"trace_worker",
-            b"",
-            10,
-            1,
-            0,
-            0,
-            0,
-            0,
-        )
+    let consumer_id = ConsumerBuilder::new(b"trace_worker")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(10)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
 
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
@@ -95,27 +87,19 @@ async fn t12_stream_recreation_does_not_cross_contaminate() {
     let client = server.connect().await;
 
     // Create stream + consumer; publish 5, drain+ack 3, leave 2 unacked.
-    let resp = client
-        .create_stream(b"t12", b"t12.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let old_stream_id = StreamBuilder::new(b"t12")
+        .filter(b"t12.>")
+        .create(&client)
         .await
         .unwrap();
-    let old_stream_id = TestServer::parse_id(&resp);
-    let resp = client
-        .create_consumer(
-            old_stream_id,
-            b"t12_c",
-            b"t12_c",
-            b"",
-            100,
-            1,
-            0,
-            0,
-            30_000,
-            0,
-        )
+    let old_consumer_id = ConsumerBuilder::new(b"t12_c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&client, old_stream_id)
         .await
         .unwrap();
-    let old_consumer_id = TestServer::parse_id(&resp);
     let mut old_handle = client
         .subscribe(old_stream_id, old_consumer_id, b"")
         .await
@@ -155,11 +139,11 @@ async fn t12_stream_recreation_does_not_cross_contaminate() {
     client.delete_stream(b"t12").await.expect("delete");
 
     // Recreate with the same name → fresh stream_id.
-    let resp = client
-        .create_stream(b"t12", b"t12.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    let new_stream_id = StreamBuilder::new(b"t12")
+        .filter(b"t12.>")
+        .create(&client)
         .await
         .unwrap();
-    let new_stream_id = TestServer::parse_id(&resp);
     // Note: the broker reuses the wire_id for same-name recreate (name→id
     // mapping is stable). The cross-contamination guard below is the
     // real test — old handle must not see new traffic, regardless of
@@ -193,22 +177,14 @@ async fn t12_stream_recreation_does_not_cross_contaminate() {
     }
 
     // Fresh consumer on the new stream MUST see all 3.
-    let resp = client
-        .create_consumer(
-            new_stream_id,
-            b"t12_fresh",
-            b"t12_fresh",
-            b"",
-            100,
-            1,
-            0,
-            0,
-            30_000,
-            0,
-        )
+    let new_consumer_id = ConsumerBuilder::new(b"t12_fresh")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&client, new_stream_id)
         .await
         .unwrap();
-    let new_consumer_id = TestServer::parse_id(&resp);
     let mut new_handle = client
         .subscribe(new_stream_id, new_consumer_id, b"")
         .await

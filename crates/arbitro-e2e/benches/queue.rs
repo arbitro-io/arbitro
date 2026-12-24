@@ -43,7 +43,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arbitro_client_tokio::{BatchEntry, Client, ClientConfig};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ClientConfig, ConsumerBuilder, StreamBuilder,
+};
 use arbitro_server::{ArbitroServer, Config};
 use bytes::Bytes;
 
@@ -150,11 +152,11 @@ async fn main() {
 
     // ── Manager: create stream and N consumers sharing the same group ──
     let manager = connect(&addr).await;
-    let resp = manager
-        .create_stream(STREAM, SUBJECT, 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(STREAM)
+        .filter(SUBJECT)
+        .create(&manager)
         .await
         .expect("create stream");
-    let stream_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
     println!(
         "  Manager: created stream \"{}\"",
@@ -166,22 +168,14 @@ async fn main() {
     let mut consumer_ids: Vec<u32> = Vec::with_capacity(n_consumers as usize);
     for i in 0..n_consumers {
         let name = format!("worker-{i}");
-        let resp = manager
-            .create_consumer(
-                stream_id,
-                name.as_bytes(),
-                GROUP,
-                b"",
-                u16::MAX,
-                1, // ack_policy = Explicit
-                0, // deliver_policy = All
-                1, // deliver_mode = Queue
-                30_000,
-                0,
-            )
+        let consumer_id = ConsumerBuilder::new(name.as_bytes())
+            .group(GROUP)
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(u16::MAX)
+            .ack_wait_ms(30_000)
+            .create(&manager, stream_id)
             .await
             .expect("create consumer");
-        let consumer_id = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
         consumer_ids.push(consumer_id);
     }
     println!(

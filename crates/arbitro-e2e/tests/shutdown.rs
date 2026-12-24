@@ -6,7 +6,7 @@ use nix::sys::signal::{self, Signal};
 #[cfg(unix)]
 use nix::unistd::Pid;
 
-use arbitro_client_tokio::{BatchEntry, Client, ReconnectPolicy};
+use arbitro_client_tokio::{BatchEntry, Client, JournalKind, ReconnectPolicy, StreamBuilder};
 use bytes::Bytes;
 use std::time::Duration;
 
@@ -23,8 +23,9 @@ async fn programmatic_shutdown_stops_accept() {
     let addr = server.addr.clone();
 
     // Server is alive — basic ops work.
-    client
-        .create_stream(b"sd_accept", b"sd_accept.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(b"sd_accept")
+        .filter(b"sd_accept.>")
+        .create(&client)
         .await
         .unwrap();
 
@@ -67,11 +68,11 @@ async fn shutdown_wakes_inflight_publish_wait() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"sd_wake", b"sd_wake.ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let sid = StreamBuilder::new(b"sd_wake")
+        .filter(b"sd_wake.ev")
+        .create(&client)
         .await
         .unwrap();
-    let sid = TestServer::parse_id(&resp);
 
     // Queue up several publish_wait futures BEFORE killing the server.
     let mut handles = Vec::new();
@@ -111,11 +112,12 @@ async fn acked_messages_survive_shutdown() {
     let mut server = TestServerBuilder::new().data_dir(&path).spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"sd_durable", b"sd_durable.ev", 0, 0, 0, 1, 1 /* Disk */, 0, 0, 0)
+    let sid = StreamBuilder::new(b"sd_durable")
+        .filter(b"sd_durable.ev")
+        .journal_kind(JournalKind::Disk)
+        .create(&client)
         .await
         .unwrap();
-    let sid = TestServer::parse_id(&resp);
 
     let entries: Vec<BatchEntry<'_>> = (0..50u32)
         .map(|_| BatchEntry::new(b"sd_durable.ev", Bytes::copy_from_slice(b"payload")))
@@ -169,11 +171,12 @@ async fn sigterm_triggers_graceful_shutdown() {
     let mut server = TestServerBuilder::new().data_dir(&path).spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"sd_sigterm", b"sd_sigterm.ev", 0, 0, 0, 1, 1 /* Disk */, 0, 0, 0)
+    let sid = StreamBuilder::new(b"sd_sigterm")
+        .filter(b"sd_sigterm.ev")
+        .journal_kind(JournalKind::Disk)
+        .create(&client)
         .await
         .unwrap();
-    let sid = TestServer::parse_id(&resp);
 
     // Confirm at least one message is durably written.
     client
@@ -217,11 +220,12 @@ async fn sigterm_raw_signal_isolated() {
     let server = TestServerBuilder::new().data_dir(&path).spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"sd_raw_sig", b"sd_raw_sig.ev", 0, 0, 0, 1, 1 /* Disk */, 0, 0, 0)
+    let sid = StreamBuilder::new(b"sd_raw_sig")
+        .filter(b"sd_raw_sig.ev")
+        .journal_kind(JournalKind::Disk)
+        .create(&client)
         .await
         .unwrap();
-    let sid = TestServer::parse_id(&resp);
 
     client
         .publish_wait(sid, b"sd_raw_sig.ev", Bytes::copy_from_slice(b"probe"))
@@ -255,11 +259,11 @@ async fn sigterm_wakes_inflight_publish_wait() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"sd_sig_wake", b"sd_sig_wake.ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let sid = StreamBuilder::new(b"sd_sig_wake")
+        .filter(b"sd_sig_wake.ev")
+        .create(&client)
         .await
         .unwrap();
-    let sid = TestServer::parse_id(&resp);
 
     let mut handles = Vec::new();
     for i in 0u64..20 {
@@ -296,8 +300,9 @@ async fn sigterm_wakes_inflight_publish_wait() {
 async fn double_shutdown_is_idempotent() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
-    client
-        .create_stream(b"sd_double", b"sd_double.>", 0, 0, 0, 1, 0, 0, 0, 0)
+    StreamBuilder::new(b"sd_double")
+        .filter(b"sd_double.>")
+        .create(&client)
         .await
         .unwrap();
 
@@ -323,11 +328,12 @@ async fn shutdown_mid_publish_metadata_survives() {
     let mut server = TestServerBuilder::new().data_dir(&path).spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"sd_mid", b"sd_mid.>", 0, 0, 0, 1, 1, 0, 0, 0)
+    let sid = StreamBuilder::new(b"sd_mid")
+        .filter(b"sd_mid.>")
+        .journal_kind(JournalKind::Disk)
+        .create(&client)
         .await
         .unwrap();
-    let sid = TestServer::parse_id(&resp);
 
     // Fire a batch of publishes WITHOUT waiting for acks — they are
     // still in-flight when we signal shutdown.
@@ -369,11 +375,11 @@ async fn shutdown_under_concurrent_publish_load() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"sd_load", b"sd_load.ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let sid = StreamBuilder::new(b"sd_load")
+        .filter(b"sd_load.ev")
+        .create(&client)
         .await
         .unwrap();
-    let sid = TestServer::parse_id(&resp);
 
     // Spawn 4 concurrent publish_wait producers.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

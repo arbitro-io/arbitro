@@ -1,10 +1,10 @@
 mod test_helper;
-use test_helper::{TestServer, TestServerBuilder};
+use test_helper::TestServerBuilder;
 
 use std::collections::HashSet;
 use std::time::Duration;
 
-use arbitro_client_tokio::ClientError;
+use arbitro_client_tokio::{AckPolicy, ClientError, ConsumerBuilder, DeliverMode, StreamBuilder};
 use bytes::Bytes;
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -26,11 +26,11 @@ async fn concurrent_publish_wait_correlation() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"corr", b"corr_ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"corr")
+        .filter(b"corr_ev")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Obtain all futures synchronously before spawning — publish_wait returns
     // `impl Future + Send` so the futures themselves can be sent to tasks.
@@ -86,11 +86,11 @@ async fn many_inflight_publish_wait_wake_on_disconnect() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"orphan", b"orphan_ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"orphan")
+        .filter(b"orphan_ev")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Launch N concurrent publish_wait, each carrying a slow-ish payload.
     // Obtain futures synchronously (publish_wait returns impl Future + Send).
@@ -151,11 +151,11 @@ async fn publish_wait_recycles_env_seq() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"recycle", b"recycle_ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"recycle")
+        .filter(b"recycle_ev")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     let mut last_seq = 0u64;
     for i in 0..N {
@@ -200,36 +200,27 @@ async fn ack_sync_and_publish_wait_share_registry_without_crosstalk() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"mix", b"mix_ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"mix")
+        .filter(b"mix_ev")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id,
-            b"mix_c",
-            b"mix_c",
-            b"",
-            (N as u16) + 10,
-            1u8,
-            0u8,
-            0u8,
-            0u32,
-            0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"mix_c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight((N as u16) + 10)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     // Side-channel: another stream, fire publish_waits in parallel.
-    let resp = client
-        .create_stream(b"mix_side", b"side_ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let side_stream_id = StreamBuilder::new(b"mix_side")
+        .filter(b"side_ev")
+        .create(&client)
         .await
         .unwrap();
-    let side_stream_id = TestServer::parse_id(&resp);
 
     // Publish N messages on the consumed stream.
     for i in 0..N {
@@ -299,19 +290,19 @@ async fn stale_message_ack_after_disconnect_is_silent() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"stale", b"stale_ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"stale")
+        .filter(b"stale_ev")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"stale_c", b"stale_c", b"", 100u16, 1u8, 0u8, 0u8, 0u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"stale_c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     client
@@ -376,11 +367,11 @@ async fn publish_wait_on_dead_server_returns_error() {
     };
     let client = server.connect_with_config(cfg).await;
 
-    let resp = client
-        .create_stream(b"dead", b"dead_ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"dead")
+        .filter(b"dead_ev")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Spawn the publish_wait future so it starts running concurrently with
     // the shutdown signal. It may complete (Ok) during the drain window or
@@ -426,27 +417,19 @@ async fn t11_reconnect_resumes_unacked_tail() {
     let (stream_id, consumer_id) = {
         // Client A
         let client_a = server.connect().await;
-        let resp = client_a
-            .create_stream(stream_name, b"sub.event", 0, 0, 0, 1, 0, 0, 0, 0)
+        let stream_id = StreamBuilder::new(stream_name)
+            .filter(b"sub.event")
+            .create(&client_a)
             .await
             .unwrap();
-        let stream_id = TestServer::parse_id(&resp);
-        let resp = client_a
-            .create_consumer(
-                stream_id,
-                consumer_name,
-                consumer_name,
-                b"",
-                100u16,
-                1u8,
-                /* Explicit */ 0u8,
-                0u8,
-                30_000u32,
-                0u64,
-            )
+        let consumer_id = ConsumerBuilder::new(consumer_name)
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .ack_wait_ms(30_000)
+            .create(&client_a, stream_id)
             .await
             .unwrap();
-        let consumer_id = TestServer::parse_id(&resp);
 
         let mut handle = client_a
             .subscribe(stream_id, consumer_id, b"")
@@ -537,16 +520,19 @@ async fn t7_cross_tenant_ack_injection_does_not_affect_owner() {
 
     // Owner sets up stream + consumer, publishes 5, subscribes, and
     // intentionally does NOT ack — leaving 5 in flight.
-    let resp = owner
-        .create_stream(b"t7", b"t7.ev", 0, 0, 0, 1, 0, 0, 0, 0)
+    let stream_id = StreamBuilder::new(b"t7")
+        .filter(b"t7.ev")
+        .create(&owner)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
-    let resp = owner
-        .create_consumer(stream_id, b"t7_c", b"t7_c", b"", 100, 1, 0, 0, 30_000, 0)
+    let consumer_id = ConsumerBuilder::new(b"t7_c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&owner, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
 
     let mut handle = owner.subscribe(stream_id, consumer_id, b"").await.unwrap();
     for i in 0u32..5 {

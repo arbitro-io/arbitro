@@ -1,7 +1,10 @@
 mod test_helper;
 use test_helper::{receive, TestServer, TestServerBuilder};
 
-use arbitro_client_tokio::{BatchEntry, Client, ClientError};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ClientError, ConsumerBuilder, DeliverMode, DiscardPolicy,
+    StreamBuilder,
+};
 use arbitro_proto::error::ErrorCode;
 use bytes::Bytes;
 
@@ -28,13 +31,11 @@ async fn stream_without_window_allows_duplicates() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(
-            b"plain", b"k.a", 0, 0, 0, 1, 0, 0, 0, /*idempotency_window_ms*/ 0,
-        )
+    let stream_id = StreamBuilder::new(b"plain")
+        .filter(b"k.a")
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     client
         .publish_wait_with_id(stream_id, b"k.a", b"msg-1", Bytes::from_static(b"v1"))
@@ -55,13 +56,12 @@ async fn stream_with_window_rejects_duplicate_msg_id() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(
-            b"dedup", b"k.a", 0, 0, 0, 1, 0, 0, 0, /*window_ms*/ 60_000,
-        )
+    let stream_id = StreamBuilder::new(b"dedup")
+        .filter(b"k.a")
+        .idempotency_window_ms(60_000)
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     client
         .publish_wait_with_id(stream_id, b"k.a", b"msg-1", Bytes::from_static(b"v1"))
@@ -86,11 +86,12 @@ async fn empty_msg_id_is_never_deduped() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"dedup2", b"k.x", 0, 0, 0, 1, 0, 0, 0, 60_000)
+    let stream_id = StreamBuilder::new(b"dedup2")
+        .filter(b"k.x")
+        .idempotency_window_ms(60_000)
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     // Three identical publishes with NO msg_id — all three must land.
     for _ in 0..3 {
@@ -108,11 +109,12 @@ async fn different_msg_ids_are_independent() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"dedup3", b"k", 0, 0, 0, 1, 0, 0, 0, 60_000)
+    let stream_id = StreamBuilder::new(b"dedup3")
+        .filter(b"k")
+        .idempotency_window_ms(60_000)
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     client
         .publish_wait_with_id(stream_id, b"k", b"id-a", Bytes::from_static(b"a"))
@@ -136,18 +138,17 @@ async fn two_streams_isolated_one_with_one_without() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let dedup_id = TestServer::parse_id(
-        &client
-            .create_stream(b"with_dedup", b"a.>", 0, 0, 0, 1, 0, 0, 0, 60_000)
-            .await
-            .unwrap(),
-    );
-    let plain_id = TestServer::parse_id(
-        &client
-            .create_stream(b"no_dedup", b"b.>", 0, 0, 0, 1, 0, 0, 0, 0)
-            .await
-            .unwrap(),
-    );
+    let dedup_id = StreamBuilder::new(b"with_dedup")
+        .filter(b"a.>")
+        .idempotency_window_ms(60_000)
+        .create(&client)
+        .await
+        .unwrap();
+    let plain_id = StreamBuilder::new(b"no_dedup")
+        .filter(b"b.>")
+        .create(&client)
+        .await
+        .unwrap();
 
     // First publish to dedup stream — accepted.
     client
@@ -187,11 +188,12 @@ async fn delete_and_recreate_clears_dedup_state() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"recycle", b"k", 0, 0, 0, 1, 0, 0, 0, 60_000)
+    let first_id = StreamBuilder::new(b"recycle")
+        .filter(b"k")
+        .idempotency_window_ms(60_000)
+        .create(&client)
         .await
         .unwrap();
-    let first_id = TestServer::parse_id(&resp);
 
     client
         .publish_wait_with_id(first_id, b"k", b"reused", Bytes::from_static(b"v1"))
@@ -200,11 +202,12 @@ async fn delete_and_recreate_clears_dedup_state() {
 
     client.delete_stream(b"recycle").await.expect("delete");
 
-    let resp = client
-        .create_stream(b"recycle", b"k", 0, 0, 0, 1, 0, 0, 0, 60_000)
+    let second_id = StreamBuilder::new(b"recycle")
+        .filter(b"k")
+        .idempotency_window_ms(60_000)
+        .create(&client)
         .await
         .unwrap();
-    let second_id = TestServer::parse_id(&resp);
 
     // The reused msg_id must be accepted on the fresh stream.
     client
@@ -224,12 +227,12 @@ async fn batch_with_all_unique_ids_succeeds() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let stream_id = TestServer::parse_id(
-        &client
-            .create_stream(b"batch_uniq", b"batch_uniq.>", 0, 0, 0, 1, 0, 0, 0, 60_000)
-            .await
-            .unwrap(),
-    );
+    let stream_id = StreamBuilder::new(b"batch_uniq")
+        .filter(b"batch_uniq.>")
+        .idempotency_window_ms(60_000)
+        .create(&client)
+        .await
+        .unwrap();
 
     let entries = [
         BatchEntry::with_msg_id(b"k", b"b-1", Bytes::from_static(b"v1")),
@@ -250,12 +253,12 @@ async fn batch_with_duplicate_from_prior_publish_is_rejected() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let stream_id = TestServer::parse_id(
-        &client
-            .create_stream(b"batch_dup", b"k", 0, 0, 0, 1, 0, 0, 0, 60_000)
-            .await
-            .unwrap(),
-    );
+    let stream_id = StreamBuilder::new(b"batch_dup")
+        .filter(b"k")
+        .idempotency_window_ms(60_000)
+        .create(&client)
+        .await
+        .unwrap();
 
     // Seed the dedup window with one id.
     client
@@ -297,12 +300,12 @@ async fn batch_with_internal_duplicate_is_rejected() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let stream_id = TestServer::parse_id(
-        &client
-            .create_stream(b"batch_internal", b"batch_internal.>", 0, 0, 0, 1, 0, 0, 0, 60_000)
-            .await
-            .unwrap(),
-    );
+    let stream_id = StreamBuilder::new(b"batch_internal")
+        .filter(b"batch_internal.>")
+        .idempotency_window_ms(60_000)
+        .create(&client)
+        .await
+        .unwrap();
 
     let entries = [
         BatchEntry::with_msg_id(b"k", b"twin", Bytes::from_static(b"v1")),
@@ -337,11 +340,12 @@ async fn cross_restart_dedup_survives() {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
 
-        let resp = client
-            .create_stream(b"persistent", b"k", 0, 0, 0, 1, 0, 0, 0, 60_000)
+        let stream_id = StreamBuilder::new(b"persistent")
+            .filter(b"k")
+            .idempotency_window_ms(60_000)
+            .create(&client)
             .await
             .unwrap();
-        let stream_id = TestServer::parse_id(&resp);
 
         client
             .publish_wait_with_id(stream_id, b"k", b"cross-id", Bytes::from_static(b"v1"))
@@ -408,12 +412,12 @@ async fn batch_mixed_id_and_no_id_entries() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let stream_id = TestServer::parse_id(
-        &client
-            .create_stream(b"batch_mixed", b"k", 0, 0, 0, 1, 0, 0, 0, 60_000)
-            .await
-            .unwrap(),
-    );
+    let stream_id = StreamBuilder::new(b"batch_mixed")
+        .filter(b"k")
+        .idempotency_window_ms(60_000)
+        .create(&client)
+        .await
+        .unwrap();
 
     // First batch — three id-bearing entries, two no-id entries.
     let first = [
@@ -468,34 +472,21 @@ async fn delivery_with_headers_strips_metadata() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(
-            b"strip_hdr",
-            b"k.a",
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            0,
-            /*window_ms*/ 60_000,
-        )
+    let stream_id = StreamBuilder::new(b"strip_hdr")
+        .filter(b"k.a")
+        .idempotency_window_ms(60_000)
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"strip_c", b"strip_c", b"", 100u16, 1u8,     // AckPolicy::Explicit
-            0u8,     // DeliverPolicy::All
-            0u8,     // DeliverMode::default
-            5000u32, // ack_wait_ms
-            0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"strip_c")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(5000)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     // Publish with a msg_id — triggers HAS_HEADERS extended payload internally.
@@ -530,8 +521,8 @@ async fn delivery_with_headers_strips_metadata() {
 async fn whatever_a_connection_publishes_comes_back_as_it_was() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
-    let create = client.create_stream(b"mixed", b"k", 0, 0, 0, 1, 0, 0, 0, 60_000);
-    let stream = TestServer::parse_id(&create.await.unwrap());
+    let create = StreamBuilder::new(b"mixed").filter(b"k").idempotency_window_ms(60_000);
+    let stream = create.create(&client).await.unwrap();
 
     let mut sent: Vec<(Bytes, &[u8])> = Vec::new();
     for (round, size) in [7, 100_000, 0, 300].into_iter().enumerate() {
@@ -552,8 +543,13 @@ async fn whatever_a_connection_publishes_comes_back_as_it_was() {
         sent.extend([(body(4), &b"back"[..]), (body(5), b"there"), (body(6), b"")]);
     }
 
-    let create = client.create_consumer(stream, b"c", b"c", b"", 0, 1, 0, 0, 5_000, 0);
-    let consumer = TestServer::parse_id(&create.await.unwrap());
+    let consumer = ConsumerBuilder::new(b"c")
+        .ack_policy(AckPolicy::Explicit)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(5_000)
+        .create(&client, stream)
+        .await
+        .unwrap();
     let mut sub = client.subscribe(stream, consumer, b"").await.unwrap();
     let got = receive(&mut sub, sent.len()).await;
     assert_eq!(got.len(), sent.len());
@@ -577,34 +573,21 @@ async fn cross_restart_idempotency_with_consumer() {
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
 
-        let resp = client
-            .create_stream(
-                b"restart_c",
-                b"k.ev",
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                /*window_ms*/ 60_000,
-            )
+        let stream_id = StreamBuilder::new(b"restart_c")
+            .filter(b"k.ev")
+            .idempotency_window_ms(60_000)
+            .create(&client)
             .await
             .unwrap();
-        let stream_id = TestServer::parse_id(&resp);
 
-        let resp = client
-            .create_consumer(
-                stream_id, b"worker", b"worker", b"", 100u16, 1u8,     // AckPolicy::Explicit
-                0u8,     // DeliverPolicy::All
-                0u8,     // DeliverMode::default
-                5000u32, // ack_wait_ms
-                0u64,
-            )
+        let consumer_id = ConsumerBuilder::new(b"worker")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .ack_wait_ms(5000)
+            .create(&client, stream_id)
             .await
             .unwrap();
-        let consumer_id = TestServer::parse_id(&resp);
         let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
         // Publish with msg_id "dedup-1".
@@ -673,17 +656,14 @@ async fn cross_restart_idempotency_with_consumer() {
             .expect("new msg_id must be accepted after restart");
 
         // Re-create consumer (same name returns same id) and subscribe.
-        let resp = client
-            .create_consumer(
-                stream_id, b"worker", b"worker", b"", 100u16, 1u8,     // AckPolicy::Explicit
-                0u8,     // DeliverPolicy::All
-                0u8,     // DeliverMode::default
-                5000u32, // ack_wait_ms
-                0u64,
-            )
+        let consumer_id = ConsumerBuilder::new(b"worker")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .ack_wait_ms(5000)
+            .create(&client, stream_id)
             .await
             .unwrap();
-        let consumer_id = TestServer::parse_id(&resp);
         let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
         // The first was acked and the duplicate refused. What comes has no
@@ -709,19 +689,21 @@ async fn publish_with_headers_roundtrip() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"hdrs", b"orders.created", 0, 0, 0, 1, 0, 0, 0, 60_000)
+    let stream_id = StreamBuilder::new(b"hdrs")
+        .filter(b"orders.created")
+        .idempotency_window_ms(60_000)
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
-    let resp = client
-        .create_consumer(
-            stream_id, b"c_hdrs", b"c_hdrs", b"", 100u16, 1u8, 0u8, 0u8, 5000u32, 0u64,
-        )
+    let consumer_id = ConsumerBuilder::new(b"c_hdrs")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(100)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(5000)
+        .create(&client, stream_id)
         .await
         .unwrap();
-    let consumer_id = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
     let headers: &[(&[u8], &[u8])] = &[(b"trace-id", b"abc-123"), (b"source", b"checkout-svc")];
@@ -774,20 +756,20 @@ async fn batch_publish_with_headers_delivers_clean_payload_and_dedups_after_rest
         let mut server = TestServerBuilder::new().data_dir(dir_str).spawn().await;
         let client = server.connect().await;
 
-        let stream_id = TestServer::parse_id(
-            &client
-                .create_stream(b"batch_hdrs", b"k.>", 0, 0, 0, 1, 0, 0, 0, 60_000)
-                .await
-                .unwrap(),
-        );
-        let consumer_id = TestServer::parse_id(
-            &client
-                .create_consumer(
-                    stream_id, b"bh_c", b"bh_c", b"", 100u16, 1u8, 0u8, 0u8, 5000u32, 0u64,
-                )
-                .await
-                .unwrap(),
-        );
+        let stream_id = StreamBuilder::new(b"batch_hdrs")
+            .filter(b"k.>")
+            .idempotency_window_ms(60_000)
+            .create(&client)
+            .await
+            .unwrap();
+        let consumer_id = ConsumerBuilder::new(b"bh_c")
+            .ack_policy(AckPolicy::Explicit)
+            .max_inflight(100)
+            .deliver_mode(DeliverMode::Fanout)
+            .ack_wait_ms(5000)
+            .create(&client, stream_id)
+            .await
+            .unwrap();
         let mut handle = client.subscribe(stream_id, consumer_id, b"").await.unwrap();
 
         // Build two pre-encoded ExtendedPayloads with msg-id headers —
@@ -904,11 +886,12 @@ async fn publish_with_headers_dedup() {
     let mut server = TestServerBuilder::new().spawn().await;
     let client = server.connect().await;
 
-    let resp = client
-        .create_stream(b"hdrs_dedup", b"orders.new", 0, 0, 0, 1, 0, 0, 0, 60_000)
+    let stream_id = StreamBuilder::new(b"hdrs_dedup")
+        .filter(b"orders.new")
+        .idempotency_window_ms(60_000)
+        .create(&client)
         .await
         .unwrap();
-    let stream_id = TestServer::parse_id(&resp);
 
     let headers: &[(&[u8], &[u8])] = &[(b"msg-id", b"unique-order-42"), (b"priority", b"high")];
 
@@ -945,11 +928,14 @@ async fn publish_with_headers_dedup() {
 
 /// A stream that holds `max_msgs` and refuses the next (DiscardPolicy::New).
 async fn refusing_stream(client: &Client, name: &[u8], max_msgs: u64) -> u32 {
-    let resp = client
-        .create_stream(name, b"k.a", max_msgs, 0, 0, 1, 0, 0, 1, 60_000)
+    StreamBuilder::new(name)
+        .filter(b"k.a")
+        .max_msgs(max_msgs)
+        .discard(DiscardPolicy::New)
+        .idempotency_window_ms(60_000)
+        .create(client)
         .await
-        .unwrap();
-    TestServer::parse_id(&resp)
+        .unwrap()
 }
 
 fn is_full(err: &ClientError) -> bool {
@@ -1020,9 +1006,14 @@ async fn a_restart_gives_back_each_stream_only_its_own_ids() {
 
     let mut server = boot().await;
     let client = server.connect().await;
-    let create = |name: &'static [u8]| client.create_stream(name, name, 0, 0, 0, 1, 0, 0, 0, 60_000);
-    let kept = TestServer::parse_id(&create(b"kept").await.unwrap());
-    let reborn = TestServer::parse_id(&create(b"reborn").await.unwrap());
+    let create = |name: &'static [u8]| {
+        StreamBuilder::new(name)
+            .filter(name)
+            .idempotency_window_ms(60_000)
+            .create(&client)
+    };
+    let kept = create(b"kept").await.unwrap();
+    let reborn = create(b"reborn").await.unwrap();
     client.publish_wait_with_id(kept, b"kept", b"one", body.clone()).await.unwrap();
     client.publish_wait_with_id(reborn, b"reborn", b"two", body.clone()).await.unwrap();
     client.delete_stream(b"reborn").await.unwrap();

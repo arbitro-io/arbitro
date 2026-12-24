@@ -33,7 +33,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use arbitro_client_tokio::{Client, ClientConfig, ReconnectPolicy};
+use arbitro_client_tokio::{
+    AckPolicy, Client, ClientConfig, ConsumerBuilder, DeliverMode, JournalKind, ReconnectPolicy,
+    StreamBuilder,
+};
 use arbitro_server::{ArbitroServer, Config, FsyncPolicy};
 use bytes::Bytes;
 use tokio::sync::watch;
@@ -43,7 +46,6 @@ use tokio::sync::watch;
 const RUN_SECS: u64 = 18;
 const N_PRODUCERS: u64 = 4;
 const RATE: u64 = 150; // target publish_wait msg/s per producer
-const JOURNAL_DISK: u8 = 1;
 const STREAM: &[u8] = b"chaos";
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -144,30 +146,24 @@ async fn connect_retry(addr: &str) -> Client {
 /// Returns (stream_id, consumer_id).
 async fn ensure_stream_and_consumer(addr: &str) -> (u32, u32) {
     let c = connect_retry(addr).await;
-    let resp = c
-        // The producers publish under `prod.<id>`, so that is the slice this
-        // stream claims. A bare `>` is refused since stream_rules landed.
-        .create_stream(STREAM, b"prod.>", 0, 0, 0, 1, JOURNAL_DISK, 0, 0, 0)
+    // The producers publish under `prod.<id>`, so that is the slice this
+    // stream claims. A bare `>` is refused since stream_rules landed.
+    let sid = StreamBuilder::new(STREAM)
+        .filter(b"prod.>")
+        .journal_kind(JournalKind::Disk)
+        .create(&c)
         .await
         .expect("create_stream");
-    let sid = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
 
-    let resp = c
-        .create_consumer(
-            sid,
-            b"chaos-c",
-            b"chaos-grp",
-            b"",
-            u16::MAX,
-            1u8,
-            0u8,
-            0u8,
-            30_000u32,
-            0u64,
-        )
+    let cid = ConsumerBuilder::new(b"chaos-c")
+        .group(b"chaos-grp")
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(u16::MAX)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(&c, sid)
         .await
         .expect("create_consumer");
-    let cid = u64::from_le_bytes(resp[..8].try_into().unwrap()) as u32;
     (sid, cid)
 }
 

@@ -3,7 +3,10 @@
 mod test_helper;
 use std::time::Duration;
 
-use arbitro_client_tokio::{BatchEntry, Client, Message, SubscriptionHandle};
+use arbitro_client_tokio::{
+    AckPolicy, BatchEntry, Client, ConsumerBuilder, DeliverMode, Message, RetentionPolicy,
+    StreamBuilder, SubscriptionHandle,
+};
 use bytes::Bytes;
 use test_helper::{TestServer, TestServerBuilder};
 
@@ -13,28 +16,19 @@ struct Limits {
     max_msgs: u64,
     max_bytes: u64,
     max_age_secs: u64,
-    retention: u8,
+    retention: RetentionPolicy,
 }
 
-const WORK_QUEUE: u8 = 2;
-
 async fn stream(client: &Client, name: &[u8], limits: Limits) -> u32 {
-    let resp = client
-        .create_stream(
-            name,
-            name,
-            limits.max_msgs,
-            limits.max_bytes,
-            limits.max_age_secs,
-            1,
-            0,
-            limits.retention,
-            0,
-            0,
-        )
+    StreamBuilder::new(name)
+        .filter(name)
+        .max_msgs(limits.max_msgs)
+        .max_bytes(limits.max_bytes)
+        .max_age_secs(limits.max_age_secs)
+        .retention(limits.retention)
+        .create(client)
         .await
-        .unwrap();
-    TestServer::parse_id(&resp)
+        .unwrap()
 }
 
 async fn publish(client: &Client, stream: u32, subject: &[u8], numbers: std::ops::Range<u32>) {
@@ -51,11 +45,14 @@ async fn read_all(
     stream: u32,
     consumer: &[u8],
 ) -> (Vec<Message>, SubscriptionHandle) {
-    let resp = client
-        .create_consumer(stream, consumer, consumer, b"", 1000, 1, 0, 0, 30_000, 0)
+    let consumer = ConsumerBuilder::new(consumer)
+        .ack_policy(AckPolicy::Explicit)
+        .max_inflight(1000)
+        .deliver_mode(DeliverMode::Fanout)
+        .ack_wait_ms(30_000)
+        .create(client, stream)
         .await
         .unwrap();
-    let consumer = TestServer::parse_id(&resp);
     let mut handle = client.subscribe(stream, consumer, b"").await.unwrap();
     let mut got = Vec::new();
     while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(300), handle.recv()).await {
@@ -127,7 +124,7 @@ async fn a_work_queue_deletes_what_is_acked() {
     let dir = dir.path().to_str().unwrap();
     let mut server = TestServerBuilder::new().data_dir(dir).spawn().await;
     let client = server.connect().await;
-    let limits = Limits { retention: WORK_QUEUE, ..Limits::default() };
+    let limits = Limits { retention: RetentionPolicy::WorkQueue, ..Limits::default() };
     let jobs = stream(&client, b"jobs", limits).await;
     publish(&client, jobs, b"jobs", 0..5).await;
 
