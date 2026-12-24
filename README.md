@@ -5,6 +5,9 @@
 
 **Arbitro** is a Stateful Flow Broker designed for high concurrency and low-latency message delivery. It is not just a message pipe; it is a reactive engine that uses KV state to control message flow efficiently.
 
+New here? [How it works, in pictures](guides/HOW_IT_WORKS.md), and
+[where it could go](guides/ROADMAP.md).
+
 ## Star Feature: `MaxSubjectInflight`
 
 Arbitro's unique power is not "streams + consumers" -- that is table stakes. It is **per-subject, per-consumer flow control** with wildcard patterns, resolved at delivery time with O(1) atomics on the hot path.
