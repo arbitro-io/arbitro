@@ -6,6 +6,7 @@ use tokio::sync::mpsc::channel;
 
 use super::cycle::Next;
 use super::harness::{got, only, Shard};
+use crate::shard::worker::tests::ack;
 
 /// It took message 3 ahead of 2, and from then on 2 counted as finished: the
 /// next member began after it, and the one that had it ahead stepped over it.
@@ -385,9 +386,11 @@ async fn the_heir_of_two_has_its_whole_window_again() {
     s.disconnect(1);
     s.disconnect(2);
     let mut heir = s.subscribe(3, 1, 8);
+    let mut taken = Vec::new();
     for _ in 0..3 {
         s.turn().await;
-        got(&mut heir).into_iter().for_each(|seq| s.acks(3, 1, seq));
+        taken.extend(got(&mut heir).into_iter().map(|seq| s.w.handle_ack(ack(3, ConsumerId(1), seq))));
     }
+    assert_eq!(taken, [1, 1, 0, 0]);
     assert_eq!(s.w.counters.consumer_inflight(1), 0);
 }

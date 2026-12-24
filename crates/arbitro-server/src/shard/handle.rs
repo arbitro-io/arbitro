@@ -36,8 +36,8 @@ impl ShardHandle {
     // ── Hot path ────────────────────────────────────────────────────────
 
     /// Nobody needs an answer to an ack or a nack but this one: the others are
-    /// [`send`](Self::send)ed.
-    pub async fn answered_ack(&self, cmd: AckCmd) -> Result<bool, SendError> {
+    /// [`send`](Self::send)ed. Returns how many of them were in flight.
+    pub async fn answered_ack(&self, cmd: AckCmd) -> Result<u64, SendError> {
         let (tx, rx) = oneshot::channel();
         self.send(ShardCommand::AnsweredAck(cmd, tx)).await?;
         rx.await.map_err(|_| SendError::SHARD_DOWN)

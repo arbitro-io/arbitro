@@ -8,12 +8,12 @@ use crate::shard::deliveries::After;
 use crate::shard::worker::CommandWorker;
 
 impl CommandWorker {
-    /// `false`: none of it, the connection may not.
-    pub(super) fn handle_ack(&mut self, cmd: AckCmd) -> bool {
+    /// How many of them were in flight. None, if the connection may not.
+    pub(super) fn handle_ack(&mut self, cmd: AckCmd) -> u64 {
         crate::lifecycle_trace!("a10_acker_enter", 0, cmd.entries.len() as u64, "shard");
         let conn = ConnectionId(cmd.conn_id);
         if !self.connection_owns(conn, cmd.consumer_id, &cmd.entries) {
-            return false;
+            return 0;
         }
         self.drain_notifications();
         if self.ack_deletes(cmd.consumer_id) {
@@ -32,7 +32,7 @@ impl CommandWorker {
         }
         self.apply(&acked, After::Acked);
         crate::lifecycle_trace!("a14_acker_done", 0, 0, "shard");
-        true
+        acked.released.len() as u64
     }
 
     pub(super) fn handle_nack(&mut self, mut cmd: NackCmd) {

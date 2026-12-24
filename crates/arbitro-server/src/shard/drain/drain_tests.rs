@@ -246,7 +246,7 @@ async fn whoever_finds_the_window_used_up_reads_nothing() {
         assert!(reads <= 100, "{reads} for one message");
         given.extend(members.iter_mut().flat_map(got));
         assert_eq!(given.len(), round + 1, "{given:?}");
-        assert!(s.w.handle_ack(ack(1, ConsumerId(1), given[round])));
+        assert_eq!(s.w.handle_ack(ack(1, ConsumerId(1), given[round])), 1);
     }
     given.sort_unstable();
     assert_eq!(given, (1..=10).collect::<Vec<_>>());

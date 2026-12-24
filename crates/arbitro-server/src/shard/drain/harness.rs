@@ -233,7 +233,7 @@ impl Shard {
     }
 
     pub fn acks(&mut self, conn: u64, consumer: u32, seq: u64) {
-        assert!(self.w.handle_ack(ack(conn, ConsumerId(consumer), seq)));
+        assert_eq!(self.w.handle_ack(ack(conn, ConsumerId(consumer), seq)), 1);
     }
 
     pub fn nacks(&mut self, conn: u64, consumer: u32, seq: u64) {

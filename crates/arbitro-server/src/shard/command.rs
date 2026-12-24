@@ -27,8 +27,8 @@ pub enum ShardCommand {
     Nack(NackCmd),
     /// Terminate — ack + tombstone (never redeliver to any consumer).
     AckTerm(AckCmd),
-    /// Replies `false` if the connection may not ack for the consumer.
-    AnsweredAck(AckCmd, oneshot::Sender<bool>),
+    /// Replies how many of them were in flight.
+    AnsweredAck(AckCmd, oneshot::Sender<u64>),
 
     // Subscription management
     Subscribe(SubscribeCmd),

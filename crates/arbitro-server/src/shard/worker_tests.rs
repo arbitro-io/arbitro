@@ -248,7 +248,7 @@ fn a_nacked_message_is_owed_again_and_an_acked_one_is_not() {
     h.nack(std::iter::once(h.seq), 0);
     assert_eq!(h.said(), h.given_again());
     h.give(h.binding, 2);
-    assert!(h.w.handle_ack(ack(HOLDER, CONSUMER, h.seq)));
+    assert_eq!(h.w.handle_ack(ack(HOLDER, CONSUMER, h.seq)), 1);
     assert_eq!(h.said(), [CREDIT]);
     assert_eq!(h.w.ledger.cursor(Addressee::Consumer(CONSUMER)), h.seq);
 }

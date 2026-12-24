@@ -81,6 +81,10 @@ async fn consume(client: &Client, stream_id: u32) -> Result<(), ClientError> {
 }
 ```
 
+`ack()` waits for nothing. `msg.ack_sync().await` waits until the broker has the
+ack: `true` if it took it, `false` if the message was acked before or is to be
+delivered again. Every call is a round-trip, so use it where you have to know.
+
 ## Persistent Redelivery Dedup (ackstore)
 
 The broker delivers at-least-once, so a crash between "processed" and

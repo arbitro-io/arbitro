@@ -1,4 +1,4 @@
-//! Delivered message type and fire-and-forget acknowledgement / nack.
+//! Delivered message type and its acknowledgement / nack.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -7,7 +7,9 @@ use arbitro_proto::v2::ingress::pub_with_reply::decode_reply_to;
 use bytes::Bytes;
 
 use crate::error::ClientError;
+use crate::manage::number_in;
 use crate::state::Inner;
+use crate::transport::encode::encode_asking_ack_v2;
 
 /// Internal command enqueued by `Message::ack()` and drained by the sender
 /// task.  Never exposed publicly.
@@ -154,31 +156,48 @@ impl Message {
     /// message again.
     #[inline]
     pub fn ack(&self) {
-        // Durable dedup: record this seq as processed so a redelivery (even
-        // after a client restart) is recognized and skipped. Append is
-        // buffered — a periodic `Store::sync` makes it durable. Idempotent.
-        if let Some(slot) = &self.slot {
-            match slot.record(self.seq) {
-                Ok(()) => {
-                    self.inner
-                        .metrics
-                        .ackstore_records
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) => {
-                    self.inner
-                        .metrics
-                        .ackstore_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(seq = self.seq, error = %e, "ackstore: record failed");
-                }
-            }
-        }
+        self.record();
         self.inner.ack(AckCmd {
             seq: self.seq,
             consumer_id: self.consumer_id,
             sub_id: self.sub_id,
         });
+    }
+
+    /// An [`ack`](Self::ack) that waits until the broker has it.
+    ///
+    /// `Ok(false)`: the broker did not wait for this ack. The message was
+    /// acked before, or is to be delivered again. An error, and it is not
+    /// known: the ack can be repeated.
+    ///
+    /// Every call is a round-trip, so one after the other is much slower than
+    /// `ack`. The broker writes the progress of a consumer down within half a
+    /// second: one that crashes before that may still deliver the message
+    /// again. A broker older than this method does not answer, and the call
+    /// times out.
+    pub async fn ack_sync(&self) -> Result<bool, ClientError> {
+        self.record();
+        let seq = self.inner.seq_alloc.next();
+        let frame = encode_asking_ack_v2(seq, self.consumer_id, self.seq, self.sub_id);
+        Ok(number_in(&self.inner.request(seq, frame).await?)? > 0)
+    }
+
+    /// Durable dedup: record this seq as processed so a redelivery (even after
+    /// a client restart) is recognized and skipped. Append is buffered — a
+    /// periodic `Store::sync` makes it durable. Idempotent.
+    #[inline]
+    fn record(&self) {
+        let Some(slot) = &self.slot else { return };
+        let metrics = &self.inner.metrics;
+        match slot.record(self.seq) {
+            Ok(()) => {
+                metrics.ackstore_records.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                metrics.ackstore_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(seq = self.seq, error = %e, "ackstore: record failed");
+            }
+        }
     }
 
     /// Fire-and-forget negative acknowledgement (immediate requeue).

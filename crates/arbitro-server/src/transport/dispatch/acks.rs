@@ -1,6 +1,6 @@
-//! Acks and nacks. A plain one gets no answer unless it is broken: what is not
-//! acked comes again. So nobody waits for the shard to be done with it either,
-//! up to `Session::room_for_acks`.
+//! Acks and nacks. One gets no answer unless it is broken or asks for it: what
+//! is not acked comes again. So nobody waits for the shard to be done with it
+//! either, up to `Session::room_for_acks`.
 
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::egress::ack_state::{AckBatchRespFrame, AckStateRepFrame};
@@ -19,32 +19,44 @@ use crate::shard::command::{AckCmd, AckEntries, AckEntry, NackCmd, ShardCommand}
 const UNKNOWN: u32 = 0;
 
 pub(super) async fn ack(request: &Request<'_>) -> Answer {
-    one_ack(request, ShardCommand::Ack).await
-}
-
-/// The consumer never wants it again.
-pub(super) async fn ack_term(request: &Request<'_>) -> Answer {
-    one_ack(request, ShardCommand::AckTerm).await
-}
-
-async fn one_ack(request: &Request<'_>, command: fn(AckCmd) -> ShardCommand) -> Answer {
     let f: &AckFrame = request.whole()?;
-    let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
-        return Ok(Reply::Nothing);
-    };
-    let entries = smallvec![entry(&consumer, f.body.ack_seq.get(), f.body.sub_id.get())];
-    let acked = command(acked(request, &consumer, entries).await?);
-    hand_over(&consumer, acked).await
+    let one = |c: &Consumer<'_>| smallvec![entry(c, f.body.ack_seq.get(), f.body.sub_id.get())];
+    settle(request, f.body.consumer_id.get(), one).await
 }
 
 pub(super) async fn batch_ack(request: &Request<'_>) -> Answer {
     let f: &BatchAckFrame = request.whole()?;
     let named = f.try_entries().ok_or(ErrorCode::InvalidEntryCount)?;
+    let all = |c: &Consumer<'_>| {
+        named.iter().map(|e| entry(c, e.seq.get(), e.sub_id.get())).collect()
+    };
+    settle(request, f.body.consumer_id.get(), all).await
+}
+
+/// Whoever asks is told how many of them were in flight.
+async fn settle(
+    request: &Request<'_>,
+    consumer: u32,
+    entries: impl FnOnce(&Consumer<'_>) -> AckEntries,
+) -> Answer {
+    let Some(consumer) = request.consumer(consumer) else {
+        return if request.asks { Err(ErrorCode::ConsumerNotFound) } else { Ok(Reply::Nothing) };
+    };
+    let acked = acked(request, &consumer, entries(&consumer)).await?;
+    if request.asks {
+        return consumer.shard.answered_ack(acked).await.map(Reply::Done).map_err(shard_down);
+    }
+    hand_over(&consumer, ShardCommand::Ack(acked)).await
+}
+
+/// The consumer never wants it again.
+pub(super) async fn ack_term(request: &Request<'_>) -> Answer {
+    let f: &AckFrame = request.whole()?;
     let Some(consumer) = request.consumer(f.body.consumer_id.get()) else {
         return Ok(Reply::Nothing);
     };
-    let entries = named.iter().map(|e| entry(&consumer, e.seq.get(), e.sub_id.get())).collect();
-    let acked = ShardCommand::Ack(acked(request, &consumer, entries).await?);
+    let entries = smallvec![entry(&consumer, f.body.ack_seq.get(), f.body.sub_id.get())];
+    let acked = ShardCommand::AckTerm(acked(request, &consumer, entries).await?);
     hand_over(&consumer, acked).await
 }
 
@@ -111,10 +123,7 @@ pub(super) async fn answered_batch(request: &Request<'_>) -> Answer {
     let gone = seqs.iter().filter(|seq| (before + 1..low).contains(&seq.get())).count() as u32;
     let entries = seqs.iter().map(|seq| entry(&consumer, seq.get(), UNKNOWN)).collect();
     let acked = acked(request, &consumer, entries).await?;
-    let accepted = match consumer.shard.answered_ack(acked).await.map_err(shard_down)? {
-        true => seqs.len() as u32 - ignored - gone,
-        false => 0,
-    };
+    let accepted = consumer.shard.answered_ack(acked).await.map_err(shard_down)? as u32;
     let cursor = consumer.shard.consumer_cursor(consumer.id).await.map_err(shard_down)?;
     says(cursor, accepted, ignored, gone, ACK_STATUS_OK)
 }

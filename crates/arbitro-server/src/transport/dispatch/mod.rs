@@ -23,7 +23,7 @@ use arbitro_proto::action::Action;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::cold::{ColdBody, MAX_COLD_BODY_BYTES};
 use arbitro_proto::v2::egress::rep_frame::{RepErrFrame, RepOkFrame};
-use arbitro_proto::v2::header::{Header, HEADER_SIZE};
+use arbitro_proto::v2::header::{flag, Header, HEADER_SIZE};
 
 use super::connection::Service;
 use crate::auth::Permission;
@@ -77,6 +77,8 @@ struct Request<'a> {
     behind: &'a [u8],
     /// What the client knows it by.
     seq: u64,
+    /// The client waits for a `RepOk`, also where there is none by default.
+    asks: bool,
 }
 
 /// Where a consumer is.
@@ -144,7 +146,8 @@ pub(super) async fn dispatch(
     let (header, body) = Header::ref_from_prefix(&frame).map_err(|_| Malformed)?;
     let (action, seq) = (Action::from_u16(header.action.get()), header.seq.get());
     tracing::trace!(conn_id = session.id, seq, ?action, "dispatch");
-    let request = Request { session, service, frame: &frame, behind, seq };
+    let asks = header.flags & flag::ACK_REQ != 0;
+    let request = Request { session, service, frame: &frame, behind, seq, asks };
     let answer = match action {
         // Only a message may be as large as a frame.
         Some(action) if body.len() > MAX_COLD_BODY_BYTES && !action.is_publish() => {

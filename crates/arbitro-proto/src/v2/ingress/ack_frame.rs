@@ -8,6 +8,9 @@
 //! ```
 //! (The frame's own `header.seq` is the per-connection ack frame counter.)
 //!
+//! Neither frame is answered unless it is broken. With `flag::ACK_REQ` the
+//! answer is a `RepOk` whose `ref_seq` is how many entries were in flight.
+//!
 //! BATCH_ACK body (fixed 8 B + N × 16 B entries):
 //! ```text
 //!   offset 0:  consumer_id   u32  (4B)

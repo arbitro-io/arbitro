@@ -24,7 +24,9 @@
 //!
 //! - `flags` (offset 2) = **transport** semantics: how the broker routes
 //!   the frame. Set by the publisher's wire layer.
-//!   * bit 0  ACK_REQ        — publisher wants an explicit `RepOk`
+//!   * bit 0  ACK_REQ        — the sender wants an explicit `RepOk`: of a
+//!     publish, or of an `Ack` / `BatchAck`, where it says how many entries
+//!     were in flight
 //!   * bit 1  DUP            — duplicate-resend marker
 //!   * bit 2  PRIORITY_HIGH  — bypass normal queue order
 //!   * bits 3..7 reserved

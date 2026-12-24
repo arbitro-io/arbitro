@@ -7,8 +7,8 @@ use bytes::Bytes;
 use zerocopy::IntoBytes;
 
 use arbitro_proto::action::Action;
-use arbitro_proto::v2::header::{Header, HEADER_SIZE};
-use arbitro_proto::v2::ingress::ack_frame::BatchAckFrame;
+use arbitro_proto::v2::header::{flag, Header, HEADER_SIZE};
+use arbitro_proto::v2::ingress::ack_frame::{AckFrame, BatchAckFrame};
 use arbitro_proto::v2::ingress::ack_state::AckStateReqFrame;
 use arbitro_proto::v2::ingress::hello::{HelloFrame, Role};
 use arbitro_proto::v2::ingress::nack_frame::BatchNackFrame;
@@ -32,6 +32,13 @@ pub(crate) fn encode_auth_v2(token: &[u8]) -> Bytes {
 /// generation.
 pub(crate) fn encode_ack_state_req_v2(seq: u64, consumer_id: u32) -> Bytes {
     let f = AckStateReqFrame::new(seq, consumer_id, 0);
+    Bytes::copy_from_slice(f.as_bytes())
+}
+
+/// The ack of message `acked`, answered with whether it was in flight.
+pub(crate) fn encode_asking_ack_v2(seq: u64, consumer_id: u32, acked: u64, sub_id: u32) -> Bytes {
+    let mut f = AckFrame::new(seq, consumer_id, acked, sub_id);
+    f.header = f.header.with_flags(flag::ACK_REQ);
     Bytes::copy_from_slice(f.as_bytes())
 }
 

@@ -133,6 +133,8 @@ at a time.
 
 ### Fixed — broker
 
+- The answer to an `AckBatch` counted messages as `accepted` that the consumer
+  was never given.
 - A full disk killed the broker (`SIGBUS`). It now refuses the publish with
   `InternalError`, says so in the log once, and takes messages again when there
   is room. On Linux 5.14 or newer.
@@ -292,6 +294,11 @@ at a time.
 - `arbitro-server --healthcheck` asks the broker at `ARBITRO_HEALTH_LISTEN`
   whether it is alive, for a container without a shell.
 - The README says how to back up a broker.
+- **`Message::ack_sync()`** is an ack that waits until the broker has it, and says
+  whether the broker waited for it. The other clients have it too. `ack()` is as it
+  was. On the wire it is an `Ack` or a `BatchAck` with the header flag `ACK_REQ`,
+  which the broker ignored there until now: it answers a `RepOk` with the number of
+  entries that were in flight. An older broker does not answer.
 - `Client::closed()` waits until the client is closed for good.
 - `TlsConfig::root_ca_pem`: the client trusts a certificate authority of your
   own. `TlsConfig` has a `Default`.
