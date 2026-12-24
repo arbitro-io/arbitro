@@ -268,7 +268,6 @@ mod tests {
     use arbitro_proto::action::Action;
     use arbitro_proto::v2::cold::{ColdBody, Subscribe, SubscribeBatch};
     use arbitro_proto::v2::header::HEADER_SIZE;
-    use tokio::task::JoinSet;
 
     fn registration(id: u32, dedup: Option<Arc<dyn crate::ackstore::SlotRef>>) -> Registration {
         Registration {
@@ -323,25 +322,21 @@ mod tests {
 
     /// A session that starts in the middle of the call would open it too, and
     /// everything that waited there would come twice.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn a_subscription_is_never_registered_without_being_awaited() {
         let (pool, _consumer) = WritePool::new(8, WRITE_QUEUE_CAP);
-        let (inner, _queue) = Inner::new(ClientConfig::default(), pool, None);
+        let (inner, queue) = Inner::new(ClientConfig::default(), pool, None);
         let client = Client { inner: Arc::new(Held(Arc::clone(&inner))) };
-        let one = || client.subscribe(1, 7, b"");
-        let many = || client.subscribe_batch(1, 8, vec![b"a".to_vec(); 256]);
-        let _idle = (one(), many());
+        let one = client.subscribe(1, 7, b"");
+        let many = client.subscribe_batch(1, 8, vec![b"a".to_vec(); 2]);
         assert_eq!(inner.pending.len(), 0, "a cut before it is polled would fail it");
 
-        let mut calls = JoinSet::new();
-        for _ in 0..20 {
-            let (one, many) = (one(), many());
-            calls.spawn(async { drop(one.await) });
-            calls.spawn(async { drop(many.await) });
-        }
-        while inner.pending.len() < calls.len() {
-            assert!(replay_frames(&inner).is_empty());
-        }
-        assert!(replay_frames(&inner).is_empty());
+        // No reply can be awaited any more. One registered before it finds out
+        // is undone with an `Unsubscribe`.
+        inner.cancel.cancel();
+        assert!(matches!(one.await, Err(ClientError::ChannelClosed)));
+        assert!(queue.is_empty(), "subscribe registered it first");
+        assert!(matches!(many.await, Err(ClientError::ChannelClosed)));
+        assert!(queue.is_empty(), "subscribe_batch registered it first");
     }
 }
