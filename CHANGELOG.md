@@ -254,6 +254,8 @@ at a time.
   instead of 1.5, has them back 0.03 s after a cut instead of 2.2, and closes
   them in 3 ms instead of 1.8 s.
 - Deleting a stream with 1,000 subscriptions went from 6.5 to 0.24 ms.
+- A consumer with 1,000 subscriptions works off a backlog at 2.4 million messages
+  a second or more, not 0.18, and one with 5,000 at 0.27, not 0.03.
 
 ### Added
 

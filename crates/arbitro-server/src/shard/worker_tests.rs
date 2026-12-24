@@ -195,8 +195,12 @@ fn subscribed(e: &mut ArbitroEngine, ack_wait_ms: u32) -> BindingId {
 }
 
 fn ack_term(w: &mut CommandWorker, conn_id: u64, seq: u64) {
-    w.handle_ack_term(AckCmd {
-        consumer_id: CONSUMER,
+    w.handle_ack_term(ack(conn_id, CONSUMER, seq));
+}
+
+pub(in crate::shard) fn ack(conn_id: u64, consumer_id: ConsumerId, seq: u64) -> AckCmd {
+    AckCmd {
+        consumer_id,
         conn_id,
         entries: smallvec![AckEntry {
             stream_id: STREAM,
@@ -204,7 +208,7 @@ fn ack_term(w: &mut CommandWorker, conn_id: u64, seq: u64) {
             sub_id: 0,
         }],
         room: room(),
-    });
+    }
 }
 
 fn room() -> AckRoom {
@@ -244,12 +248,7 @@ fn a_nacked_message_is_owed_again_and_an_acked_one_is_not() {
     h.nack(std::iter::once(h.seq), 0);
     assert_eq!(h.said(), h.given_again());
     h.give(h.binding, 2);
-    assert!(h.w.handle_ack(AckCmd {
-        consumer_id: CONSUMER,
-        conn_id: HOLDER,
-        entries: smallvec![h.entry(h.seq)],
-        room: room(),
-    }));
+    assert!(h.w.handle_ack(ack(HOLDER, CONSUMER, h.seq)));
     assert_eq!(h.said(), [CREDIT]);
     assert_eq!(h.w.ledger.cursor(Addressee::Consumer(CONSUMER)), h.seq);
 }

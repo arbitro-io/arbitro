@@ -13,15 +13,17 @@ use tokio::sync::mpsc::{channel, Receiver};
 use super::*;
 use crate::shard::place::filters;
 use crate::shard::subscriptions::Asked;
-use crate::shard::worker::tests::test_shard;
+use crate::shard::worker::tests::{ack, test_shard};
 use crate::shard::worker::CommandWorker;
 
 const STREAM: StreamId = StreamId(1);
 
-/// Counts who comes looking and cannot read one message when told so.
+/// Counts who comes looking and what they read, and cannot read one message
+/// when told so.
 #[derive(Clone, Default)]
 struct Watch {
     looks: Arc<AtomicU32>,
+    reads: Arc<AtomicU64>,
     broken: Arc<AtomicU64>,
 }
 
@@ -62,6 +64,7 @@ impl Store for Watched {
     fn for_each(&self, from: u64, to: u64, f: OnEntry<'_>) -> Result<(), StoreError> {
         let good = self.1.broken.load(Ordering::Relaxed).clamp(from, to);
         let up_to = if self.check(from..to).is_err() { good } else { to };
+        self.1.reads.fetch_add(up_to - from, Ordering::Relaxed);
         self.0.for_each(from, up_to, f)?;
         self.check(from..to)
     }
@@ -147,6 +150,16 @@ impl Shard {
     /// On a connection of its own, whose writer has `room` for that many
     /// frames.
     fn subscribe(&mut self, conn: u64, consumer: u32, room: usize) -> Receiver<Bytes> {
+        self.subscribe_to(vec![], conn, consumer, room)
+    }
+
+    fn subscribe_to(
+        &mut self,
+        of: Vec<Vec<u8>>,
+        conn: u64,
+        consumer: u32,
+        room: usize,
+    ) -> Receiver<Bytes> {
         self.subscriptions += 1;
         let (connection_id, consumer_id) = (ConnectionId(conn), ConsumerId(consumer));
         let subscription_id = SubscriptionId(self.subscriptions);
@@ -156,14 +169,14 @@ impl Shard {
             external_id: 1,
             stream_id: STREAM,
             consumer_id,
-            filters: vec![],
+            filters: of.clone(),
         };
         self.w.engine.create_subscription(config).unwrap();
         let asked = Asked {
             connection_id,
             consumer_id,
             subscription_id,
-            filters: filters(vec![]),
+            filters: filters(of),
             origin: 1,
         };
         let (tx, rx) = channel(room);
@@ -172,14 +185,14 @@ impl Shard {
     }
 
     fn publish(&self, count: usize) {
-        self.publish_to(STREAM, count);
+        self.publish_to(STREAM, b"s.a", count);
     }
 
-    fn publish_to(&self, stream: StreamId, count: usize) {
+    fn publish_to(&self, stream: StreamId, subject: &[u8], count: usize) {
         for _ in 0..count {
             let entry = EntryRef {
                 stream_id: stream.raw(),
-                subject: b"s.a",
+                subject,
                 payload: b"p",
                 flags: 0,
                 deliver_at_ms: 0,
@@ -299,6 +312,31 @@ async fn the_store_is_left_alone_when_nobody_can_take_anything() {
     assert_eq!(s.looks(), 0, "its window is full");
 }
 
+/// With thousands of subscriptions behind, reading on for each of them was all
+/// the shard did.
+#[tokio::test]
+async fn whoever_finds_the_window_used_up_reads_nothing() {
+    let mut s = Shard::new(0);
+    s.consumer_in(QueueId(1), 1, 1, AckPolicy::Explicit);
+    let subject = |n: u32| format!("s.{n}").into_bytes();
+    let mut members: Vec<_> =
+        (0..10).map(|n| s.subscribe_to(vec![subject(n)], 1, 1, 100)).collect();
+    (0..10).for_each(|n| s.publish_to(STREAM, &subject(n), 1));
+    s.publish(90);
+    let mut given = Vec::new();
+    for round in 0..10 {
+        while s.turn().await == Next::Again {}
+        // Who is given one reads on to the end, once.
+        let reads = s.watch.reads.swap(0, Ordering::Relaxed);
+        assert!(reads <= 100, "{reads} for one message");
+        given.extend(members.iter_mut().flat_map(got));
+        assert_eq!(given.len(), round + 1, "{given:?}");
+        assert!(s.w.handle_ack(ack(1, ConsumerId(1), given[round])));
+    }
+    given.sort_unstable();
+    assert_eq!(given, (1..=10).collect::<Vec<_>>());
+}
+
 #[tokio::test]
 async fn a_full_window_does_not_hold_up_a_subscription_without_acks() {
     let mut s = Shard::new(0);
@@ -322,7 +360,7 @@ async fn a_group_takes_turns_whatever_is_stored_in_between() {
         .map(|(conn, consumer)| s.subscribe(conn, consumer, 8));
     for between in [0, 1, 2, 3, 5, 1] {
         s.publish(1);
-        s.publish_to(StreamId(2), between);
+        s.publish_to(StreamId(2), b"s.a", between);
         s.turn().await;
     }
     assert_eq!(members.each_mut().map(|m| got(m).len()), [3, 3, 2, 2, 2]);

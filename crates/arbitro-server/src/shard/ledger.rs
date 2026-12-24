@@ -322,10 +322,8 @@ impl Ledger {
 
     fn of(&self, addressee: Addressee) -> impl Iterator<Item = &Place> {
         let siblings = self.by_addressee.get(&addressee);
-        siblings
-            .map_or(&[][..], Siblings::slots)
-            .iter()
-            .filter_map(|&slot| self.slots[slot as usize].as_ref())
+        let slots = siblings.into_iter().flat_map(Siblings::slots);
+        slots.filter_map(|&slot| self.slots[slot as usize].as_ref())
     }
 
     /// Of an addressee's places, every one that admits all that `filters`

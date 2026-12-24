@@ -60,7 +60,8 @@ fn map_stream_config(wire: &proto::config::StreamConfig) -> engine::catalog::Str
 | `shard/drain/cycle.rs` | One cycle: what is owed, who is behind, who is in step | `dispatch`, `arbitro-store` |
 | `shard/drain/dispatch.rs` | Who gets a message | `position`, `writers`, `notices`, `accumulator` |
 | `shard/drain/turns.rs` | Which member of a group is asked first | engine types |
-| `shard/drain/{position,owed}.rs` | Per place, what comes next and what has to be given again | `place` |
+| `shard/drain/{position,owed}.rs` | Per place, what comes next and what has to be given again | `place`, `families` |
+| `shard/drain/families.rs` | The places of one addressee, asked once for all of them | `place`, `siblings` |
 | `shard/accumulator.rs` | Packs one cycle's deliveries into `RepBatch` frames | `arbitro-proto` |
 | `shard/retention.rs` | Drops what a stream may not keep (age, quota, birth seq) and frees the space | `worker`, `arbitro-store` |
 | `shard/idempotency.rs` | Per-shard dedup tracker | `arbitro-engine` |

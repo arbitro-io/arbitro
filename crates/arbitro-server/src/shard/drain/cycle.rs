@@ -9,6 +9,7 @@ use super::position::Walk;
 use super::scene::Scene;
 use super::writers::Writers;
 use crate::shard::drain_events::{DrainEvent, DrainEventConsumer};
+use crate::shard::place::Addressee;
 use crate::shard::router::SharedStore;
 use crate::shard::shared::DrainSnapshot;
 
@@ -35,6 +36,8 @@ pub(in crate::shard) struct Cycle {
     walking: Vec<(u64, u32)>,
     /// Bindings with room for what the place at hand is owed.
     takers: Vec<u32>,
+    /// Whose any place may use `takers`. `None`: only the one they are of.
+    takers_of: Option<Addressee>,
     seqs: Vec<u64>,
     /// Which of several places goes first: another one every cycle.
     turn: usize,
@@ -49,6 +52,7 @@ impl Cycle {
             owing: Vec::new(),
             walking: Vec::new(),
             takers: Vec::new(),
+            takers_of: None,
             seqs: Vec::new(),
             turn: 0,
             cut_short: false,
@@ -60,7 +64,7 @@ impl Cycle {
 
     pub(super) fn sync(&mut self, snap: &DrainSnapshot) {
         let readers = snap.bindings.iter();
-        let readers: Vec<_> = readers.map(|b| (b.place.slot, b.connection_id)).collect();
+        let readers: Vec<_> = readers.map(|b| (b.place.slot, b.group_idx)).collect();
         self.dispatch.positions.sync(&snap.places, &readers);
         self.dispatch.writers.sync(&snap.bindings);
         self.dispatch.caches.clear();
@@ -131,6 +135,7 @@ impl Cycle {
     // ── What is owed ────────────────────────────────────────────────────
 
     fn give_owed(&mut self, scene: Scene<'_>, store: &dyn Store, mut budget: usize) {
+        self.takers_of = None;
         for i in 0..self.owing.len() {
             if budget == 0 || self.is_full() {
                 self.cut_short = true;
@@ -149,7 +154,14 @@ impl Cycle {
         slot: u32,
         budget: usize,
     ) -> usize {
-        self.find_takers(scene, slot);
+        let who = self.dispatch.positions.shares_owed(slot);
+        if who.is_none() || who != self.takers_of {
+            self.find_takers(scene, slot);
+            self.takers_of = who;
+        }
+        if self.takers.is_empty() {
+            return 0;
+        }
         let Dispatch {
             positions, counts, ..
         } = &mut self.dispatch;
@@ -181,7 +193,7 @@ impl Cycle {
             positions, writers, ..
         } = &mut self.dispatch;
         self.takers.clear();
-        let takers = positions.takers(slot);
+        let takers = positions.takers(slot).iter().copied();
         self.takers.extend(takers.filter(|&b| can_take(scene, writers, b)));
     }
 
@@ -222,6 +234,9 @@ impl Cycle {
         let n = self.walking.len();
         for i in 0..n {
             let slot = self.walking[(self.turn % n + i) % n].1;
+            if !self.has_room(scene, slot) {
+                continue;
+            }
             while let Some(at) = self.dispatch.positions.moving(slot).filter(|&at| at < end) {
                 if budget == 0 || self.failed || self.is_full() {
                     self.cut_short |= !self.failed;
@@ -234,6 +249,16 @@ impl Cycle {
                 positions.advance(Walk::From(at), to, &self.walking);
             }
         }
+    }
+
+    /// Those that walked before this one may have used it up. What it would read
+    /// now, it would have to read again.
+    fn has_room(&mut self, scene: Scene<'_>, slot: u32) -> bool {
+        let Dispatch {
+            positions, writers, ..
+        } = &mut self.dispatch;
+        let mut readers = positions.readers(slot).iter();
+        readers.any(|&b| can_take(scene, writers, b))
     }
 
     /// Move the places in step, as long as there are any.

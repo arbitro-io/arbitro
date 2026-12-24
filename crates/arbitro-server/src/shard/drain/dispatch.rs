@@ -183,7 +183,7 @@ impl Dispatch {
         let place = binding.place;
         let has_copy = self.copied[binding.group_idx as usize] == self.entry_no;
         if (has_copy && binding.fire_and_forget)
-            || self.positions.covered(place.slot, msg.seq, msg.subject)
+            || self.positions.covered(place.slot, self.entry_no, msg.seq, msg.subject)
         {
             return;
         }
@@ -219,7 +219,7 @@ impl Dispatch {
         if self.served.contains(&queue) {
             return;
         }
-        if self.positions.covered(slot, msg.seq, msg.subject) {
+        if self.positions.covered(slot, self.entry_no, msg.seq, msg.subject) {
             self.served.push(queue);
             return;
         }
@@ -302,8 +302,7 @@ impl Dispatch {
         }
         let own = self.positions.at(binding.place.slot);
         let queue = binding.queue_id != QueueId(0);
-        own.def.addressee == self.positions.at(slot).def.addressee
-            && self.positions.shares_owed(slot)
+        self.positions.shares_owed(slot) == Some(own.def.addressee)
             // Of what came after it joined, a subscription had its own copy.
             && (queue || (own.def.acks && seq < own.def.joined))
     }

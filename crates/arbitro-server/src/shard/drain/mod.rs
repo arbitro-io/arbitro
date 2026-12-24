@@ -6,6 +6,7 @@
 //! over two rings, one each way.
 //!
 //! * `position` — where every place stands, and which can move.
+//! * `families` — the places of one addressee, seen as one.
 //! * `owed` — what a place passed and still has to give.
 //! * `cycle` — one pass: what is owed, who is behind, who is in step.
 //! * `dispatch` — one message: who gets it, who waits for it.
@@ -18,6 +19,7 @@
 
 mod cycle;
 mod dispatch;
+mod families;
 mod notices;
 mod owed;
 mod payload;

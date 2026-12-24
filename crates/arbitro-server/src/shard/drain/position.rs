@@ -7,8 +7,7 @@
 
 use std::collections::HashMap;
 
-use arbitro_engine_v2::types::ConnectionId;
-
+use super::families::Families;
 use super::owed::{Owed, Wait};
 use crate::shard::place::{admits, Addressee, PlaceDef, PlaceId};
 
@@ -28,10 +27,9 @@ pub(in crate::shard) struct Position {
     pub owed: Owed,
     /// First seq it has not passed. `None`: in step.
     next: Option<u64>,
-    family: u32,
-    /// Socket of its only reader, when another place of the same consumer is
-    /// read over it too. What that socket was sent, both have seen.
-    shared_socket: Option<ConnectionId>,
+    /// Line of its only reader, when another place of the same consumer is
+    /// read over it too. What was sent over it, both have seen.
+    shared_line: Option<u32>,
     /// It has room and something to read this cycle.
     moving: bool,
     listed: bool,
@@ -46,17 +44,21 @@ impl Position {
             def,
             readers: Vec::new(),
             owed,
-            family: 0,
-            shared_socket: None,
+            shared_line: None,
             moving: false,
             listed: false,
         }
     }
 
-    /// Does no other place of the consumer read over the same socket?
+    /// Does no other place of the consumer read over the same line?
     #[inline]
     pub fn is_alone(&self) -> bool {
-        self.shared_socket.is_none()
+        self.shared_line.is_none()
+    }
+
+    #[inline]
+    fn passed(&self, seq: u64, tail: u64) -> bool {
+        self.next.unwrap_or(tail) > seq
     }
 }
 
@@ -70,62 +72,58 @@ pub(in crate::shard) struct Positions {
     in_step: usize,
     /// Places not in step, or owed something, that somebody reads for.
     listed: Vec<u32>,
-    /// Slots by addressee.
-    families: Vec<Vec<u32>>,
+    families: Families,
 }
 
 impl Positions {
     // ── Which places there are ──────────────────────────────────────────
 
-    /// Take over a new snapshot. `readers`: slot and socket of each binding.
-    pub fn sync(&mut self, defs: &[PlaceDef], readers: &[(u32, ConnectionId)]) {
+    /// Take over a new snapshot. `readers`: slot and line of each binding. A
+    /// line is one consumer on one connection.
+    pub fn sync(&mut self, defs: &[PlaceDef], readers: &[(u32, u32)]) {
         let slots = defs.iter().map(|d| d.id.slot as usize + 1).max();
         let mut before = std::mem::take(&mut self.slots);
-        before.resize_with(slots.unwrap_or(0).max(before.len()), || None);
         self.slots.resize_with(slots.unwrap_or(0), || None);
         for def in defs {
             let slot = def.id.slot as usize;
-            let kept = before[slot].take().filter(|p| p.def.id == def.id);
-            self.slots[slot] = Some(kept.unwrap_or_else(|| Position::new(def.clone())));
+            let same = before.get_mut(slot).and_then(|p| p.take_if(|p| p.def.id == def.id));
+            self.slots[slot] = same;
+        }
+        // Before the new ones: one of them may have its slot.
+        before.iter().flatten().for_each(|gone| self.families.remove(&gone.def));
+        for def in defs {
+            let position = &mut self.slots[def.id.slot as usize];
+            if position.is_none() {
+                self.families.add(def);
+                *position = Some(Position::new(def.clone()));
+            }
         }
         self.count = defs.len();
         self.seat(readers);
-        self.group(defs);
         self.list();
     }
 
-    fn seat(&mut self, readers: &[(u32, ConnectionId)]) {
+    fn seat(&mut self, readers: &[(u32, u32)]) {
         for p in self.slots.iter_mut().flatten() {
             p.readers.clear();
-            p.shared_socket = None;
+            p.shared_line = None;
         }
-        let mut sockets = HashMap::<_, u32, foldhash::fast::FixedState>::default();
-        for (binding, &(slot, socket)) in readers.iter().enumerate() {
+        self.families.forget_lines();
+        let mut lines = HashMap::<u32, u32, foldhash::fast::FixedState>::default();
+        for (binding, &(slot, line)) in readers.iter().enumerate() {
             let Some(Some(p)) = self.slots.get_mut(slot as usize) else {
                 continue;
             };
             p.readers.push(binding as u32);
-            if matches!(p.def.addressee, Addressee::Queue(_)) {
-                continue;
-            }
-            let first = *sockets.entry((p.def.addressee, socket)).or_insert(slot);
-            if first != slot {
-                self.at_mut(first).shared_socket = Some(socket);
-                self.at_mut(slot).shared_socket = Some(socket);
-            }
-        }
-    }
-
-    fn group(&mut self, defs: &[PlaceDef]) {
-        let mut families = HashMap::<_, u32, foldhash::fast::FixedState>::default();
-        self.families.clear();
-        for def in defs {
-            let family = *families.entry(def.addressee).or_insert_with(|| {
-                self.families.push(Vec::new());
-                self.families.len() as u32 - 1
+            let who = p.def.addressee;
+            let first = *lines.entry(line).or_insert_with(|| {
+                self.families.add_line(who, binding as u32);
+                slot
             });
-            self.families[family as usize].push(def.id.slot);
-            self.at_mut(def.id.slot).family = family;
+            if first != slot && matches!(who, Addressee::Consumer(_)) {
+                self.at_mut(first).shared_line = Some(line);
+                self.at_mut(slot).shared_line = Some(line);
+            }
         }
     }
 
@@ -139,8 +137,7 @@ impl Positions {
                 continue;
             };
             let read = !p.readers.is_empty();
-            let mut family = self.families[p.family as usize].iter();
-            let heirs = !p.owed.is_empty() && family.any(|&k| !self.at(k).readers.is_empty());
+            let heirs = !p.owed.is_empty() && !self.families.lines(p.def.addressee).is_empty();
             let tail = self.tail;
             let p = self.at_mut(slot);
             if !read {
@@ -186,9 +183,11 @@ impl Positions {
 
     /// Is there a place that could move, if the bindings `reads` says could?
     pub fn can_move(&self, reads: impl Fn(u32) -> bool) -> bool {
+        let mut asked = None;
         let open = |&slot: &u32| {
-            let mut family = self.families[self.at(slot).family as usize].iter();
-            family.any(|&k| self.at(k).readers.iter().any(|&b| reads(b)))
+            let who = self.at(slot).def.addressee;
+            // Those of one addressee mostly come in a row.
+            asked.replace(who) != Some(who) && self.families.lines(who).iter().any(|&b| reads(b))
         };
         self.in_step > 0 || self.listed.iter().any(open)
     }
@@ -204,10 +203,16 @@ impl Positions {
         walking: &mut Vec<(u64, u32)>,
     ) {
         let mut listed = std::mem::take(&mut self.listed);
+        let mut full = None;
         listed.retain(|&slot| {
             let p = self.at(slot);
-            if p.owed.is_due() && self.takers(slot).any(&mut has_room) {
-                owing.push(slot);
+            // Those of one addressee mostly come in a row, and share the takers.
+            let who = self.shares_owed(slot);
+            if p.owed.is_due() && (who.is_none() || who != full) {
+                match self.takers(slot).iter().any(|&b| has_room(b)) {
+                    true => owing.push(slot),
+                    false => full = who,
+                }
             }
             let next = p.next.filter(|&next| next < end);
             let next = next.filter(|_| p.readers.iter().any(|&b| has_room(b)));
@@ -316,29 +321,21 @@ impl Positions {
         self.slots[slot as usize].as_mut().expect("a slot of this snapshot")
     }
 
-    fn kin(&self, slot: u32) -> impl Iterator<Item = u32> + '_ {
-        let family = &self.families[self.at(slot).family as usize];
-        family.iter().copied().filter(move |&k| k != slot)
-    }
-
-    #[inline]
-    fn passed(&self, slot: u32, seq: u64) -> bool {
-        self.at(slot).next.unwrap_or(self.tail) > seq
-    }
-
-    /// Did another place see to `seq`, so that this one steps over it?
+    /// Did another place see to `seq`, so that this one steps over it? `pass`
+    /// tells one look at a message from the next.
     ///
     /// In a group, whichever got there first did. A fanout subscription has a
     /// copy of its own coming, except of what was there before it joined, and
     /// of what its socket was sent for a sibling: the client hands that to both.
     #[inline]
-    pub fn covered(&self, slot: u32, seq: u64, subject: &[u8]) -> bool {
+    pub fn covered(&mut self, slot: u32, pass: u64, seq: u64, subject: &[u8]) -> bool {
         // All in step: none was here before.
-        self.in_step < self.count && self.seen_by_kin(slot, seq, subject)
+        self.in_step < self.count && self.seen_by_kin(slot, pass, seq, subject)
     }
 
-    fn seen_by_kin(&self, slot: u32, seq: u64, subject: &[u8]) -> bool {
+    fn seen_by_kin(&mut self, slot: u32, pass: u64, seq: u64, subject: &[u8]) -> bool {
         let p = self.at(slot);
+        debug_assert!(!p.passed(seq, self.tail), "it would count as its own kin");
         let missed = seq < p.def.joined;
         let anyone = match p.def.addressee {
             Addressee::Queue(_) => true,
@@ -347,28 +344,41 @@ impl Positions {
         if !anyone && (p.is_alone() || missed) {
             return false;
         }
-        self.kin(slot).any(|k| {
-            let kin = self.at(k);
-            self.passed(k, seq)
-                && kin.def.origin <= seq
-                && (anyone || kin.shared_socket == p.shared_socket)
-                && admits(&kin.def.filters, subject)
-        })
+        let (who, line) = (p.def.addressee, p.shared_line);
+        let (slots, tail) = (&self.slots, self.tail);
+        let kin = |k: u32| slots[k as usize].as_ref();
+        // Nobody moves past it before the next pass: one answer does for all.
+        let saw = |p: &Position| {
+            p.passed(seq, tail) && p.def.origin <= seq && admits(&p.def.filters, subject)
+        };
+        let seen = self.families.seen(who, pass, subject, |k| kin(k).is_some_and(saw));
+        match anyone {
+            true => !seen.is_empty(),
+            false => seen.iter().any(|&k| kin(k).is_some_and(|p| p.shared_line == line)),
+        }
     }
 
-    /// Can another place of the addressee take what this one is owed? A member
-    /// of a group can always; for a consumer, only when nobody reads this one.
-    pub fn shares_owed(&self, slot: u32) -> bool {
+    /// Its addressee, if another place of it can take what this one is owed. A
+    /// member of a group can always; for a consumer, only when nobody reads
+    /// this one.
+    pub fn shares_owed(&self, slot: u32) -> Option<Addressee> {
         let p = self.at(slot);
-        matches!(p.def.addressee, Addressee::Queue(_)) || p.readers.is_empty()
+        let shares = matches!(p.def.addressee, Addressee::Queue(_)) || p.readers.is_empty();
+        shares.then_some(p.def.addressee)
     }
 
-    /// The bindings that may be given what this place is owed.
-    pub fn takers(&self, slot: u32) -> impl Iterator<Item = u32> + '_ {
-        let shared = self.shares_owed(slot);
-        let kin = self.kin(slot).filter(move |_| shared);
-        let places = std::iter::once(slot).chain(kin);
-        places.flat_map(|k| self.at(k).readers.iter().copied())
+    /// Of the bindings that may be given what this place is owed, one for each
+    /// line.
+    pub fn takers(&self, slot: u32) -> &[u32] {
+        match self.shares_owed(slot) {
+            Some(who) => self.families.lines(who),
+            None => self.readers(slot),
+        }
+    }
+
+    #[inline]
+    pub fn readers(&self, slot: u32) -> &[u32] {
+        &self.at(slot).readers
     }
 
     /// Step over `seq` and give it later. `false`: too many already.
