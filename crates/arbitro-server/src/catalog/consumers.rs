@@ -217,7 +217,9 @@ fn limits(asked: &CreateConsumer) -> Vec<(Vec<u8>, u32)> {
     if ack_policy(asked) == AckPolicy::None {
         return Vec::new();
     }
-    asked.subject_limits.iter().map(|s| (s.pattern.clone(), s.limit)).collect()
+    // `0` is no limit, as for `max_inflight`.
+    let limits = asked.subject_limits.iter().filter(|s| s.limit != 0);
+    limits.map(|s| (s.pattern.clone(), s.limit)).collect()
 }
 
 /// After a refusal: back to what is written down.

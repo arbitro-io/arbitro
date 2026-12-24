@@ -122,8 +122,8 @@ impl<'a> ConsumerBuilder<'a> {
 
     /// How many messages of each subject that matches `pattern` may be
     /// delivered and not acked. With `notif.user.>` and `1`, a thousand users
-    /// may have one each. Can be called again for other patterns. Only with
-    /// [`AckPolicy::Explicit`].
+    /// may have one each. `0` is no limit. Can be called again for other
+    /// patterns. Only with [`AckPolicy::Explicit`].
     pub fn max_subject_inflight(mut self, pattern: &'a [u8], limit: u32) -> Self {
         self.subject_limits.push(SubjectLimit { pattern, limit });
         self

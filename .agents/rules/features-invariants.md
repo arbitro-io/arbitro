@@ -24,7 +24,7 @@ it. Messages are told apart by `created_at_seq`, the stream's birth seq.
    - *Invariant*: All members must share the same `group` and `stream_id`.
    - *Invariant*: Asked first is the one after the last that took a message (`drain/turns.rs`), never one picked by `seq`: the whole shard counts on with that.
 3. **`max_subject_inflight`**: Caps outstanding deliveries per `(consumer, subject)`.
-   - *Invariant*: Only with `AckPolicy::Explicit`. With `None` nothing would free a full subject, so `catalog/consumers.rs` drops the limits.
+   - *Invariant*: Only with `AckPolicy::Explicit`. With `None` nothing would free a full subject, so `catalog/consumers.rs` drops the limits. It drops one of `0` too: that is no limit.
    - *Invariant*: Set at creation. Creating the consumer again with another configuration is `InvalidConsumerConfig`, and the old one stays.
 4. **`max_inflight`**: Total outstanding pendings per `ConsumerId`.
    - *Invariant*: Only with `AckPolicy::Explicit`. `0` on the wire is no limit, `u32::MAX` in the engine.

@@ -41,10 +41,8 @@ pub struct ConsumerConfig {
     pub max_inflight: u32,
     /// Ack deadline in milliseconds. 0 = no timeout (no wheel entry).
     pub ack_wait_ms: u32,
-    /// Maximum nack count before a message is moved to the DLQ stream.
-    /// 0 = DLQ disabled (default). Messages nacked more than `max_nack`
-    /// times are published to `{stream_name}.dlq` and acked from the
-    /// original stream.
+    /// Refused more often than this, a message is delivered again with a
+    /// warning: there are no dead letters yet. 0 = no warning.
     pub max_nack: u32,
     /// Subject filter declared at consumer-creation time. Empty = no
     /// filter (the consumer accepts whatever its subscriptions accept).

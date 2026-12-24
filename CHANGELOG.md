@@ -161,6 +161,8 @@ at a time.
 - `max_subject_inflight` held back every consumer of the stream, not only the
   one that asked for it, and stayed when that one was deleted. It is now of its
   consumer alone, also inside a queue group.
+- A `max_subject_inflight` of `0` stopped the subject for good, and nothing said
+  so. It is no limit, like every other `0`.
 - A subscriber of one literal subject got nothing when somebody else was
   subscribed to another one with the same 32-bit hash.
 - The broker kept about 85 bytes for every connection that had ever subscribed.

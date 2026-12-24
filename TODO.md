@@ -10,7 +10,7 @@ text is in the history: `git show c926925:TODO.md`.
 
 | Item | Today | What it takes |
 |------|-------|---------------|
-| Dead letters in the broker | Past `max_nack` a message is delivered again, with a warning in the log. Workflows and services of the client have their own dead letters | A stream to send them to, named by the consumer: a field on the wire, so all clients |
+| Dead letters in the broker | Past `max_nack` a message is delivered again, with a warning in the log. A service of the client handles a request that fails again every 250 ms, for up to an hour, and who asked gets a timeout. Only workflows have dead letters | A stream to send them to, named by the consumer: a field on the wire, so all clients |
 | `RetentionPolicy::Interest` | Accepted, with a warning in the log. The stream keeps its messages as with `Limits` | To know, for each message, whether every consumer whose filter admits it has finished it |
 | Replicated messages | A cluster agrees on streams and consumers. Each message stays on the node that took it | Log shipping per stream, and one leader per stream |
 | FEAT-13: client certificates | `TlsConfig::root_ca_pem` trusts a private CA. The client cannot show a certificate of its own | A certificate and a key in `TlsConfig`, and a CA for clients in the broker |

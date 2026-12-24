@@ -47,6 +47,7 @@ loopback are not a network. The difference counts, not the number.
 | Joining writes in the client only | 0.42M msg/s, where 1.23M was: the broker still answered one by one |
 | A ring between the connections and a shard | One more hop: about 80 ns, for a lock that takes 30 when it is free |
 | Mirrors of the engine's counters | They save less than a nanosecond (the bench is `crates/arbitro-engine/benches/catalog.rs`) |
+| Storing a message with a `msg_id` without the copy that puts the id in front | The copy takes 4 ns with 64 B and 46 ns with 4 KB, 3 to 4% of storing it. Without it, every message would have to carry its parts |
 | A segment full of zeros before it is used, or a sync of only what is new, with `fsync = every` | 1.1 ms for each sync in all cases: it is the disk |
 
 ## Rejected without a measurement
