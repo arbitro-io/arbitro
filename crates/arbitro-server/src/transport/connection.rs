@@ -294,7 +294,7 @@ impl<'a> Connection<'a> {
 
     async fn handle(&mut self, frame: Bytes) -> Result<(), End> {
         let session = self.peer.session;
-        let done = dispatch(session, frame, self.service, &mut self.scratch).await;
+        let done = dispatch(session, frame, &self.buf, self.service, &mut self.scratch).await;
         let Ok(answer) = done else {
             tracing::warn!(conn_id = session.id, "malformed frame, dropping connection");
             return Err(End::Closed);

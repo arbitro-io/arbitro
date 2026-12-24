@@ -36,6 +36,7 @@ loopback are not a network. The difference counts, not the number.
 | After a reconnect a client asks for its subscriptions in batches | 5,000 are back after 2.2 s in Rust, 2.3 s in Go, 2.7 s in TypeScript | 0.03, 0.02, 0.04 s |
 | What the drain wants to know of all the subscriptions of a consumer it asks once, and one that finds the window used up reads nothing | A backlog of 200,000 for one consumer: 0.18M msg/s with 1,000 subscriptions, 0.03M with 5,000 | 2.4 to 2.9M, 0.27 to 0.31M |
 | | The same with acks and a window of 1,000: 0.15M, 0.04 to 0.07M | 0.6 to 0.7M, 0.27M |
+| An `Unsubscribe` takes those right behind it along, with one copy for the drain | 5,000 closed one by one: 1.9 s, two cores busy, and the others waited up to 79 ms for the shard | 11 ms, 8 ms |
 
 ## Tried and left out
 
@@ -64,7 +65,7 @@ loopback are not a network. The difference counts, not the number.
 
 | What | What is known |
 |---|---|
-| Every change of the catalog copies the match tables of its shard | A subscribe takes 0.5 ms with 900 streams, 0.7 ms with 1,000 subscriptions on one. It is not on the way of a message, and a batch makes one copy. But there is no batch to close them: 5,000 closed one by one take 2 s |
+| Every change of the catalog copies the match tables of its shard | A subscribe takes 0.5 ms with 900 streams, 0.7 ms with 1,000 subscriptions on one. It is not on the way of a message, and many opened or closed at once make one copy. A client that waits for each answer pays for each |
 | A backlog for one consumer with many subscriptions | 5M msg/s with one, 0.3M with 5,000: the broker takes 4 µs for each message. What of, nobody has looked at |
 | `fsync = every` with single publishes | Each waits for a sync of its own, about 1.3 ms. Those of several connections could share one |
 | A page of the journal the first time it is written | About 1.5 µs of the kernel's for each 4 KB: most of the 1.65 µs that a message of 4 KB takes. Pages made ready by another thread would be written to the disk twice; `write` instead of a mapping was not tried |

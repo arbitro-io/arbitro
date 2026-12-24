@@ -1,6 +1,7 @@
 //! Connections and what they are subscribed to.
 
 use arbitro_common::{progress, Progress};
+use arbitro_engine_v2::catalog::Binding;
 use arbitro_engine_v2::types::*;
 use bytes::Bytes;
 use tokio::sync::mpsc;
@@ -114,19 +115,26 @@ impl CommandWorker {
     }
 
     pub(super) fn handle_unsubscribe(&mut self, cmd: UnsubscribeCmd) {
-        let ends = |b: &&ActiveBinding| {
-            b.consumer_id == cmd.consumer_id
-                && b.connection_id == cmd.connection_id
-                && cmd.only.is_none_or(|id| b.subscription_id == id)
-        };
-        let ending: Vec<_> = self.bindings.iter().filter(ends).map(|b| b.binding_id).collect();
+        // What they were given and never acked has to be known to be given again.
         self.drain_notifications();
-        for binding in ending {
-            let events = self.engine.unsubscribe(binding);
-            self.apply(&events, After::GiveAgain);
+        let catalog = &self.engine.ctx().catalog;
+        let mut ending = Vec::with_capacity(cmd.ending.len());
+        for Ending { consumer_id, only } in cmd.ending {
+            let one = only.and_then(|id| catalog.binding_id_of(id));
+            let of = match only {
+                Some(_) => one.as_slice(),
+                None => catalog.bindings_for_consumer(consumer_id),
+            };
+            let ends = |b: &Binding| {
+                b.connection_id == cmd.connection_id && b.consumer_id == consumer_id
+            };
+            ending.extend(of.iter().filter(|&&id| catalog.binding(id).is_some_and(ends)));
         }
+        let events = self.engine.unsubscribe(&ending);
+        self.apply(&events, After::GiveAgain);
+        // Once for all of them, as in `handle_subscribe`.
         self.tell_drain();
-        let _ = cmd.reply.send(true);
+        let _ = cmd.reply.send(());
     }
 
     pub(super) fn handle_open_connection(&mut self, cmd: OpenConnectionCmd) {
@@ -194,7 +202,7 @@ mod tests {
 
     /// One for each subscription made a batch of them take time by the square.
     #[tokio::test]
-    async fn a_batch_makes_one_snapshot_and_it_has_every_subscription() {
+    async fn a_batch_makes_one_snapshot_and_ends_only_its_own() {
         let (mut w, _events) = test_worker();
         let stream = StreamConfig { id: StreamId(1), name: b"s".to_vec() };
         w.engine.create_stream(stream).unwrap();
@@ -224,5 +232,21 @@ mod tests {
         w.handle_subscribe(SubscribeCmd { connection_id, entries, reply });
         assert_eq!(answer.await.unwrap(), [true, false, true]);
         assert_eq!(w.snapshot.load().bindings.len(), 3);
+
+        let end = |w: &mut CommandWorker, conn, ending: Vec<Ending>| {
+            let (reply, _) = oneshot::channel();
+            w.handle_unsubscribe(UnsubscribeCmd { connection_id: conn, ending, reply });
+            let left = w.snapshot.load().bindings.iter().map(|b| b.subscription_id.0).collect();
+            (left, w.bindings.len())
+        };
+        let of = |consumer, only: Option<u32>| Ending {
+            consumer_id: ConsumerId(consumer),
+            only: only.map(SubscriptionId),
+        };
+        let stranger = ConnectionId(connection_id.0 + 1);
+        assert_eq!(end(&mut w, stranger, vec![of(1, Some(1)), of(1, None)]), (vec![1, 2, 4], 3));
+        let some = vec![of(1, Some(4)), of(1, Some(4)), of(9, Some(2)), of(1, Some(1))];
+        assert_eq!(end(&mut w, connection_id, some), (vec![2], 1));
+        assert_eq!(end(&mut w, connection_id, vec![of(1, None)]), (vec![], 0));
     }
 }

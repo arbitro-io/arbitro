@@ -65,14 +65,12 @@ impl ShardHandle {
     pub async fn unsubscribe(
         &self,
         connection_id: ConnectionId,
-        consumer_id: ConsumerId,
-        only: Option<SubscriptionId>,
-    ) -> Result<bool, SendError> {
+        ending: Vec<Ending>,
+    ) -> Result<(), SendError> {
         let (tx, rx) = oneshot::channel();
         self.send(ShardCommand::Unsubscribe(UnsubscribeCmd {
             connection_id,
-            consumer_id,
-            only,
+            ending,
             reply: tx,
         }))
         .await?;

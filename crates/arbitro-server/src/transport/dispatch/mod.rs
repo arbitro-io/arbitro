@@ -73,6 +73,8 @@ struct Request<'a> {
     service: &'a Service,
     /// All of it, with its header.
     frame: &'a Bytes,
+    /// What was read behind it. Its turn comes later.
+    behind: &'a [u8],
     /// What the client knows it by.
     seq: u64,
 }
@@ -135,13 +137,14 @@ fn shard_down(_: SendError) -> ErrorCode {
 pub(super) async fn dispatch(
     session: &Session,
     frame: Bytes,
+    behind: &[u8],
     service: &Service,
     scratch: &mut Scratch,
 ) -> Result<Option<Bytes>, Malformed> {
     let (header, body) = Header::ref_from_prefix(&frame).map_err(|_| Malformed)?;
     let (action, seq) = (Action::from_u16(header.action.get()), header.seq.get());
     tracing::trace!(conn_id = session.id, seq, ?action, "dispatch");
-    let request = Request { session, service, frame: &frame, seq };
+    let request = Request { session, service, frame: &frame, behind, seq };
     let answer = match action {
         // Only a message may be as large as a frame.
         Some(action) if body.len() > MAX_COLD_BODY_BYTES && !action.is_publish() => {

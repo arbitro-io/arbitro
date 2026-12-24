@@ -183,7 +183,7 @@ fn teardown(c: &mut Criterion) {
                 || build(consumers, subs, pendings),
                 |mut w| {
                     for &id in &w.bindings {
-                        let _ = black_box(w.engine.unsubscribe(id));
+                        let _ = black_box(w.engine.unsubscribe(&[id]));
                     }
                 },
                 criterion::BatchSize::LargeInput,

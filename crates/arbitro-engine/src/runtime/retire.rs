@@ -37,16 +37,21 @@ pub fn retire_binding(ctx: &mut EngineContext, binding_id: BindingId, events: &m
     }
 }
 
+/// Retire each of `ids`. One that is gone already is skipped.
+pub fn retire_bindings(ctx: &mut EngineContext, ids: &[BindingId], events: &mut DeltaEvents) {
+    for &id in ids {
+        retire_binding(ctx, id, events);
+    }
+}
+
 /// Retire all bindings for a stream.
 pub fn retire_bindings_for_stream(
     ctx: &mut EngineContext,
     stream_id: crate::types::StreamId,
     events: &mut DeltaEvents,
 ) {
-    let binding_ids: Vec<_> = ctx.catalog.bindings_for_stream(stream_id).to_vec();
-    for bid in binding_ids {
-        retire_binding(ctx, bid, events);
-    }
+    let ids = ctx.catalog.bindings_for_stream(stream_id).to_vec();
+    retire_bindings(ctx, &ids, events);
 }
 
 /// Retire all bindings for a consumer.
@@ -55,10 +60,8 @@ pub fn retire_bindings_for_consumer(
     consumer_id: crate::types::ConsumerId,
     events: &mut DeltaEvents,
 ) {
-    let binding_ids: Vec<_> = ctx.catalog.bindings_for_consumer(consumer_id).to_vec();
-    for bid in binding_ids {
-        retire_binding(ctx, bid, events);
-    }
+    let ids = ctx.catalog.bindings_for_consumer(consumer_id).to_vec();
+    retire_bindings(ctx, &ids, events);
 }
 
 /// Retire all bindings for a connection.
@@ -67,8 +70,6 @@ pub fn retire_bindings_for_connection(
     connection_id: crate::types::ConnectionId,
     events: &mut DeltaEvents,
 ) {
-    let binding_ids: Vec<_> = ctx.catalog.bindings_for_connection(connection_id).to_vec();
-    for bid in binding_ids {
-        retire_binding(ctx, bid, events);
-    }
+    let ids = ctx.catalog.bindings_for_connection(connection_id).to_vec();
+    retire_bindings(ctx, &ids, events);
 }

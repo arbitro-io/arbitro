@@ -240,10 +240,10 @@ impl ArbitroEngine {
         (result, events)
     }
 
-    /// Unsubscribe: retire a binding.
-    pub fn unsubscribe(&mut self, binding_id: BindingId) -> DeltaEvents {
+    /// Unsubscribe: retire these bindings. One that is gone is skipped.
+    pub fn unsubscribe(&mut self, bindings: &[BindingId]) -> DeltaEvents {
         let mut events = DeltaEvents::default();
-        runtime::retire::retire_binding(&mut self.ctx, binding_id, &mut events);
+        runtime::retire::retire_bindings(&mut self.ctx, bindings, &mut events);
         events
     }
 
@@ -430,7 +430,7 @@ mod engine_tests {
         assert_eq!(engine.consumer_inflight(ConsumerId(1)), 0);
 
         // Unsubscribe.
-        let events = engine.unsubscribe(binding_id);
+        let events = engine.unsubscribe(&[binding_id, binding_id]);
         assert!(!engine.has_any_demand());
         assert_eq!(events.bindings_retired.len(), 1);
         assert_eq!(events.demand_became_idle.len(), 1);
@@ -542,7 +542,7 @@ mod engine_tests {
         assert_eq!(entries(&engine), 0);
 
         let (mut engine, binding) = one_in_flight();
-        let _ = engine.unsubscribe(binding);
+        let _ = engine.unsubscribe(&[binding]);
         assert_eq!(entries(&engine), 0);
         assert!(engine.ctx().catalog.subscriptions_for_consumer(ConsumerId(1)).is_empty());
     }

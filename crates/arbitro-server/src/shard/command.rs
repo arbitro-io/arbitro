@@ -113,15 +113,18 @@ pub struct SubscribeEntry {
     pub start_seq: u64,
 }
 
-/// Unsubscribe: retire bindings for this subscription.
+/// Close subscriptions of a connection. A single one is a list of one.
 pub struct UnsubscribeCmd {
-    /// Only this connection's bindings are retired; other connections on
-    /// the same consumer keep theirs.
+    /// Only its own end; other connections on the same consumer keep theirs.
     pub connection_id: ConnectionId,
+    pub ending: Vec<Ending>,
+    pub reply: oneshot::Sender<()>,
+}
+
+pub struct Ending {
     pub consumer_id: ConsumerId,
-    /// The one subscription to retire; `None` retires all of the consumer's.
+    /// The one subscription that ends; `None` = all of the consumer's.
     pub only: Option<SubscriptionId>,
-    pub reply: oneshot::Sender<bool>,
 }
 
 // ── Stream management ───────────────────────────────────────────────────────

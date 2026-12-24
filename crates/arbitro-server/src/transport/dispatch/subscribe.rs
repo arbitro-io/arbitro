@@ -4,16 +4,19 @@ use std::collections::BTreeMap;
 
 use arbitro_engine_v2::catalog::SubscriptionConfig;
 use arbitro_engine_v2::types::{ConnectionId, QueueId};
+use arbitro_proto::action::Action;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::cold::{
     ColdBody, RepSubscribeBatch, Subscribe, SubscribeBatch, SubscribeReject, Unsubscribe,
-    MAX_FILTERS_PER_SUBSCRIPTION, MAX_SUBSCRIBE_BATCH,
+    MAX_COLD_BODY_BYTES, MAX_FILTERS_PER_SUBSCRIPTION, MAX_SUBSCRIBE_BATCH,
 };
+use arbitro_proto::v2::header::Header;
 use arbitro_proto::validate::validate_subject;
+use zerocopy::FromBytes;
 
-use super::{shard_down, Answer, Reply, Request};
+use super::{shard_down, Answer, Consumer, Reply, Request};
 use crate::catalog::rules::{subscription_rules, Violation};
-use crate::shard::command::SubscribeEntry;
+use crate::shard::command::{Ending, SubscribeEntry};
 use crate::shard::ShardHandle;
 
 /// In an answer, beside the id of the consumer: every connection of it gets
@@ -174,20 +177,71 @@ fn prepare<'a>(request: &Request<'a>, asked: Subscribe) -> Result<Ready<'a>, Err
 pub(super) async fn unsubscribe(request: &Request<'_>) -> Answer {
     let asked: Unsubscribe = request.cold(ErrorCode::BufferTooShort)?;
     let (names, conn_id) = (request.names(), request.session.id);
-    let consumer = request.consumer(asked.consumer_id).ok_or(ErrorCode::ConsumerNotFound)?;
-    let only = match asked.subscription_id {
-        None => None,
-        Some(id) => match names.subscription_for(conn_id, id) {
-            Some(id) => Some(id),
-            // It never opened that one: there is nothing to close.
-            None => return Ok(Reply::Done(request.seq)),
-        },
+    let Consumer { id: consumer_id, shard, .. } =
+        request.consumer(asked.consumer_id).ok_or(ErrorCode::ConsumerNotFound)?;
+    let Some(asked) = asked.subscription_id else {
+        let all = vec![Ending { consumer_id, only: None }];
+        shard.unsubscribe(ConnectionId(conn_id), all).await.map_err(shard_down)?;
+        names.drop_consumer_subscriptions(conn_id, consumer_id);
+        return Ok(Reply::Done(request.seq));
     };
-    let closed = consumer.shard.unsubscribe(ConnectionId(conn_id), consumer.id, only).await;
-    closed.map_err(shard_down)?;
-    match asked.subscription_id {
-        Some(id) => names.forget_subscription(conn_id, id),
-        None => names.drop_consumer_subscriptions(conn_id, consumer.id),
+    // It never opened that one, or one ahead of it took it along.
+    let Some(id) = names.subscription_for(conn_id, asked) else {
+        return Ok(Reply::Done(request.seq));
+    };
+    let mut closed = vec![asked];
+    let mut ending = vec![Ending { consumer_id, only: Some(id) }];
+    // The shard copies its match tables for each command, not for each of them.
+    for (consumer, asked) in closed_next(request.behind) {
+        let next = request.consumer(consumer).filter(|c| c.shard.shard_id() == shard.shard_id());
+        if let (Some(next), Some(id)) = (next, names.subscription_for(conn_id, asked)) {
+            closed.push(asked);
+            ending.push(Ending { consumer_id: next.id, only: Some(id) });
+        }
     }
+    shard.unsubscribe(ConnectionId(conn_id), ending).await.map_err(shard_down)?;
+    closed.into_iter().for_each(|asked| names.forget_subscription(conn_id, asked));
     Ok(Reply::Done(request.seq))
+}
+
+/// Consumer and subscription of every Unsubscribe that `bytes` starts with.
+/// What is wrong with one, it is told when it is its turn.
+fn closed_next(mut bytes: &[u8]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    let bodies = std::iter::from_fn(move || {
+        let (header, rest) = Header::ref_from_prefix(bytes).ok()?;
+        let len = header.msg_len.get() as usize;
+        if header.action.get() != Action::Unsubscribe.as_u16() || len > MAX_COLD_BODY_BYTES {
+            return None;
+        }
+        let (body, rest) = rest.split_at_checked(len)?;
+        bytes = rest;
+        Some(body)
+    });
+    bodies.filter_map(|body| {
+        let asked = Unsubscribe::decode_body(body).ok()?;
+        Some((asked.consumer_id, asked.subscription_id?))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arbitro_proto::v2::cold::PauseConsumer;
+
+    #[test]
+    fn only_what_is_whole_and_next_in_line_is_closed_along() {
+        let close = |consumer_id, subscription_id| {
+            Unsubscribe { consumer_id, subscription_id }.encode(9).to_vec()
+        };
+        let row = [close(1, Some(5)), close(1, None), close(2, Some(6))].concat();
+        let seen = |bytes: &[u8]| closed_next(bytes).collect::<Vec<_>>();
+        assert_eq!(seen(&row), [(1, 5), (2, 6)]);
+        assert_eq!(seen(&row[..row.len() - 1]), [(1, 5)]);
+
+        let mut broken = close(1, Some(7));
+        *broken.last_mut().unwrap() = b'!';
+        let other = PauseConsumer { consumer_id: 1 }.encode(9).to_vec();
+        let mixed = [broken, close(1, Some(8)), other, close(1, Some(9))].concat();
+        assert_eq!(seen(&mixed), [(1, 8)]);
+    }
 }

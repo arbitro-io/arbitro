@@ -256,6 +256,8 @@ at a time.
 - Deleting a stream with 1,000 subscriptions went from 6.5 to 0.24 ms.
 - A consumer with 1,000 subscriptions works off a backlog at 2.4 million messages
   a second or more, not 0.18, and one with 5,000 at 0.27, not 0.03.
+- 5,000 subscriptions closed one by one keep the broker busy for 11 ms, not for
+  1.9 s.
 
 ### Added
 

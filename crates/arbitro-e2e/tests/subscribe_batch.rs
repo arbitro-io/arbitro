@@ -227,3 +227,59 @@ async fn one_frame_for_two_shards_answers_for_each_entry() {
     waited.expect("a delivery from each shard");
     server.shutdown().await;
 }
+
+/// There is no batch to close them. One copy of the match tables for each kept
+/// the shard busy for seconds, so the first takes those right behind it along.
+/// The rate limit shows it: it is a second until the fifth is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn those_that_wait_to_be_closed_are_closed_with_the_first() {
+    use arbitro_proto::action::Action;
+    use arbitro_proto::v2::cold::{ColdBody, Subscribe, SubscribeBatch, Unsubscribe};
+    use arbitro_proto::v2::egress::rep_frame::RepOkFrame;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zerocopy::IntoBytes;
+    let ok = Action::RepOk.as_u16();
+    let mut server = TestServerBuilder::new().max_ops_per_sec(5).spawn().await;
+    let client = server.connect().await;
+    let stream = make_stream(&client, b"s", b"s.>").await;
+    let one = make_consumer(&client, stream, b"one", b"").await;
+    let two = make_consumer(&client, stream, b"two", b"").await;
+
+    let of = |id| if id > 5 { two } else { one };
+    let entries = (1..=8).map(|id| Subscribe {
+        consumer_id: of(id),
+        subscription_id: id,
+        filters: vec![format!("s.{id}").into_bytes()],
+    });
+    let mut raw = raw_connection(&server.addr).await;
+    raw.write_all(&SubscribeBatch { entries: entries.collect() }.encode(1)).await.unwrap();
+    let opened = read_frame(&mut raw).await.expect("an answer").0;
+    assert_eq!(opened, Action::RepSubscribeBatch.as_u16());
+
+    let close = |id, consumer_id| Unsubscribe { consumer_id, subscription_id: Some(id) };
+    let mut row = Vec::new();
+    for id in 1..=7 {
+        let consumer_id = if id == 3 { u32::MAX } else { of(id) };
+        row.extend_from_slice(&close(id, consumer_id).encode(100 + u64::from(id)));
+    }
+    raw.write_all(&row).await.unwrap();
+    for (seq, answer) in [(101, "ok"), (102, "ok"), (103, "refused"), (104, "ok")] {
+        let (action, body) = read_frame(&mut raw).await.expect("an answer");
+        assert_eq!((&body[..8], action == ok), (&u64::to_le_bytes(seq)[..], answer == "ok"));
+    }
+    for subject in [b"s.7", b"s.8"] {
+        client.publish_wait(stream, subject, Bytes::from_static(b"x")).await.expect("publish");
+    }
+    let mut got = Vec::new();
+    let has = |got: &[u8], what: &[u8]| got.windows(what.len()).any(|of| of == what);
+    let last = RepOkFrame::new(107, 107);
+    let the_rest = async {
+        while !(has(&got, b"s.8") && has(&got, last.as_bytes())) {
+            assert_ne!(raw.read_buf(&mut got).await.unwrap(), 0, "hung up on");
+        }
+    };
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(5), the_rest).await;
+    waited.expect("an answer to each, and what nobody closed");
+    server.shutdown().await;
+    assert!(!has(&got, b"s.7"), "it waited for its turn");
+}
