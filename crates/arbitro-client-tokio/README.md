@@ -182,7 +182,7 @@ use arbitro_client_tokio::{Client, ClientError};
 use bytes::Bytes;
 
 async fn greet(client: &Client) -> Result<(), ClientError> {
-    let greeter = client.service("greeter").max_inflight(1024).build().await?;
+    let greeter = client.service("greeter").max_inflight(1000).build().await?;
 
     // What it returns goes to the requester. An empty `Vec` is no reply, and
     // after an `Err` it is called again a little later
@@ -243,7 +243,7 @@ One of `trigger` and `source` is required.
 | `max_retries` | `(n: u8) -> Self` | How often a failing handler is called again before its task goes to the dead letters (default: 3). |
 | `max_context_size` | `(bytes: usize) -> Self` | Max context payload in bytes (default: 256 KB). |
 | `ack_wait_ms` | `(ms: u32) -> Self` | How long a handler may take before another worker gets its task too (default: 30000). |
-| `max_inflight` | `(n: u16) -> Self` | Tasks handled at once, by all workers together (default: 10). |
+| `max_inflight` | `(n: u16) -> Self` | Tasks handled at once, by all workers together (default: 1000). |
 | `start` | `() -> Result<WorkflowHandle>` | Open the streams, join the workers and take tasks. |
 
 ### WorkflowHandle API

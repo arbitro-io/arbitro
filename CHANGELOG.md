@@ -32,8 +32,15 @@ at once, and the reply to a publish made by the handler had to wait behind it: w
 more than 64 MiB on its way every such publish timed out.
 
 - A consumer that holds more than 1000 messages before it acks them has to ask for
-  more, 65,535 at most. There is no "no limit" any more.
+  more, 65,535 at most. There is no "no limit" any more: `0` is 1000 too.
 - Nothing changes without acks (`AckPolicy::None`).
+- The clients ask for the 1000 themselves, so that an older broker does not take it
+  for no limit. **Upgrade the broker first:** an older one refuses a client that asks
+  for 1000 for a consumer that was created without a limit, with
+  `InvalidConsumerConfig`.
+- In the clients a service has 1000 as well, it was 1024, and so has a workflow, it
+  was 10. Set less for a workflow whose steps call something that cannot take 1000 at
+  once.
 
 ### Behaviour change — settings and permissions count
 

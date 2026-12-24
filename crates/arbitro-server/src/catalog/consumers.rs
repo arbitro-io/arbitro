@@ -2,6 +2,7 @@
 
 use arbitro_engine_v2::catalog::ConsumerConfig;
 use arbitro_engine_v2::types::{AckPolicy, ConsumerId, QueueId, StreamId};
+use arbitro_proto::config::DEFAULT_MAX_INFLIGHT;
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::cold::{CreateConsumer, SubjectLimit, MAX_SUBJECT_LIMITS};
 use arbitro_proto::validate::{validate_name, validate_subject};
@@ -17,9 +18,6 @@ use crate::shard::ShardRouter;
 const DELIVER_NEW: u8 = 1;
 /// `DeliverMode::Fanout`.
 const FANOUT: u8 = 0;
-/// For a consumer that sets none. Replies wait behind what a client has not
-/// taken yet, so a whole backlog must not go out at once.
-const DEFAULT_MAX_INFLIGHT: u32 = 1_000;
 
 pub(super) async fn create(
     router: &ShardRouter,
@@ -199,7 +197,7 @@ fn config(
         max_inflight: match asked.max_inflight {
             // GAP-2: what is not acked is never in flight.
             _ if ack_policy == AckPolicy::None => u32::MAX,
-            0 => DEFAULT_MAX_INFLIGHT,
+            0 => DEFAULT_MAX_INFLIGHT.into(),
             max => u32::from(max),
         },
         ack_wait_ms: asked.ack_wait_ms,

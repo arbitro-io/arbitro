@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use arbitro_proto::config::{AckPolicy, DeliverMode};
+use arbitro_proto::config::{AckPolicy, DeliverMode, DEFAULT_MAX_INFLIGHT};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -34,11 +34,11 @@ pub struct ServiceBuilder {
 
 impl ServiceBuilder {
     pub(crate) fn new(client: Client, name: &str) -> Self {
-        Self { client, name: name.to_string(), max_inflight: 1024 }
+        Self { client, name: name.to_string(), max_inflight: DEFAULT_MAX_INFLIGHT.into() }
     }
 
     /// How many requests are handled at once, by all instances of the service
-    /// together (default: 1024). At most 65535; `0` is 1000.
+    /// together (default: 1000, and so is `0`). At most 65535.
     pub fn max_inflight(mut self, n: u32) -> Self {
         self.max_inflight = n;
         self

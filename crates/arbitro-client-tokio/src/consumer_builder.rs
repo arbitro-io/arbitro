@@ -23,7 +23,8 @@ use arbitro_proto::v2::manager::SubjectLimit;
 
 use crate::client::Client;
 use crate::error::ClientError;
-use crate::manage::{consumers::owned, number_in};
+use crate::manage::consumers::{owned, window};
+use crate::manage::number_in;
 
 /// Set what you need, and end with [`Self::create`].
 #[derive(Debug)]
@@ -43,8 +44,8 @@ pub struct ConsumerBuilder<'a> {
 
 impl<'a> ConsumerBuilder<'a> {
     /// For the consumer named `name`: every subject, from the first message
-    /// on, [`DeliverMode::Queue`], no limits. [`Self::ack_policy`] has no
-    /// default, it has to be set.
+    /// on, [`DeliverMode::Queue`], no limit but [`Self::max_inflight`].
+    /// [`Self::ack_policy`] has no default, it has to be set.
     pub fn new(name: &'a [u8]) -> Self {
         Self {
             name,
@@ -142,7 +143,7 @@ impl<'a> ConsumerBuilder<'a> {
             name: self.name.to_vec(),
             group: self.resolved_group().map_err(refuse)?.to_vec(),
             subject: self.filter.to_vec(),
-            max_inflight: self.max_inflight,
+            max_inflight: window(self.max_inflight, ack_policy as u8),
             ack_policy: ack_policy as u8,
             deliver_policy: self.deliver_policy as u8,
             deliver_mode: self.deliver_mode as u8,
@@ -253,5 +254,15 @@ mod tests {
         assert_eq!(grouped.request(7).unwrap().group, b"workers");
         let nameless = acking(b"").stream_name(b"orders").request(7).unwrap();
         assert_eq!(nameless.group, b"orders");
+    }
+
+    /// `0` was no limit up to 0.8.0, so a broker may never see one.
+    #[test]
+    fn a_consumer_with_acks_always_asks_for_a_window() {
+        let window = |c: ConsumerBuilder<'_>| c.request(7).unwrap().max_inflight;
+        assert_eq!(window(acking(b"c")), 1000);
+        assert_eq!(window(acking(b"c").max_inflight(0)), 1000);
+        assert_eq!(window(acking(b"c").max_inflight(1)), 1);
+        assert_eq!(window(forgetful()), 0);
     }
 }

@@ -1,5 +1,6 @@
 //! Consumers: what remembers how far a reader got.
 
+use arbitro_proto::config::{AckPolicy, DEFAULT_MAX_INFLIGHT};
 use arbitro_proto::error::ErrorCode;
 use arbitro_proto::v2::cold::{
     self, ConsumerStats, CreateConsumer, DeleteConsumer, GetConsumer, ListConsumers, PauseConsumer,
@@ -16,7 +17,7 @@ impl Client {
     /// same with a name for every argument, and checks them.
     ///
     /// `group` must not be empty, the broker refuses that. The builder has a
-    /// default for it.
+    /// default for it. A `max_inflight` of `0` is 1000.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_consumer(
         &self,
@@ -72,7 +73,7 @@ impl Client {
             name: name.to_vec(),
             group: group.to_vec(),
             subject: subject.to_vec(),
-            max_inflight,
+            max_inflight: window(max_inflight, ack_policy),
             ack_policy,
             deliver_policy,
             deliver_mode,
@@ -165,6 +166,14 @@ impl Client {
     /// Asks the broker, which does not have to search for it.
     pub async fn get_pending(&self, consumer_id: u32) -> Result<u64, ClientError> {
         number_in(&self.inner.ask(&ConsumerStats { consumer_id }).await?)
+    }
+}
+
+/// `0` was no limit up to broker 0.8.0: with acks it is never sent.
+pub(crate) fn window(max_inflight: u16, ack_policy: u8) -> u16 {
+    match max_inflight {
+        0 if ack_policy != AckPolicy::None as u8 => DEFAULT_MAX_INFLIGHT,
+        asked => asked,
     }
 }
 

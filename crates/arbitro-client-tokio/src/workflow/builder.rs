@@ -2,6 +2,8 @@
 
 use std::future::Future;
 
+use arbitro_proto::config::DEFAULT_MAX_INFLIGHT;
+
 use super::{ResumeContext, StepContext, StepOutcome, StepResult, TimeoutContext};
 use crate::client::Client;
 use crate::workers::{handler, Handler};
@@ -80,7 +82,7 @@ impl WorkflowBuilder {
             sources: Vec::new(),
             steps: Vec::new(),
             ack_wait_ms: 30_000,
-            max_inflight: 10,
+            max_inflight: DEFAULT_MAX_INFLIGHT,
             max_context_size: 256 * 1024,
             max_retries: 3,
             mistake: None,
@@ -205,7 +207,8 @@ impl WorkflowBuilder {
     }
 
     /// How many messages are handled at once, by all workers of this
-    /// workflow together (default: 10).
+    /// workflow together (default: 1000, and so is `0`). Set less if the steps
+    /// call something that cannot take as many.
     pub fn max_inflight(mut self, n: u16) -> Self {
         self.max_inflight = n;
         self

@@ -1,6 +1,10 @@
 use super::stream::wire_hash_32;
 use serde::{Deserialize, Serialize};
 
+/// `max_inflight` of a consumer with acks that sets none. A reply waits behind
+/// what its client has not taken yet, so a whole backlog must not go out at once.
+pub const DEFAULT_MAX_INFLIGHT: u16 = 1000;
+
 /// Consumer configuration — cold path, created once.
 ///
 /// Invariants enforced by [`ConsumerConfigBuilder::build`]:
