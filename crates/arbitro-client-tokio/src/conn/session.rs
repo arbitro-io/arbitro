@@ -169,7 +169,7 @@ async fn write_handshake<W: AsyncWrite + Unpin + ?Sized>(
 fn replay_frames(inner: &Inner) -> Vec<Bytes> {
     let mut frames = inner
         .subscriptions
-        .replay_frames(|seq| inner.pending.awaits(seq));
+        .replay_frames(|| inner.seq_alloc.next(), |seq| inner.pending.awaits(seq));
     let deduped = inner.subscriptions.dedup_consumers();
     frames.extend(deduped.into_iter().map(|id| cursor_request(inner, id)));
     frames.extend(crate::cron::replay_frames(inner));
@@ -264,22 +264,26 @@ mod tests {
     use crate::state::subscriptions::Registration;
     use crate::transport::frame::{WritePool, WRITE_QUEUE_CAP};
     use arbitro_proto::action::Action;
+    use arbitro_proto::v2::cold::{ColdBody, Subscribe, SubscribeBatch};
     use arbitro_proto::v2::header::HEADER_SIZE;
 
-    fn registration(
-        id: u32,
-        dedup: Option<Arc<dyn crate::ackstore::SlotRef>>,
-    ) -> Registration<'static> {
+    fn registration(id: u32, dedup: Option<Arc<dyn crate::ackstore::SlotRef>>) -> Registration {
         Registration {
-            consumer_id: id,
+            request: Subscribe { consumer_id: id, subscription_id: id, filters: Vec::new() },
             stream_id: 1,
-            fanout: false,
             dedup,
-            sub_id: id,
-            filter: b"",
-            frame: Bytes::new(),
             opened_by: u64::from(id),
         }
+    }
+
+    /// The subscriptions that the one frame of a replay asks for.
+    fn replayed(inner: &Inner) -> Vec<u32> {
+        let frames = replay_frames(inner);
+        assert_eq!(frames.len(), 1);
+        let batch = SubscribeBatch::decode_body(&frames[0][HEADER_SIZE..]).unwrap();
+        let mut ids: Vec<u32> = batch.entries.iter().map(|e| e.subscription_id).collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Nothing else would clean the store of what a dead session left in it.
@@ -309,8 +313,8 @@ mod tests {
         let _rx8 = inner.subscriptions.register(registration(8, None));
 
         let awaited = inner.expect_reply(8).unwrap();
-        assert_eq!(replay_frames(&inner).len(), 1);
+        assert_eq!(replayed(&inner), [7]);
         drop(awaited);
-        assert_eq!(replay_frames(&inner).len(), 2);
+        assert_eq!(replayed(&inner), [7, 8]);
     }
 }

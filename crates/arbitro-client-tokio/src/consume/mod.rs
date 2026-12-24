@@ -44,12 +44,12 @@ impl SubscriptionHandle {
     /// Register the subscription here, before the broker knows about it.
     /// Dropping the handle undoes it, so a refused, timed-out or cancelled
     /// subscribe leaves nothing behind.
-    fn open(inner: &Arc<Held>, reg: Registration<'_>) -> Self {
+    fn open(inner: &Arc<Held>, reg: Registration) -> Self {
         inner
             .metrics
             .active_subscriptions
             .fetch_add(1, Ordering::Relaxed);
-        let (sub_id, consumer_id) = (reg.sub_id, reg.consumer_id);
+        let (sub_id, consumer_id) = (reg.request.subscription_id, reg.request.consumer_id);
         Self {
             rx: inner.subscriptions.register(reg),
             sub_id,

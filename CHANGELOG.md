@@ -215,6 +215,11 @@ at a time.
   0.35 µs. And a restart no longer brings back more than `WalConfig::max_cap`.
 - An ack during a snapshot of the ackstore (`WalConfig::snapshot_every_n`, off
   by default) could be forgotten at the next start.
+- While one more subscription of a `fanout` consumer was being opened, the ones
+  that were there missed messages.
+- A subscription that the broker refuses after a reconnect ends. The client asks
+  for all of them in `SubscribeBatch` frames, so **a reconnect needs a broker
+  0.8.0 or newer**.
 
 ### Performance
 
@@ -245,6 +250,9 @@ at a time.
   off.
 - A `SubscribeBatch` is opened in one go, not one entry after the other. 5,000
   subscriptions in batches of 500 keep the broker busy for 14 ms.
+- The Rust client with 5,000 subscriptions on one consumer opens them in 0.03 s
+  instead of 1.5, has them back 0.03 s after a cut instead of 2.2, and closes
+  them in 3 ms instead of 1.8 s.
 - Deleting a stream with 1,000 subscriptions went from 6.5 to 0.24 ms.
 
 ### Added

@@ -96,6 +96,7 @@ mod tests {
     use crate::config::ClientConfig;
     use crate::state::subscriptions::Registration;
     use crate::transport::frame::{WritePool, WRITE_QUEUE_CAP};
+    use arbitro_proto::v2::cold::Subscribe;
     use arbitro_proto::v2::ingress::ack_state::ACK_STATUS_CONSUMER_UNKNOWN;
 
     const CONSUMER: u32 = 3;
@@ -110,13 +111,9 @@ mod tests {
         let (pool, _consumer) = WritePool::new(8, WRITE_QUEUE_CAP);
         let (inner, _) = Inner::new(ClientConfig::default(), pool, Some(store));
         let _rx = inner.subscriptions.register(Registration {
-            consumer_id: CONSUMER,
+            request: Subscribe { consumer_id: CONSUMER, subscription_id: 1, filters: Vec::new() },
             stream_id: 1,
-            fanout: false,
             dedup: Some(slot.clone()),
-            sub_id: CONSUMER,
-            filter: b"",
-            frame: Bytes::new(),
             opened_by: 0,
         });
         (inner, slot)

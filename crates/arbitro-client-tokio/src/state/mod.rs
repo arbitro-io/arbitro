@@ -26,6 +26,7 @@ use crate::transport::frame::WritePool;
 use crate::transport::sender::Outbound;
 
 pub(crate) mod backlog;
+mod matcher;
 pub(crate) mod pending;
 pub(crate) mod seq;
 pub(crate) mod subscriptions;

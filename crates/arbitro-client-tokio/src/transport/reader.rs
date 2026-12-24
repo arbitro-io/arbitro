@@ -17,6 +17,7 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use arbitro_proto::action::Action;
 use arbitro_proto::error::{ErrorCode, ProtoError};
+use arbitro_proto::v2::cold::{ColdBody, RepSubscribeBatch};
 use arbitro_proto::v2::egress::rep_frame::RepErrFrame;
 use arbitro_proto::v2::header::{Header, HEADER_SIZE, MAX_FRAME_BODY_BYTES};
 use arbitro_proto::wire::envelope::Envelope;
@@ -120,12 +121,10 @@ fn dispatch(inner: &Arc<Inner>, frame: Bytes) -> Result<bool, ClientError> {
 
         // Lists carry their own action code rather than RepOk; the caller
         // decodes the body either way.
-        Some(
-            Action::RepOk
-            | Action::ListStreams
-            | Action::ListConsumers
-            | Action::RepSubscribeBatch,
-        ) => inner.pending.complete_ok(seq, frame.slice(HEADER_SIZE..)),
+        Some(Action::RepOk | Action::ListStreams | Action::ListConsumers) => {
+            inner.pending.complete_ok(seq, frame.slice(HEADER_SIZE..));
+        }
+        Some(Action::RepSubscribeBatch) => on_batch_reply(inner, seq, frame.slice(HEADER_SIZE..))?,
         Some(Action::RepError) => on_error_reply(inner, seq, &frame),
 
         Some(Action::Pong) => {
@@ -162,6 +161,33 @@ fn dispatch(inner: &Arc<Inner>, frame: Bytes) -> Result<bool, ClientError> {
     Ok(false)
 }
 
+/// Nobody waits for the reply to what a reconnect replays. It names only the
+/// subscriptions that were refused.
+fn on_batch_reply(inner: &Inner, seq: u64, body: Bytes) -> Result<(), ClientError> {
+    if inner.pending.complete_ok(seq, body.clone()) {
+        return Ok(());
+    }
+    let reply = RepSubscribeBatch::decode_body(&body)
+        .map_err(|_| ClientError::Proto(ProtoError::InvalidLength))?;
+    for refused in reply.errors {
+        end_refused(inner, refused.subscription_id, refused.code);
+    }
+    Ok(())
+}
+
+/// It is not open on the broker: end it, so its reader does not wait forever.
+fn end_refused(inner: &Inner, sub_id: u32, code: u16) {
+    if let Some(consumer_id) = inner.subscriptions.remove(sub_id) {
+        tracing::error!(
+            consumer_id,
+            sub_id,
+            error = %ClientError::from_wire_code(code),
+            "the broker refused to reopen a subscription after a reconnect; \
+             it ends here and its `recv()` returns `None`"
+        );
+    }
+}
+
 fn on_error_reply(inner: &Arc<Inner>, seq: u64, frame: &Bytes) {
     // A truncated body still answers the request, with an unknown code.
     let code = RepErrFrame::ref_from_prefix(frame)
@@ -194,15 +220,9 @@ fn on_error_reply(inner: &Arc<Inner>, seq: u64, frame: &Bytes) {
     if inner.pending.complete_err(seq, code) {
         return;
     }
-    // Nobody waits for the replies to what a reconnect replays.
-    if let Some((consumer_id, sub_id)) = inner.subscriptions.refuse_replay(seq) {
-        tracing::error!(
-            consumer_id,
-            sub_id,
-            error = %ClientError::from_wire_code(code),
-            "the broker refused to reopen a subscription after a reconnect; \
-             it ends here and its `recv()` returns `None`"
-        );
+    // A replay again, and nothing of it is open.
+    for sub_id in inner.subscriptions.opened_by(seq) {
+        end_refused(inner, sub_id, code);
     }
 }
 

@@ -281,6 +281,30 @@ async fn a_dropped_batch_sibling_stays_dropped_after_a_reconnect() {
     assert_eq!(got.len(), MSGS as usize, "the rest went to the dropped sibling");
 }
 
+/// One of the consumers was deleted while the client was away. Only the
+/// subscription of that one is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_subscription_that_is_refused_ends_after_a_reconnect() {
+    let server = TestServerBuilder::new().spawn().await;
+    let relay = Relay::to(&server.addr).await;
+    let c = Client::connect(fast_reconnect(&relay.addr)).await.expect("connect");
+    let stream = create_stream(&c, b"part", b"part.>").await;
+    let stays = create_consumer(&c, stream, b"stays", AckPolicy::Explicit).await;
+    let goes = create_consumer(&c, stream, b"goes", AckPolicy::Explicit).await;
+    let mut open = c.subscribe(stream, stays, b"").await.expect("stays");
+    let mut over = c.subscribe(stream, goes, b"").await.expect("goes");
+
+    let other = server.connect().await;
+    other.delete_consumer(goes).await.expect("delete");
+    relay.cut();
+    let end = timeout(Duration::from_secs(5), over.recv()).await;
+    assert!(matches!(end, Ok(None)), "still waiting on a consumer that is gone");
+
+    other.publish_wait(stream, b"part.a", Bytes::from_static(b"x")).await.expect("publish");
+    let got = timeout(Duration::from_secs(5), open.recv()).await;
+    assert!(matches!(got, Ok(Some(_))), "the other one ended with it");
+}
+
 /// The broker came back without the consumer. The subscription is over, and
 /// its reader has to learn that instead of waiting forever.
 #[tokio::test(flavor = "multi_thread")]

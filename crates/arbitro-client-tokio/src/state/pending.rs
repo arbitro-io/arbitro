@@ -99,10 +99,10 @@ impl Pending {
         })
     }
 
-    /// Resolve `seq` with success.
+    /// Resolve `seq` with success. `false` when nobody was waiting.
     #[inline]
-    pub fn complete_ok(&self, seq: u64, payload: Bytes) {
-        self.complete(seq, Ok(payload));
+    pub fn complete_ok(&self, seq: u64, payload: Bytes) -> bool {
+        self.complete(seq, Ok(payload))
     }
 
     /// Resolve `seq` with a wire error code. `false` when nobody was waiting.

@@ -105,21 +105,10 @@ impl Client {
     ) -> impl Future<Output = Result<SubscriptionHandle, ClientError>> + Send {
         let inner = Arc::clone(&self.inner);
         let (seq, sub_id) = (inner.seq_alloc.next(), inner.sub_id_alloc.next());
-        let frame = body(consumer_id, sub_id, filter).encode(seq);
+        let request = body(consumer_id, sub_id, filter);
+        let frame = request.encode(seq);
         let has_slot = dedup.is_some();
-        let registration = Registration {
-            consumer_id,
-            stream_id,
-            // Only the broker knows the consumer's mode, and the reply says
-            // it. Until then: queue, so a message in that window reaches this
-            // subscription and not its siblings.
-            fanout: false,
-            dedup,
-            sub_id,
-            filter,
-            frame: frame.clone(),
-            opened_by: seq,
-        };
+        let registration = Registration { request, stream_id, dedup, opened_by: seq };
         let handle = SubscriptionHandle::open(&inner, registration);
         async move {
             let reply = inner.request(seq, frame).await?;
@@ -150,22 +139,10 @@ impl Client {
         let mut entries = Vec::with_capacity(filters.len());
         let mut handles = Vec::with_capacity(filters.len());
         for filter in &filters {
-            let sub_id = inner.sub_id_alloc.next();
-            let entry = body(consumer_id, sub_id, filter);
-            let registration = Registration {
-                consumer_id,
-                stream_id,
-                fanout: false,
-                dedup: None,
-                sub_id,
-                filter,
-                // For a reconnect. The batch would open again what was closed
-                // since.
-                frame: entry.encode(inner.seq_alloc.next()),
-                opened_by: seq,
-            };
+            let request = body(consumer_id, inner.sub_id_alloc.next(), filter);
+            entries.push(request.clone());
+            let registration = Registration { request, stream_id, dedup: None, opened_by: seq };
             handles.push(SubscriptionHandle::open(&inner, registration));
-            entries.push(entry);
         }
         let frame = SubscribeBatch { entries }.encode(seq);
         async move {

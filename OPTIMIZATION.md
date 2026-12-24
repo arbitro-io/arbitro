@@ -32,6 +32,8 @@ loopback are not a network. The difference counts, not the number.
 | What a new subject resolves to is sorted, not compared one by one | 2.7 ms when 5,000 patterns match | 0.015 ms |
 | A shard opens a batch of subscriptions in one go, with one copy for the drain | 2.2 s for 5,000 in frames of 500, without the client library | 0.29 s |
 | And each finds its place by its filter, not by looking at all of the consumer's | 0.29 s, and the others waited up to 50 ms for the shard | 14 ms, 2 ms |
+| A client keeps the subscriptions of a consumer in one list, and a new one does not move the others | 5,000 opened in batches of 500: Rust 1.5 s, Go 0.47 s, TypeScript 0.31 s | 0.03, 0.06, 0.10 s |
+| After a reconnect a client asks for its subscriptions in batches | 5,000 are back after 2.2 s in Rust, 2.3 s in Go, 2.7 s in TypeScript | 0.03, 0.02, 0.04 s |
 
 ## Tried and left out
 
@@ -60,8 +62,8 @@ loopback are not a network. The difference counts, not the number.
 
 | What | What is known |
 |---|---|
-| Every change of the catalog copies the match tables of its shard | A subscribe takes 0.5 ms with 900 streams, 0.7 ms with 1,000 subscriptions on one. It is not on the way of a message, and a batch makes one copy. But after a reconnect the clients send their subscriptions one by one: 5,000 take 1.9 s |
-| The Rust client copies its list of the consumer's subscriptions for each new one | 5,000 in batches of 500 take 1.6 s with the client library, 14 ms without it |
+| Every change of the catalog copies the match tables of its shard | A subscribe takes 0.5 ms with 900 streams, 0.7 ms with 1,000 subscriptions on one. It is not on the way of a message, and a batch makes one copy. But there is no batch to close them: 5,000 closed one by one take 2 s |
+| Delivery to one consumer with many subscriptions | 6M msg/s with one, 0.20M with 1,000, 0.04M with 5,000. The broker's CPU goes there, not the client's |
 | `fsync = every` with single publishes | Each waits for a sync of its own, about 1.3 ms. Those of several connections could share one |
 | A page of the journal the first time it is written | About 1.5 µs of the kernel's for each 4 KB: most of the 1.65 µs that a message of 4 KB takes. Pages made ready by another thread would be written to the disk twice; `write` instead of a mapping was not tried |
 | The lists of a store grow by doubling | One append in two million takes about 10 ms |

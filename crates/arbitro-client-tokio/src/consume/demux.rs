@@ -123,7 +123,8 @@ impl<'a> Dispatch<'a> {
             return;
         };
 
-        if route.dedup.as_ref().is_some_and(|slot| slot.seen(e.seq)) {
+        let dedup = &route.consumer.dedup;
+        if dedup.as_ref().is_some_and(|slot| slot.seen(e.seq)) {
             self.inner.metrics.dedup_hits.fetch_add(1, Relaxed);
             self.inner.ack(AckCmd {
                 seq: e.seq,
@@ -137,15 +138,15 @@ impl<'a> Dispatch<'a> {
             let sent = sub.send(Message::new(
                 e.seq,
                 e.consumer_id,
-                route.stream_id,
-                sub.id,
+                route.consumer.stream_id,
+                sub.id(),
                 // Siblings share one slice of the frame. The frame is pinned
                 // by the payload anyway, so a copy per sibling bought nothing.
                 e.subject.clone(),
                 e.reply_to.clone(),
                 e.payload.clone(),
                 Arc::clone(self.inner),
-                route.dedup.clone(),
+                dedup.clone(),
             ));
             // `None`: the application dropped its end a moment ago.
             if let Some(sent) = sent {
